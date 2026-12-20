@@ -1,0 +1,25 @@
+# Rust build output
+cli/target/
+
+# Flutter build output
+mobile/.dart_tool/
+mobile/.flutter-plugins
+mobile/.flutter-plugins-dependencies
+mobile/.packages
+mobile/build/
+mobile/ios/Flutter/Generated.xcconfig
+mobile/android/local.properties
+
+# Managed local folders
+models/*
+!models/.gitkeep
+!models/README.md
+engines/*
+!engines/.gitkeep
+!engines/README.md
+
+# OS / editors
+.DS_Store
+.vscode/
+.idea/
+*.log
