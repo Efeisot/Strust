@@ -13,5 +13,6 @@ pub mod models;
 pub mod monitor;
 pub mod presets;
 pub mod qr;
+pub mod serve;
 pub mod status;
 pub mod topo;

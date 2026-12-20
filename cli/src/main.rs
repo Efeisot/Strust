@@ -19,7 +19,7 @@ use std::ffi::OsString;
 use std::process::ExitCode;
 use strata_cli::{
     app, completion, connect, connection, estimate, gpu_flags, hub, install, logs, models, monitor,
-    presets, qr, status, topo,
+    presets, qr, serve, status, topo,
 };
 
 const PRODUCT_VERSION: &str = env!("STRATA_PRODUCT_VERSION");
@@ -32,9 +32,9 @@ fn version_line() -> String {
 fn main() -> ExitCode {
     let raw_args: Vec<OsString> = env::args_os().skip(1).collect();
     let first_raw = raw_args.first().and_then(|a| a.to_str());
-    // `estimate` consumes --vram-mib / --gpu-usage-limit itself; for all other commands we
-    // validate, export STRATA_* env vars, and strip them before fallback.
-    let args = if first_raw == Some("estimate") {
+    // `estimate` and `serve` consume --vram-mib / --vram-reserve-mib / --gpu-usage-limit themselves;
+    // for all other commands we validate, export STRATA_* env vars, and strip them before fallback.
+    let args = if matches!(first_raw, Some("estimate") | Some("serve")) {
         raw_args
     } else {
         match gpu_flags::extract(&raw_args) {
@@ -61,6 +61,7 @@ fn main() -> ExitCode {
         }
         Some("qr") => qr::run(&args[1..]).unwrap_or_else(|| app::fallback(&args)),
         Some("estimate") => estimate::run(&args[1..]).unwrap_or_else(|| app::fallback(&args)),
+        Some("serve") => serve::run(&args[1..]).unwrap_or_else(|| app::fallback(&args)),
         Some("hub") => hub::run(&args[1..]),
         Some("complete") => completion::run(&args[1..]).unwrap_or_else(|| app::fallback(&args)),
         Some("install") => install::run(&args[1..]).unwrap_or_else(|| app::fallback(&args)),
