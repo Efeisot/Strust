@@ -1,25 +1,23 @@
 # Strust
 
-Rust-first Strata companion repository: **no desktop app (`app/`) and no Python UI**.
-Linked to [`Efeisot/Strata`](https://github.com/Efeisot/Strata) (synced with upstream `Niko1221/Strata` v0.2.35).
+Rust-first Strata repository: **no desktop app (`app/`) and no Python UI**.
+Synced with [`Efeisot/Strata`](https://github.com/Efeisot/Strata) (upstream `Niko1221/Strata` v0.2.35 + `hip-gfx1200` RDNA4 RX 9060 XT support).
+
+See **[INDEX.md](INDEX.md)** for the full repository map and **[docs/README.md](docs/README.md)** for the complete indexed documentation.
 
 ## Layout
 
-- `cli/` — Standalone native Rust CLI (`strata` binary) with:
-  - `strata qr` / `strata connect qr` — terminal QR pairing for the mobile app
-  - `strata estimate` — multi-user decode throughput estimator (hardware BW or 1-req measured)
-  - `--vram-mib`, `--vram-reserve-mib`, `--gpu-usage-limit` — GPU memory & duty-cycle safety flags
-  - `hub`, `presets`, `connection`, `config show`, `status --json`, `monitor --once --json`, `logs --json`, `models list --served --json`, `topo`, `complete`, `install`
-- `mobile/` — Flutter mobile client modeled after Strata's web UI: multi-conversation streaming chat with Markdown/code blocks & Thinking panel, Sampling sheet, QR pairing & saved servers, live `/v1/telemetry` & `/v1/activity` monitor, multi-user speed estimator, and grouped Settings with local JSON persistence
-- `engine/` — MiniCPM5 host router + config & GFX1200 GPU duty-cycle limiter headers and tests (full engine sources live in `Efeisot/Strata`, including `strata-nemochonk` Mistral 5 NemoChonk support)
-- `models/` — Local folder for GGUF / safetensors model weights (gitignored)
-- `engines/` — Local folder for compiled engine binaries (gitignored)
-- `docs/` — Reference documentation (`RUST_CLI.md`, `NEMOCHONK.md`)
+- `cli/` — Standalone native Rust CLI (`strata` binary): `qr`, `estimate`, `--vram-mib` / `--vram-reserve-mib` / `--gpu-usage-limit`, `hub`, `presets`, `connection`, `config show`, `status --json`, `monitor --once --json`, `logs --json`, `models list --served --json`, `topo`, `complete`, `install`
+- `mobile/` — Flutter client modeled after Strata's web UI: multi-conversation streaming chat (Markdown/code blocks, collapsible `Thinking` block, cancel/regenerate, TTFT & `tok/s`), `Sampling` sheet, QR pairing & saved servers, live `/v1/telemetry` & `/v1/activity` monitor, multi-user speed estimator, grouped Settings, and atomic local JSON persistence
+- `engine/` — Full Strata C++/CUDA/HIP/SYCL/Metal engine source tree (including `nemochonk`, `qwen35`, `inkling2`, `hy4flash`, `ling32`, `q4lite`, `kernels`, `prefill`, `program`, `third_party`), plus Strust's MiniCPM5 host router, runtime config planner, GFX1200 chunk/default headers, GPU duty-cycle limiter, and RX 9060 XT tuning table
+- `tools/` — Strata packaging, benchmark, contract checks, quant tools, and `tools/hip/` with all AMD HIP tuning tables (`gfx1030`, `gfx1100`, `gfx1103`, `gfx1150`, `gfx1151`, `gfx1200`, `gfx1201`) + `gfx1200-run.sh`
+- `docs/` — Complete indexed Strata & Strust documentation (including `AMD_HIP_GFX1200.md`, `RUST_CLI.md`, `NEMOCHONK.md`, hardware guides, and benchmark reports)
+- `models/` & `engines/` — Local folders for GGUF weights and compiled engine binaries (gitignored)
 
 ## Quick Start
 
 ```bash
-# Build & test the standalone Rust CLI
+# Rust CLI: test & build
 cargo test --release --manifest-path cli/Cargo.toml
 cargo build --release --manifest-path cli/Cargo.toml
 
@@ -29,8 +27,13 @@ cargo build --release --manifest-path cli/Cargo.toml
 # Print a QR code for mobile pairing
 ./cli/target/release/strata qr --port 8080
 
-# Run engine GPU safety tests
+# Flutter mobile app: analyze & test
+(cd mobile && flutter analyze && flutter test)
+
+# Strust engine safety tests (MiniCPM5 router + config planner + GPU duty limiter)
 g++ -std=c++17 -O2 -Iengine/include engine/tests/core/gpu_duty_limiter_test.cpp -o /tmp/gpu_duty_limiter_test && /tmp/gpu_duty_limiter_test
+g++ -std=c++17 -O2 -Iengine/include engine/tests/core/minicpm5_router_test.cpp -o /tmp/minicpm5_router_test && /tmp/minicpm5_router_test
+g++ -std=c++17 -O2 -Iengine/include engine/tests/core/minicpm5_config_test.cpp -o /tmp/minicpm5_config_test && /tmp/minicpm5_config_test
 ```
 
 ## Syncing with `Efeisot/Strata`
