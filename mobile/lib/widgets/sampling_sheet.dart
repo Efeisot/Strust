@@ -1,5 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 
+import '../l10n/app_strings.dart';
 import '../models/chat_models.dart';
 import '../theme/strust_theme.dart';
 
@@ -61,6 +62,7 @@ class _SamplingSheetState extends State<SamplingSheet> {
 
   @override
   Widget build(BuildContext context) {
+    final l10n = context.l10n;
     return SafeArea(
       child: Padding(
         padding: EdgeInsets.only(
@@ -77,20 +79,20 @@ class _SamplingSheetState extends State<SamplingSheet> {
               Row(
                 children: [
                   Text(
-                    'Response settings',
+                    l10n.responseSettings,
                     style: Theme.of(context).textTheme.titleMedium?.copyWith(
                           fontWeight: FontWeight.w600,
                         ),
                   ),
                   const Spacer(),
-                  TextButton(onPressed: _reset, child: const Text('Reset')),
+                  TextButton(onPressed: _reset, child: Text(l10n.reset)),
                 ],
               ),
               const SizedBox(height: 8),
               SegmentedButton<int>(
-                segments: const [
-                  ButtonSegment(value: 0, label: Text('Sampling')),
-                  ButtonSegment(value: 1, label: Text('Advanced')),
+                segments: [
+                  ButtonSegment(value: 0, label: Text(l10n.tabSampling)),
+                  ButtonSegment(value: 1, label: Text(l10n.tabAdvanced)),
                 ],
                 selected: {_tab},
                 onSelectionChanged: (s) => setState(() => _tab = s.first),
@@ -98,9 +100,9 @@ class _SamplingSheetState extends State<SamplingSheet> {
               const SizedBox(height: 16),
               if (_tab == 0) ...[
                 _SliderField(
-                  label: 'Temperature',
+                  label: l10n.temperature,
                   valueText: _local.temperature.toStringAsFixed(2),
-                  hint: 'Lower is focused; higher is more varied.',
+                  hint: l10n.tempHint,
                   value: _local.temperature.clamp(0, 2),
                   min: 0,
                   max: 2,
@@ -110,9 +112,9 @@ class _SamplingSheetState extends State<SamplingSheet> {
                 ),
                 const SizedBox(height: 12),
                 _SliderField(
-                  label: 'Top-p',
+                  label: l10n.topP,
                   valueText: _local.topP.toStringAsFixed(2),
-                  hint: 'Limits sampling to the most likely vocabulary.',
+                  hint: l10n.topPHint,
                   value: _local.topP.clamp(0, 1),
                   min: 0,
                   max: 1,
@@ -122,9 +124,9 @@ class _SamplingSheetState extends State<SamplingSheet> {
                 ),
                 const SizedBox(height: 12),
                 _SliderField(
-                  label: 'Top-k',
+                  label: l10n.topK,
                   valueText: '${_local.topK}',
-                  hint: 'Candidate tokens. Zero removes this limit.',
+                  hint: l10n.topKHint,
                   value: _local.topK.toDouble().clamp(0, 200),
                   min: 0,
                   max: 200,
@@ -134,9 +136,9 @@ class _SamplingSheetState extends State<SamplingSheet> {
                 ),
               ] else ...[
                 _SliderField(
-                  label: 'Repetition penalty',
+                  label: l10n.repeatPenalty,
                   valueText: _local.repeatPenalty.toStringAsFixed(2),
-                  hint: 'Above 1.0 discourages repeated text.',
+                  hint: l10n.repeatPenaltyHint,
                   value: _local.repeatPenalty.clamp(0.5, 2.0),
                   min: 0.5,
                   max: 2.0,
@@ -151,9 +153,9 @@ class _SamplingSheetState extends State<SamplingSheet> {
                       child: TextField(
                         controller: _maxTokensCtrl,
                         keyboardType: TextInputType.number,
-                        decoration: const InputDecoration(
-                          labelText: 'Max output tokens',
-                          helperText: '0 = engine default',
+                        decoration: InputDecoration(
+                          labelText: l10n.maxOutputTokens,
+                          helperText: l10n.engineDefault,
                         ),
                       ),
                     ),
@@ -162,9 +164,9 @@ class _SamplingSheetState extends State<SamplingSheet> {
                       child: TextField(
                         controller: _seedCtrl,
                         keyboardType: const TextInputType.numberWithOptions(signed: true),
-                        decoration: const InputDecoration(
-                          labelText: 'Seed',
-                          helperText: '-1 = random',
+                        decoration: InputDecoration(
+                          labelText: l10n.seed,
+                          helperText: l10n.randomSeed,
                         ),
                       ),
                     ),
@@ -173,10 +175,10 @@ class _SamplingSheetState extends State<SamplingSheet> {
                 const SizedBox(height: 8),
                 SwitchListTile(
                   contentPadding: EdgeInsets.zero,
-                  title: const Text('Show thinking blocks'),
-                  subtitle: const Text(
-                    'Display collapsible reasoning tokens when supported.',
-                    style: TextStyle(fontSize: 12, color: StrustTheme.textSecondary),
+                  title: Text(l10n.showThinking),
+                  subtitle: Text(
+                    l10n.showThinkingHint,
+                    style: const TextStyle(fontSize: 12, color: StrustTheme.textSecondary),
                   ),
                   value: _local.showThinking,
                   onChanged: (v) =>
@@ -186,7 +188,7 @@ class _SamplingSheetState extends State<SamplingSheet> {
               const SizedBox(height: 16),
               FilledButton(
                 onPressed: _save,
-                child: const Text('Apply'),
+                child: Text(l10n.apply),
               ),
             ],
           ),

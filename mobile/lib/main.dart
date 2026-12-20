@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
 
+import 'l10n/app_strings.dart';
 import 'models/chat_models.dart';
 import 'models/pairing.dart';
 import 'models/telemetry.dart';
@@ -9,6 +10,7 @@ import 'screens/chat_screen.dart';
 import 'screens/connect_screen.dart';
 import 'screens/monitor_screen.dart';
 import 'screens/settings_screen.dart';
+import 'services/lan_discovery.dart';
 import 'services/local_store.dart';
 import 'services/strust_client.dart';
 import 'theme/strust_theme.dart';
@@ -19,8 +21,15 @@ void main() {
 
 class StrustApp extends StatelessWidget {
   final LocalStore? store;
+  final AppLanguage initialLanguage;
+  final bool autoScanOnStart;
 
-  const StrustApp({super.key, this.store});
+  const StrustApp({
+    super.key,
+    this.store,
+    this.initialLanguage = AppLanguage.en,
+    this.autoScanOnStart = true,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -28,15 +37,26 @@ class StrustApp extends StatelessWidget {
       title: 'Strust',
       debugShowCheckedModeBanner: false,
       theme: StrustTheme.dark(),
-      home: HomeShell(store: store),
+      home: HomeShell(
+        store: store,
+        initialLanguage: initialLanguage,
+        autoScanOnStart: autoScanOnStart,
+      ),
     );
   }
 }
 
 class HomeShell extends StatefulWidget {
   final LocalStore? store;
+  final AppLanguage initialLanguage;
+  final bool autoScanOnStart;
 
-  const HomeShell({super.key, this.store});
+  const HomeShell({
+    super.key,
+    this.store,
+    this.initialLanguage = AppLanguage.en,
+    this.autoScanOnStart = true,
+  });
 
   @override
   State<HomeShell> createState() => _HomeShellState();
@@ -44,7 +64,9 @@ class HomeShell extends StatefulWidget {
 
 class _HomeShellState extends State<HomeShell> {
   late final LocalStore _store;
+  final _discovery = LanDiscovery();
   int _tab = 0;
+  late AppLanguage _language;
 
   PairingConfig _config = const PairingConfig(
     url: 'http://192.168.1.10:8080',
@@ -53,7 +75,9 @@ class _HomeShellState extends State<HomeShell> {
   List<SavedServer> _servers = [];
   String? _activeServerId;
   List<String> _models = const [];
-  String _statusText = 'Not connected yet';
+  List<DiscoveredHost> _discoveredHosts = const [];
+  bool _isScanning = false;
+  String? _customStatus;
   bool _isConnected = false;
   bool _isConnecting = false;
   int? _latencyMs;
@@ -72,6 +96,8 @@ class _HomeShellState extends State<HomeShell> {
   bool _autoRefresh = false;
   int _telemetryRefreshSeconds = 3;
   Timer? _pollTimer;
+
+  AppStrings get _l10n => AppStrings(_language);
 
   Conversation get _activeConversation {
     final found = _conversations
@@ -92,8 +118,12 @@ class _HomeShellState extends State<HomeShell> {
   void initState() {
     super.initState();
     _store = widget.store ?? FileLocalStore();
+    _language = widget.initialLanguage;
     _activeConversationId = _conversations.first.id;
     _loadState();
+    if (widget.autoScanOnStart) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _scanLan());
+    }
   }
 
   @override
@@ -107,11 +137,13 @@ class _HomeShellState extends State<HomeShell> {
     final loaded = await _store.load();
     if (!mounted) return;
     setState(() {
+      _language = parseAppLanguage(loaded.language);
       if (loaded.servers.isNotEmpty) {
         _servers = List.of(loaded.servers);
         _activeServerId = loaded.activeServerId ?? _servers.first.id;
-        final active = _servers.where((s) => s.id == _activeServerId).firstOrNull ??
-            _servers.first;
+        final active =
+            _servers.where((s) => s.id == _activeServerId).firstOrNull ??
+                _servers.first;
         _config = PairingConfig(
           url: active.url,
           model: active.model,
@@ -137,8 +169,30 @@ class _HomeShellState extends State<HomeShell> {
         activeConversationId: _activeConversationId,
         sampling: _sampling,
         telemetryRefreshSeconds: _telemetryRefreshSeconds,
+        language: _l10n.code,
       ),
     );
+  }
+
+  void _setLanguage(AppLanguage lang) {
+    setState(() => _language = lang);
+    _persistState();
+  }
+
+  void _toggleLanguage() {
+    _setLanguage(_language == AppLanguage.en ? AppLanguage.tr : AppLanguage.en);
+  }
+
+  Future<void> _scanLan() async {
+    if (_isScanning) return;
+    setState(() => _isScanning = true);
+    try {
+      final hosts = await _discovery.scan();
+      if (!mounted) return;
+      setState(() => _discoveredHosts = hosts);
+    } finally {
+      if (mounted) setState(() => _isScanning = false);
+    }
   }
 
   void _restartPolling() {
@@ -175,14 +229,15 @@ class _HomeShellState extends State<HomeShell> {
     setState(() {
       _isConnecting = true;
       _config = cfg;
-      _statusText = 'Connecting to ${cfg.url}...';
+      _customStatus = _l10n.connectingTo(cfg.url);
     });
     try {
       final probe = await StrustClient(cfg).probeConnection();
       if (!mounted) return;
-      final selectedModel = (cfg.model != null && probe.models.contains(cfg.model))
-          ? cfg.model
-          : (probe.models.isNotEmpty ? probe.models.first : cfg.model);
+      final selectedModel =
+          (cfg.model != null && probe.models.contains(cfg.model))
+              ? cfg.model
+              : (probe.models.isNotEmpty ? probe.models.first : cfg.model);
       setState(() {
         _models = probe.models;
         _config = PairingConfig(
@@ -193,7 +248,7 @@ class _HomeShellState extends State<HomeShell> {
         _isConnected = true;
         _latencyMs = probe.latencyMs;
         _hasTelemetry = probe.hasTelemetry;
-        _statusText = 'Connected · ${probe.models.length} model(s)';
+        _customStatus = _l10n.connectedModels(probe.models.length);
       });
       if (probe.hasTelemetry) {
         _refreshTelemetry();
@@ -205,7 +260,7 @@ class _HomeShellState extends State<HomeShell> {
         _isConnected = false;
         _latencyMs = null;
         _hasTelemetry = false;
-        _statusText = 'Connection failed: $e';
+        _customStatus = _l10n.connectionFailed('$e');
       });
     } finally {
       if (mounted) {
@@ -242,7 +297,7 @@ class _HomeShellState extends State<HomeShell> {
     });
     _persistState();
     ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text('Saved "$name"')),
+      SnackBar(content: Text(_l10n.savedServerMsg(name))),
     );
   }
 
@@ -315,7 +370,7 @@ class _HomeShellState extends State<HomeShell> {
     });
     _persistState();
     ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('Conversations cleared')),
+      SnackBar(content: Text(_l10n.conversationsCleared)),
     );
   }
 
@@ -405,7 +460,7 @@ class _HomeShellState extends State<HomeShell> {
       }
     } catch (e) {
       if (!token.isCancelled && mounted) {
-        setState(() => assistantMsg.content = 'Error: $e');
+        setState(() => assistantMsg.content = '${_l10n.errorPrefix}: $e');
       }
     } finally {
       if (mounted) {
@@ -429,12 +484,16 @@ class _HomeShellState extends State<HomeShell> {
 
   @override
   Widget build(BuildContext context) {
+    final l10n = _l10n;
+    final statusText = _customStatus ?? l10n.notConnectedYet;
+
     final pages = [
       ChatScreen(
         conversation: _activeConversation,
         conversations: _conversations,
         models: _models,
         activeModel: _config.model,
+        contextLimit: _telemetry?.contextLength ?? 4096,
         sampling: _sampling,
         isStreaming: _isStreaming,
         isConnected: _isConnected,
@@ -457,11 +516,14 @@ class _HomeShellState extends State<HomeShell> {
         savedServers: _servers,
         activeServerId: _activeServerId,
         models: _models,
-        statusText: _statusText,
+        discoveredHosts: _discoveredHosts,
+        isScanning: _isScanning,
+        statusText: statusText,
         isConnected: _isConnected,
         isBusy: _isConnecting,
         latencyMs: _latencyMs,
         hasTelemetry: _hasTelemetry,
+        onScanLan: _scanLan,
         onConnect: _connect,
         onSaveServer: _saveServer,
         onSelectServer: _selectServer,
@@ -482,6 +544,8 @@ class _HomeShellState extends State<HomeShell> {
         },
       ),
       SettingsScreen(
+        language: _language,
+        onLanguageChanged: _setLanguage,
         sampling: _sampling,
         telemetryRefreshSeconds: _telemetryRefreshSeconds,
         conversationCount: _conversations.length,
@@ -499,79 +563,100 @@ class _HomeShellState extends State<HomeShell> {
       ),
     ];
 
-    return Scaffold(
-      appBar: AppBar(
-        title: Row(
-          children: [
-            Container(
-              width: 8,
-              height: 8,
-              margin: const EdgeInsets.only(right: 8),
-              decoration: BoxDecoration(
-                shape: BoxShape.circle,
-                color: _isConnected ? StrustTheme.success : StrustTheme.textMuted,
+    return AppStringsScope(
+      strings: l10n,
+      child: Scaffold(
+        appBar: AppBar(
+          title: Row(
+            children: [
+              Container(
+                width: 8,
+                height: 8,
+                margin: const EdgeInsets.only(right: 8),
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color:
+                      _isConnected ? StrustTheme.success : StrustTheme.textMuted,
+                ),
               ),
-            ),
-            const Text(
-              'Strust',
-              style: TextStyle(fontWeight: FontWeight.w700, fontSize: 18),
-            ),
-          ],
-        ),
-        actions: [
-          if (_latencyMs != null)
-            Padding(
-              padding: const EdgeInsets.only(right: 6),
+              const Text(
+                'Strust',
+                style: TextStyle(fontWeight: FontWeight.w700, fontSize: 18),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              style: TextButton.styleFrom(
+                visualDensity: VisualDensity.compact,
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+                minimumSize: Size.zero,
+              ),
+              onPressed: _toggleLanguage,
               child: Text(
-                '${_latencyMs}ms',
+                l10n.isTr ? 'TR' : 'EN',
                 style: const TextStyle(
-                  fontSize: 11,
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w700,
                   fontFamily: 'monospace',
-                  color: StrustTheme.success,
+                  color: StrustTheme.accent,
                 ),
               ),
             ),
-          Padding(
-            padding: const EdgeInsets.only(right: 12),
-            child: Chip(
-              visualDensity: VisualDensity.compact,
-              label: Text(
-                _config.model ?? 'no model',
-                style: const TextStyle(fontSize: 11.5),
+            if (_latencyMs != null)
+              Padding(
+                padding: const EdgeInsets.only(right: 6),
+                child: Text(
+                  '${_latencyMs}ms',
+                  style: const TextStyle(
+                    fontSize: 11,
+                    fontFamily: 'monospace',
+                    color: StrustTheme.success,
+                  ),
+                ),
+              ),
+            Padding(
+              padding: const EdgeInsets.only(right: 12),
+              child: Chip(
+                visualDensity: VisualDensity.compact,
+                label: Text(
+                  _config.model ?? l10n.noModel,
+                  style: const TextStyle(fontSize: 11.5),
+                ),
               ),
             ),
-          ),
-        ],
-      ),
-      body: IndexedStack(index: _tab, children: pages),
-      bottomNavigationBar: NavigationBar(
-        selectedIndex: _tab,
-        onDestinationSelected: (i) {
-          setState(() => _tab = i);
-          if (i == 2 && _isConnected && _telemetry == null) {
-            _refreshTelemetry();
-          }
-        },
-        destinations: const [
-          NavigationDestination(
-            icon: Icon(Icons.chat_bubble_outline),
-            selectedIcon: Icon(Icons.chat_bubble),
-            label: 'Chat',
-          ),
-          NavigationDestination(
-            icon: Icon(Icons.qr_code_2),
-            label: 'Connect',
-          ),
-          NavigationDestination(
-            icon: Icon(Icons.speed),
-            label: 'Monitor',
-          ),
-          NavigationDestination(
-            icon: Icon(Icons.settings_outlined),
-            selectedIcon: Icon(Icons.settings),
-            label: 'Settings',
-          ),
-        ],
+          ],
+        ),
+        body: IndexedStack(index: _tab, children: pages),
+        bottomNavigationBar: NavigationBar(
+          selectedIndex: _tab,
+          onDestinationSelected: (i) {
+            setState(() => _tab = i);
+            if (i == 2 && _isConnected && _telemetry == null) {
+              _refreshTelemetry();
+            }
+          },
+          destinations: [
+            NavigationDestination(
+              icon: const Icon(Icons.chat_bubble_outline),
+              selectedIcon: const Icon(Icons.chat_bubble),
+              label: l10n.tabChat,
+            ),
+            NavigationDestination(
+              icon: const Icon(Icons.qr_code_2),
+              label: l10n.tabConnect,
+            ),
+            NavigationDestination(
+              icon: const Icon(Icons.speed),
+              label: l10n.tabMonitor,
+            ),
+            NavigationDestination(
+              icon: const Icon(Icons.settings_outlined),
+              selectedIcon: const Icon(Icons.settings),
+              label: l10n.tabSettings,
+            ),
+          ],
+        ),
       ),
     );
   }

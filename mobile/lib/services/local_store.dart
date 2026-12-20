@@ -1,6 +1,8 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:path_provider/path_provider.dart';
+
 import '../models/chat_models.dart';
 
 abstract class LocalStore {
@@ -24,21 +26,33 @@ class MemoryLocalStore implements LocalStore {
 }
 
 class FileLocalStore implements LocalStore {
-  final File file;
+  File? _file;
 
-  FileLocalStore({File? file}) : file = file ?? _defaultStateFile();
+  FileLocalStore({File? file}) {
+    _file = file;
+  }
 
-  static File _defaultStateFile() {
+  Future<File> _resolveFile() async {
+    if (_file != null) return _file!;
+    if (Platform.isAndroid || Platform.isIOS) {
+      try {
+        final dir = await getApplicationDocumentsDirectory();
+        _file = File('${dir.path}/mobile_state.json');
+        return _file!;
+      } catch (_) {}
+    }
     final home = Platform.environment['HOME'] ??
         Platform.environment['USERPROFILE'] ??
         Directory.systemTemp.path;
     final dir = Directory('$home/.strust');
-    return File('${dir.path}/mobile_state.json');
+    _file = File('${dir.path}/mobile_state.json');
+    return _file!;
   }
 
   @override
   Future<PersistedAppState> load() async {
     try {
+      final file = await _resolveFile();
       if (!await file.exists()) {
         return const PersistedAppState();
       }
@@ -59,6 +73,7 @@ class FileLocalStore implements LocalStore {
   @override
   Future<void> save(PersistedAppState state) async {
     try {
+      final file = await _resolveFile();
       await file.parent.create(recursive: true);
       final tmp = File('${file.path}.tmp');
       await tmp.writeAsString(state.encode(), flush: true);

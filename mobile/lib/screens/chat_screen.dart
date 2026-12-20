@@ -1,6 +1,7 @@
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../l10n/app_strings.dart';
 import '../models/chat_models.dart';
 import '../theme/strust_theme.dart';
 import '../widgets/markdown_text.dart';
@@ -11,6 +12,7 @@ class ChatScreen extends StatefulWidget {
   final List<Conversation> conversations;
   final List<String> models;
   final String? activeModel;
+  final int contextLimit;
   final SamplingSettings sampling;
   final bool isStreaming;
   final bool isConnected;
@@ -31,6 +33,7 @@ class ChatScreen extends StatefulWidget {
     required this.conversations,
     required this.models,
     required this.activeModel,
+    this.contextLimit = 4096,
     required this.sampling,
     required this.isStreaming,
     required this.isConnected,
@@ -84,11 +87,21 @@ class _ChatScreenState extends State<ChatScreen> {
     widget.onSend(text);
   }
 
+  void _exportMarkdown() {
+    final l10n = context.l10n;
+    final md = widget.conversation.toMarkdown();
+    Clipboard.setData(ClipboardData(text: md));
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(l10n.markdownCopied)),
+    );
+  }
+
   void _openConversationsSheet() {
     showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
       builder: (ctx) {
+        final l10n = context.l10n;
         return SafeArea(
           child: ConstrainedBox(
             constraints: BoxConstraints(
@@ -102,19 +115,28 @@ class _ChatScreenState extends State<ChatScreen> {
                   child: Row(
                     children: [
                       Text(
-                        'Conversations',
+                        l10n.conversations,
                         style: Theme.of(ctx).textTheme.titleMedium?.copyWith(
                               fontWeight: FontWeight.w600,
                             ),
                       ),
                       const Spacer(),
+                      if (widget.conversation.messages.isNotEmpty)
+                        IconButton(
+                          tooltip: l10n.exportMarkdown,
+                          icon: const Icon(Icons.description_outlined, size: 19),
+                          onPressed: () {
+                            Navigator.of(ctx).pop();
+                            _exportMarkdown();
+                          },
+                        ),
                       FilledButton.tonalIcon(
                         onPressed: () {
                           Navigator.of(ctx).pop();
                           widget.onNewConversation();
                         },
                         icon: const Icon(Icons.add, size: 18),
-                        label: const Text('New'),
+                        label: Text(l10n.newLabel),
                       ),
                     ],
                   ),
@@ -145,7 +167,10 @@ class _ChatScreenState extends State<ChatScreen> {
                           overflow: TextOverflow.ellipsis,
                         ),
                         subtitle: Text(
-                          '${conv.messages.length} msg · ~${conv.estimatedTokens} tok',
+                          l10n.convSubtitle(
+                            conv.messages.length,
+                            conv.estimatedTokens,
+                          ),
                           style: const TextStyle(
                             fontSize: 11,
                             color: StrustTheme.textMuted,
@@ -194,45 +219,57 @@ class _ChatScreenState extends State<ChatScreen> {
     }
     showModalBottomSheet<void>(
       context: context,
-      builder: (ctx) => SafeArea(
-        child: ListView(
-          shrinkWrap: true,
-          padding: const EdgeInsets.symmetric(vertical: 8),
-          children: [
-            const Padding(
-              padding: EdgeInsets.fromLTRB(16, 8, 16, 8),
-              child: Text(
-                'Select model',
-                style: TextStyle(fontWeight: FontWeight.w600, fontSize: 16),
-              ),
-            ),
-            const Divider(height: 1),
-            for (final m in widget.models)
-              ListTile(
-                leading: Icon(
-                  m == widget.activeModel
-                      ? Icons.radio_button_checked
-                      : Icons.radio_button_off,
-                  color: m == widget.activeModel
-                      ? StrustTheme.accent
-                      : StrustTheme.textSecondary,
+      builder: (ctx) {
+        final l10n = context.l10n;
+        return SafeArea(
+          child: ListView(
+            shrinkWrap: true,
+            padding: const EdgeInsets.symmetric(vertical: 8),
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
+                child: Text(
+                  l10n.selectModel,
+                  style: const TextStyle(
+                    fontWeight: FontWeight.w600,
+                    fontSize: 16,
+                  ),
                 ),
-                title: Text(m, overflow: TextOverflow.ellipsis),
-                onTap: () {
-                  Navigator.of(ctx).pop();
-                  widget.onSelectModel(m);
-                },
               ),
-          ],
-        ),
-      ),
+              const Divider(height: 1),
+              for (final m in widget.models)
+                ListTile(
+                  leading: Icon(
+                    m == widget.activeModel
+                        ? Icons.radio_button_checked
+                        : Icons.radio_button_off,
+                    color: m == widget.activeModel
+                        ? StrustTheme.accent
+                        : StrustTheme.textSecondary,
+                  ),
+                  title: Text(m, overflow: TextOverflow.ellipsis),
+                  onTap: () {
+                    Navigator.of(ctx).pop();
+                    widget.onSelectModel(m);
+                  },
+                ),
+            ],
+          ),
+        );
+      },
     );
   }
 
   @override
   Widget build(BuildContext context) {
+    final l10n = context.l10n;
     final messages = widget.conversation.messages;
     final approxTokens = widget.conversation.estimatedTokens;
+    final limit = widget.contextLimit > 0 ? widget.contextLimit : 4096;
+    final ratio = (approxTokens / limit).clamp(0.0, 1.0);
+    final ringColor = ratio > 0.85
+        ? StrustTheme.danger
+        : (ratio > 0.65 ? StrustTheme.warning : StrustTheme.accent);
 
     return Column(
       children: [
@@ -253,7 +290,7 @@ class _ChatScreenState extends State<ChatScreen> {
                 onPressed: _openConversationsSheet,
                 icon: const Icon(Icons.forum_outlined, size: 16),
                 label: ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 140),
+                  constraints: const BoxConstraints(maxWidth: 130),
                   child: Text(
                     widget.conversation.title,
                     overflow: TextOverflow.ellipsis,
@@ -263,19 +300,40 @@ class _ChatScreenState extends State<ChatScreen> {
               ),
               const SizedBox(width: 4),
               if (approxTokens > 0)
-                Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
-                  decoration: BoxDecoration(
-                    color: StrustTheme.surfaceElevated,
-                    borderRadius: BorderRadius.circular(20),
-                    border: Border.all(color: StrustTheme.border),
-                  ),
-                  child: Text(
-                    '~$approxTokens tok',
-                    style: const TextStyle(
-                      fontSize: 11,
-                      fontFamily: 'monospace',
-                      color: StrustTheme.textSecondary,
+                Tooltip(
+                  message: l10n.contextTooltip(approxTokens, limit),
+                  child: Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+                    decoration: BoxDecoration(
+                      color: StrustTheme.surfaceElevated,
+                      borderRadius: BorderRadius.circular(20),
+                      border: Border.all(color: StrustTheme.border),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        SizedBox(
+                          width: 12,
+                          height: 12,
+                          child: CircularProgressIndicator(
+                            value: ratio,
+                            strokeWidth: 2,
+                            backgroundColor: StrustTheme.border,
+                            valueColor:
+                                AlwaysStoppedAnimation<Color>(ringColor),
+                          ),
+                        ),
+                        const SizedBox(width: 5),
+                        Text(
+                          '~$approxTokens',
+                          style: const TextStyle(
+                            fontSize: 11,
+                            fontFamily: 'monospace',
+                            color: StrustTheme.textSecondary,
+                          ),
+                        ),
+                      ],
                     ),
                   ),
                 ),
@@ -284,7 +342,7 @@ class _ChatScreenState extends State<ChatScreen> {
                 visualDensity: VisualDensity.compact,
                 padding: const EdgeInsets.symmetric(horizontal: 4),
                 label: Text(
-                  widget.activeModel ?? 'Select model',
+                  widget.activeModel ?? l10n.selectModel,
                   style: const TextStyle(fontSize: 11.5),
                   overflow: TextOverflow.ellipsis,
                 ),
@@ -298,7 +356,7 @@ class _ChatScreenState extends State<ChatScreen> {
                 onPressed: _openModelPicker,
               ),
               IconButton(
-                tooltip: 'New chat',
+                tooltip: l10n.newChat,
                 visualDensity: VisualDensity.compact,
                 icon: const Icon(Icons.edit_square, size: 18),
                 onPressed: widget.isStreaming ? null : widget.onNewConversation,
@@ -349,7 +407,7 @@ class _ChatScreenState extends State<ChatScreen> {
               crossAxisAlignment: CrossAxisAlignment.end,
               children: [
                 IconButton(
-                  tooltip: 'Response settings',
+                  tooltip: l10n.responseSettings,
                   icon: const Icon(Icons.tune, size: 20),
                   color: StrustTheme.textSecondary,
                   onPressed: _openSamplingSheet,
@@ -360,8 +418,8 @@ class _ChatScreenState extends State<ChatScreen> {
                     minLines: 1,
                     maxLines: 5,
                     textInputAction: TextInputAction.send,
-                    decoration: const InputDecoration(
-                      hintText: 'Message Strust...',
+                    decoration: InputDecoration(
+                      hintText: l10n.messageHint,
                     ),
                     onSubmitted: (_) => _submit(),
                   ),
@@ -373,13 +431,13 @@ class _ChatScreenState extends State<ChatScreen> {
                       backgroundColor: StrustTheme.danger,
                       foregroundColor: Colors.white,
                     ),
-                    tooltip: 'Stop generation',
+                    tooltip: l10n.stopGeneration,
                     onPressed: widget.onStop,
                     icon: const Icon(Icons.stop_rounded),
                   )
                 else
                   IconButton.filled(
-                    tooltip: 'Send message',
+                    tooltip: l10n.sendMessage,
                     onPressed: () => _submit(),
                     icon: const Icon(Icons.arrow_upward_rounded),
                   ),
@@ -403,14 +461,9 @@ class _EmptyChatView extends StatelessWidget {
     required this.onQuickPrompt,
   });
 
-  static const _starters = [
-    'Summarize how MoE expert offloading saves VRAM.',
-    'Write a clean Rust CLI subcommand parser example.',
-    'Explain prefill vs decode throughput bottlenecks.',
-  ];
-
   @override
   Widget build(BuildContext context) {
+    final l10n = context.l10n;
     return Center(
       child: SingleChildScrollView(
         padding: const EdgeInsets.all(24),
@@ -423,7 +476,9 @@ class _EmptyChatView extends StatelessWidget {
               decoration: BoxDecoration(
                 color: StrustTheme.accentSoft,
                 borderRadius: BorderRadius.circular(16),
-                border: Border.all(color: StrustTheme.accent.withValues(alpha: 0.4)),
+                border: Border.all(
+                  color: StrustTheme.accent.withValues(alpha: 0.4),
+                ),
               ),
               child: const Icon(
                 Icons.bolt_rounded,
@@ -433,16 +488,14 @@ class _EmptyChatView extends StatelessWidget {
             ),
             const SizedBox(height: 14),
             Text(
-              isConnected ? 'Ready to chat' : 'Connect to a Strata server',
+              isConnected ? l10n.readyToChat : l10n.connectToServerTitle,
               style: Theme.of(context).textTheme.titleMedium?.copyWith(
                     fontWeight: FontWeight.w600,
                   ),
             ),
             const SizedBox(height: 6),
             Text(
-              isConnected
-                  ? 'Pick a starter prompt or type a message below.'
-                  : 'Pair with `strata qr` on the Connect tab to stream responses.',
+              isConnected ? l10n.readyToChatHint : l10n.connectToServerHint,
               textAlign: TextAlign.center,
               style: const TextStyle(
                 fontSize: 13,
@@ -454,7 +507,7 @@ class _EmptyChatView extends StatelessWidget {
               FilledButton.icon(
                 onPressed: onConnect,
                 icon: const Icon(Icons.qr_code_2),
-                label: const Text('Open Connect'),
+                label: Text(l10n.openConnect),
               )
             else
               Wrap(
@@ -462,7 +515,7 @@ class _EmptyChatView extends StatelessWidget {
                 runSpacing: 8,
                 alignment: WrapAlignment.center,
                 children: [
-                  for (final prompt in _starters)
+                  for (final prompt in l10n.starterPrompts)
                     ActionChip(
                       label: Text(
                         prompt,
@@ -498,6 +551,7 @@ class _MessageBubble extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final l10n = context.l10n;
     final isUser = message.role == 'user';
     final maxWidth = MediaQuery.of(context).size.width * 0.88;
 
@@ -542,8 +596,8 @@ class _MessageBubble extends StatelessWidget {
                       ),
                       title: Text(
                         isStreamingHere && message.content.isEmpty
-                            ? 'Thinking…'
-                            : 'Thinking',
+                            ? l10n.thinkingActive
+                            : l10n.thinkingTitle,
                         style: const TextStyle(
                           fontSize: 12,
                           color: StrustTheme.textSecondary,
@@ -564,18 +618,18 @@ class _MessageBubble extends StatelessWidget {
                   ),
                 ),
               if (message.content.isEmpty && isStreamingHere)
-                const Row(
+                Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    SizedBox(
+                    const SizedBox(
                       width: 12,
                       height: 12,
                       child: CircularProgressIndicator(strokeWidth: 2),
                     ),
-                    SizedBox(width: 8),
+                    const SizedBox(width: 8),
                     Text(
-                      'Generating…',
-                      style: TextStyle(
+                      l10n.generating,
+                      style: const TextStyle(
                         fontSize: 13,
                         color: StrustTheme.textSecondary,
                       ),
@@ -619,13 +673,13 @@ class _MessageBubble extends StatelessWidget {
                   ],
                   _MiniIconButton(
                     icon: Icons.copy,
-                    tooltip: 'Copy message',
+                    tooltip: l10n.copyMessage,
                     onTap: () {
                       Clipboard.setData(ClipboardData(text: message.content));
                       ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(
-                          content: Text('Copied to clipboard'),
-                          duration: Duration(seconds: 1),
+                        SnackBar(
+                          content: Text(l10n.copiedToClipboard),
+                          duration: const Duration(seconds: 1),
                         ),
                       );
                     },
@@ -633,13 +687,13 @@ class _MessageBubble extends StatelessWidget {
                   if (canRegenerate)
                     _MiniIconButton(
                       icon: Icons.refresh,
-                      tooltip: 'Regenerate',
+                      tooltip: l10n.regenerate,
                       onTap: onRegenerate,
                     ),
                   if (!isStreamingHere)
                     _MiniIconButton(
                       icon: Icons.delete_outline,
-                      tooltip: 'Delete',
+                      tooltip: l10n.delete,
                       onTap: onDelete,
                     ),
                 ],

@@ -26,6 +26,7 @@ class SlotStatus {
 
 class TelemetrySnapshot {
   final String? modelName;
+  final int? contextLength;
   final int? slotsTotal;
   final int? slotsOccupied;
   final int? activeRequests;
@@ -34,6 +35,13 @@ class TelemetrySnapshot {
   final double? prefillTokS;
   final double? ramUsedGiB;
   final double? ramTotalGiB;
+  final String? gpuName;
+  final String? gpuArch;
+  final int? vramUsedMiB;
+  final int? vramBudgetMiB;
+  final int? expertsOnGpu;
+  final int? expertsTotal;
+  final int? gpuUsageLimit;
   final String? topologyMode;
   final int? gpuCount;
   final List<SlotStatus> slots;
@@ -41,6 +49,7 @@ class TelemetrySnapshot {
 
   const TelemetrySnapshot({
     this.modelName,
+    this.contextLength,
     this.slotsTotal,
     this.slotsOccupied,
     this.activeRequests,
@@ -49,6 +58,13 @@ class TelemetrySnapshot {
     this.prefillTokS,
     this.ramUsedGiB,
     this.ramTotalGiB,
+    this.gpuName,
+    this.gpuArch,
+    this.vramUsedMiB,
+    this.vramBudgetMiB,
+    this.expertsOnGpu,
+    this.expertsTotal,
+    this.gpuUsageLimit,
     this.topologyMode,
     this.gpuCount,
     this.slots = const [],
@@ -60,6 +76,7 @@ class TelemetrySnapshot {
     final work = json['work'] as Map<String, dynamic>?;
     final rates = json['rates'] as Map<String, dynamic>?;
     final ram = json['ram'] as Map<String, dynamic>?;
+    final gpu = json['gpu'] as Map<String, dynamic>?;
     final topology = json['topology'] as Map<String, dynamic>?;
     final rawSlots = (work?['slots'] as List?) ?? const [];
     final rawRequests = (work?['requests'] as List?) ?? const [];
@@ -92,6 +109,7 @@ class TelemetrySnapshot {
 
     return TelemetrySnapshot(
       modelName: model?['name']?.toString() ?? model?['id']?.toString(),
+      contextLength: (model?['context'] as num?)?.toInt(),
       slotsTotal: (work?['slots_effective'] as num?)?.toInt() ??
           (slots.isNotEmpty ? slots.length : null),
       slotsOccupied: (work?['occupied_slots'] as num?)?.toInt() ?? occupied,
@@ -106,6 +124,13 @@ class TelemetrySnapshot {
           (rates?['prompt_tok_s'] as num?)?.toDouble(),
       ramUsedGiB: (ram?['used_gib'] as num?)?.toDouble() ?? toGiB(ram?['used_bytes']),
       ramTotalGiB: (ram?['total_gib'] as num?)?.toDouble() ?? toGiB(ram?['total_bytes']),
+      gpuName: gpu?['name']?.toString(),
+      gpuArch: gpu?['arch']?.toString(),
+      vramUsedMiB: (gpu?['vram_used_mib'] as num?)?.toInt(),
+      vramBudgetMiB: (gpu?['vram_budget_mib'] as num?)?.toInt(),
+      expertsOnGpu: (gpu?['experts_on_gpu'] as num?)?.toInt(),
+      expertsTotal: (gpu?['experts_total'] as num?)?.toInt(),
+      gpuUsageLimit: (gpu?['gpu_usage_limit'] as num?)?.toInt(),
       topologyMode: topology?['mode']?.toString(),
       gpuCount: (topology?['gpu_count'] as num?)?.toInt() ??
           (stages.isNotEmpty ? stages.length : null),

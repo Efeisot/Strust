@@ -1,5 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 
+import '../l10n/app_strings.dart';
 import '../models/pairing.dart';
 import '../models/telemetry.dart';
 import '../theme/strust_theme.dart';
@@ -36,6 +37,7 @@ class _MonitorScreenState extends State<MonitorScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final l10n = context.l10n;
     final snap = widget.telemetry;
     final rows = estimateMultiUserSpeed(
       baseTokS: snap?.decodeTokS != null && snap!.decodeTokS! > 1
@@ -51,20 +53,20 @@ class _MonitorScreenState extends State<MonitorScreen> {
         Row(
           children: [
             Text(
-              'Live Telemetry',
+              l10n.liveTelemetry,
               style: Theme.of(context).textTheme.titleMedium?.copyWith(
                     fontWeight: FontWeight.w600,
                   ),
             ),
             const Spacer(),
             FilterChip(
-              label: Text('Auto (${widget.refreshSeconds}s)'),
+              label: Text(l10n.autoChip(widget.refreshSeconds)),
               selected: widget.autoRefresh,
               onSelected: widget.onAutoRefreshChanged,
               visualDensity: VisualDensity.compact,
             ),
             IconButton(
-              tooltip: 'Refresh now',
+              tooltip: l10n.refreshNow,
               icon: const Icon(Icons.refresh, size: 20),
               onPressed: widget.onRefreshNow,
             ),
@@ -73,12 +75,15 @@ class _MonitorScreenState extends State<MonitorScreen> {
         const SizedBox(height: 8),
 
         if (!widget.isConnected)
-          const Card(
+          Card(
             child: Padding(
-              padding: EdgeInsets.all(14),
+              padding: const EdgeInsets.all(14),
               child: Text(
-                'Connect to a server on the Connect tab to poll `/v1/telemetry` and `/v1/activity`.',
-                style: TextStyle(color: StrustTheme.textSecondary, fontSize: 13),
+                l10n.monitorConnectHint,
+                style: const TextStyle(
+                  color: StrustTheme.textSecondary,
+                  fontSize: 13,
+                ),
               ),
             ),
           )
@@ -87,8 +92,11 @@ class _MonitorScreenState extends State<MonitorScreen> {
             child: Padding(
               padding: const EdgeInsets.all(14),
               child: Text(
-                'Telemetry unavailable: ${widget.telemetryError}',
-                style: const TextStyle(color: StrustTheme.warning, fontSize: 13),
+                l10n.telemetryUnavailable(widget.telemetryError!),
+                style: const TextStyle(
+                  color: StrustTheme.warning,
+                  fontSize: 13,
+                ),
               ),
             ),
           )
@@ -102,7 +110,7 @@ class _MonitorScreenState extends State<MonitorScreen> {
             childAspectRatio: 1.85,
             children: [
               _MetricTile(
-                label: 'Decode',
+                label: l10n.decodeLabel,
                 value: snap.decodeTokS != null
                     ? '${snap.decodeTokS!.toStringAsFixed(1)} t/s'
                     : '—',
@@ -110,7 +118,7 @@ class _MonitorScreenState extends State<MonitorScreen> {
                 color: StrustTheme.accent,
               ),
               _MetricTile(
-                label: 'Prefill',
+                label: l10n.prefillLabel,
                 value: snap.prefillTokS != null
                     ? '${snap.prefillTokS!.toStringAsFixed(0)} t/s'
                     : '—',
@@ -118,7 +126,7 @@ class _MonitorScreenState extends State<MonitorScreen> {
                 color: StrustTheme.success,
               ),
               _MetricTile(
-                label: 'Slots',
+                label: l10n.slotsLabel,
                 value: snap.slotsTotal != null
                     ? '${snap.slotsOccupied ?? 0} / ${snap.slotsTotal}'
                     : '—',
@@ -126,7 +134,7 @@ class _MonitorScreenState extends State<MonitorScreen> {
                 color: StrustTheme.warning,
               ),
               _MetricTile(
-                label: 'RAM',
+                label: l10n.ramLabel,
                 value: snap.ramUsedGiB != null && snap.ramTotalGiB != null
                     ? '${snap.ramUsedGiB!.toStringAsFixed(1)} / ${snap.ramTotalGiB!.toStringAsFixed(0)} G'
                     : '—',
@@ -135,6 +143,108 @@ class _MonitorScreenState extends State<MonitorScreen> {
               ),
             ],
           ),
+          if (snap.gpuName != null ||
+              snap.vramBudgetMiB != null ||
+              snap.expertsTotal != null) ...[
+            const SizedBox(height: 10),
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(12),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        const Icon(
+                          Icons.developer_board,
+                          size: 16,
+                          color: StrustTheme.accent,
+                        ),
+                        const SizedBox(width: 8),
+                        Text(
+                          l10n.gpuCardTitle,
+                          style: const TextStyle(
+                            fontWeight: FontWeight.w600,
+                            fontSize: 13,
+                          ),
+                        ),
+                        const Spacer(),
+                        if (snap.gpuArch != null && snap.gpuArch!.isNotEmpty)
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 6,
+                              vertical: 2,
+                            ),
+                            decoration: BoxDecoration(
+                              color: StrustTheme.accentSoft,
+                              borderRadius: BorderRadius.circular(6),
+                            ),
+                            child: Text(
+                              snap.gpuArch!,
+                              style: const TextStyle(
+                                fontSize: 10.5,
+                                fontFamily: 'monospace',
+                                color: StrustTheme.accent,
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: 6),
+                    if (snap.gpuName != null)
+                      Text(
+                        snap.gpuName!,
+                        style: const TextStyle(
+                          fontSize: 12.5,
+                          color: StrustTheme.textPrimary,
+                        ),
+                      ),
+                    const SizedBox(height: 4),
+                    Wrap(
+                      spacing: 12,
+                      runSpacing: 4,
+                      children: [
+                        if (snap.vramUsedMiB != null &&
+                            snap.vramBudgetMiB != null &&
+                            snap.vramBudgetMiB! > 0)
+                          Text(
+                            'VRAM: ${snap.vramUsedMiB} / ${snap.vramBudgetMiB} MiB',
+                            style: const TextStyle(
+                              fontSize: 11.5,
+                              fontFamily: 'monospace',
+                              color: StrustTheme.textSecondary,
+                            ),
+                          ),
+                        if (snap.expertsOnGpu != null &&
+                            snap.expertsTotal != null &&
+                            snap.expertsTotal! > 0)
+                          Text(
+                            l10n.expertsSummary(
+                              snap.expertsOnGpu!,
+                              snap.expertsTotal!,
+                            ),
+                            style: const TextStyle(
+                              fontSize: 11.5,
+                              fontFamily: 'monospace',
+                              color: StrustTheme.textSecondary,
+                            ),
+                          ),
+                        if (snap.gpuUsageLimit != null)
+                          Text(
+                            l10n.gpuUsageLimit(snap.gpuUsageLimit!),
+                            style: const TextStyle(
+                              fontSize: 11.5,
+                              fontFamily: 'monospace',
+                              color: StrustTheme.textSecondary,
+                            ),
+                          ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
           if (snap.topologyMode != null || snap.gpuCount != null) ...[
             const SizedBox(height: 10),
             Card(
@@ -175,9 +285,12 @@ class _MonitorScreenState extends State<MonitorScreen> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    const Text(
-                      'Active Slots',
-                      style: TextStyle(fontWeight: FontWeight.w600, fontSize: 13),
+                    Text(
+                      l10n.activeSlots,
+                      style: const TextStyle(
+                        fontWeight: FontWeight.w600,
+                        fontSize: 13,
+                      ),
                     ),
                     const SizedBox(height: 8),
                     for (final s in snap.slots.take(8))
@@ -250,7 +363,7 @@ class _MonitorScreenState extends State<MonitorScreen> {
         if (widget.activity.isNotEmpty) ...[
           const SizedBox(height: 16),
           Text(
-            'Recent Activity',
+            l10n.recentActivity,
             style: Theme.of(context).textTheme.titleMedium?.copyWith(
                   fontWeight: FontWeight.w600,
                 ),
@@ -301,7 +414,7 @@ class _MonitorScreenState extends State<MonitorScreen> {
 
         // Multi-user speed estimator (matching `strata estimate`)
         Text(
-          'Multi-user speed estimate',
+          l10n.speedEstimatorTitle,
           style: Theme.of(context).textTheme.titleMedium?.copyWith(
                 fontWeight: FontWeight.w600,
               ),
@@ -314,7 +427,7 @@ class _MonitorScreenState extends State<MonitorScreen> {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 Text(
-                  '1-user baseline: ${_baseTokS.toStringAsFixed(1)} tok/s',
+                  l10n.baselineSpeed(_baseTokS),
                   style: const TextStyle(fontSize: 13),
                 ),
                 Slider(
@@ -325,7 +438,7 @@ class _MonitorScreenState extends State<MonitorScreen> {
                   onChanged: (v) => setState(() => _baseTokS = v),
                 ),
                 Text(
-                  'GPU usage limit: ${_gpuLimit.round()}%',
+                  l10n.gpuUsageLimit(_gpuLimit.round()),
                   style: const TextStyle(fontSize: 13),
                 ),
                 Slider(
@@ -340,11 +453,11 @@ class _MonitorScreenState extends State<MonitorScreen> {
                   child: DataTable(
                     columnSpacing: 22,
                     horizontalMargin: 8,
-                    columns: const [
-                      DataColumn(label: Text('Users')),
-                      DataColumn(label: Text('Per User')),
-                      DataColumn(label: Text('Total')),
-                      DataColumn(label: Text('Gain')),
+                    columns: [
+                      DataColumn(label: Text(l10n.colUsers)),
+                      DataColumn(label: Text(l10n.colPerUser)),
+                      DataColumn(label: Text(l10n.colTotal)),
+                      DataColumn(label: Text(l10n.colGain)),
                     ],
                     rows: rows
                         .map(

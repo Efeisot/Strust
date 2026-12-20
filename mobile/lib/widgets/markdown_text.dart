@@ -1,6 +1,7 @@
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../l10n/app_strings.dart';
 import '../theme/strust_theme.dart';
 
 /// Lightweight pure-Flutter renderer for fenced code blocks, bold, inline code, and lists.
@@ -165,22 +166,23 @@ class _CodeBlock extends StatelessWidget {
                 const Spacer(),
                 InkWell(
                   onTap: () {
+                    final l10n = context.l10n;
                     Clipboard.setData(ClipboardData(text: code));
                     ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(
-                        content: Text('Code copied'),
-                        duration: Duration(seconds: 1),
+                      SnackBar(
+                        content: Text(l10n.codeCopied),
+                        duration: const Duration(seconds: 1),
                       ),
                     );
                   },
-                  child: const Row(
+                  child: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      Icon(Icons.copy, size: 13, color: StrustTheme.textSecondary),
-                      SizedBox(width: 4),
+                      const Icon(Icons.copy, size: 13, color: StrustTheme.textSecondary),
+                      const SizedBox(width: 4),
                       Text(
-                        'Copy',
-                        style: TextStyle(fontSize: 11, color: StrustTheme.textSecondary),
+                        context.l10n.copyLabel,
+                        style: const TextStyle(fontSize: 11, color: StrustTheme.textSecondary),
                       ),
                     ],
                   ),

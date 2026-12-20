@@ -210,12 +210,30 @@ class Conversation {
   }
 
   void autoTitleFromFirstMessage() {
-    if (title != 'New chat') return;
+    if (title != 'New chat' && title != 'Yeni sohbet') return;
     final firstUser = messages.where((m) => m.role == 'user').firstOrNull;
     if (firstUser == null) return;
     final cleaned = firstUser.content.trim().replaceAll(RegExp(r'\s+'), ' ');
     if (cleaned.isEmpty) return;
     title = cleaned.length > 36 ? '${cleaned.substring(0, 36)}…' : cleaned;
+  }
+
+  String toMarkdown() {
+    final buf = StringBuffer();
+    buf.writeln('# $title');
+    if (model != null && model!.isNotEmpty) {
+      buf.writeln('\n_Model: ${model}_');
+    }
+    buf.writeln();
+    for (final m in messages) {
+      final who = m.role == 'user' ? 'User' : (m.role == 'assistant' ? 'Assistant' : m.role);
+      buf.writeln('## $who');
+      if (m.reasoning.isNotEmpty) {
+        buf.writeln('\n> **Thinking**\n>\n> ${m.reasoning.replaceAll('\n', '\n> ')}');
+      }
+      buf.writeln('\n${m.content}\n');
+    }
+    return buf.toString().trimRight();
   }
 
   Map<String, dynamic> toJson() => {
@@ -248,6 +266,7 @@ class PersistedAppState {
   final String? activeConversationId;
   final SamplingSettings sampling;
   final int telemetryRefreshSeconds;
+  final String language;
 
   const PersistedAppState({
     this.servers = const [],
@@ -256,18 +275,20 @@ class PersistedAppState {
     this.activeConversationId,
     this.sampling = const SamplingSettings(),
     this.telemetryRefreshSeconds = 3,
+    this.language = 'en',
   });
 
   String encode() => jsonEncode(toJson());
 
   Map<String, dynamic> toJson() => {
-        'version': 1,
+        'version': 2,
         'servers': servers.map((s) => s.toJson()).toList(),
         'active_server_id': activeServerId,
         'conversations': conversations.map((c) => c.toJson()).toList(),
         'active_conversation_id': activeConversationId,
         'sampling': sampling.toJson(),
         'telemetry_refresh_seconds': telemetryRefreshSeconds,
+        'language': language,
       };
 
   factory PersistedAppState.fromJson(Map<String, dynamic> json) {
@@ -291,6 +312,7 @@ class PersistedAppState {
           : const SamplingSettings(),
       telemetryRefreshSeconds:
           ((json['telemetry_refresh_seconds'] as num?)?.toInt() ?? 3).clamp(1, 30),
+      language: json['language']?.toString() == 'tr' ? 'tr' : 'en',
     );
   }
 }

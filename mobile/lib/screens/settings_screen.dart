@@ -1,9 +1,12 @@
 import 'package:material_ui/material_ui.dart';
 
+import '../l10n/app_strings.dart';
 import '../models/chat_models.dart';
 import '../theme/strust_theme.dart';
 
 class SettingsScreen extends StatefulWidget {
+  final AppLanguage language;
+  final ValueChanged<AppLanguage> onLanguageChanged;
   final SamplingSettings sampling;
   final int telemetryRefreshSeconds;
   final int conversationCount;
@@ -14,6 +17,8 @@ class SettingsScreen extends StatefulWidget {
 
   const SettingsScreen({
     super.key,
+    required this.language,
+    required this.onLanguageChanged,
     required this.sampling,
     required this.telemetryRefreshSeconds,
     required this.conversationCount,
@@ -54,21 +59,37 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final l10n = context.l10n;
     final s = widget.sampling;
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
         _SettingsGroup(
-          title: 'Chat & System Prompt',
+          title: l10n.languageGroup,
+          icon: Icons.translate,
+          children: [
+            SegmentedButton<AppLanguage>(
+              segments: const [
+                ButtonSegment(value: AppLanguage.tr, label: Text('Türkçe (TR)')),
+                ButtonSegment(value: AppLanguage.en, label: Text('English (EN)')),
+              ],
+              selected: {widget.language},
+              onSelectionChanged: (sel) => widget.onLanguageChanged(sel.first),
+            ),
+          ],
+        ),
+        const SizedBox(height: 14),
+        _SettingsGroup(
+          title: l10n.chatSystemPromptGroup,
           icon: Icons.chat_outlined,
           children: [
             TextField(
               controller: _systemPromptCtrl,
               minLines: 2,
               maxLines: 5,
-              decoration: const InputDecoration(
-                labelText: 'Default system prompt',
-                hintText: 'You are a concise, helpful assistant.',
+              decoration: InputDecoration(
+                labelText: l10n.defaultSystemPrompt,
+                hintText: l10n.defaultSystemPromptHint,
               ),
               onChanged: (v) =>
                   widget.onSamplingChanged(s.copyWith(systemPrompt: v)),
@@ -76,10 +97,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
             const SizedBox(height: 8),
             SwitchListTile(
               contentPadding: EdgeInsets.zero,
-              title: const Text('Show thinking blocks'),
-              subtitle: const Text(
-                'Expandable reasoning section on assistant messages.',
-                style: TextStyle(fontSize: 12, color: StrustTheme.textSecondary),
+              title: Text(l10n.showThinking),
+              subtitle: Text(
+                l10n.showThinkingSubtitle,
+                style: const TextStyle(
+                  fontSize: 12,
+                  color: StrustTheme.textSecondary,
+                ),
               ),
               value: s.showThinking,
               onChanged: (v) =>
@@ -89,11 +113,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
         ),
         const SizedBox(height: 14),
         _SettingsGroup(
-          title: 'Sampling Defaults',
+          title: l10n.samplingDefaultsGroup,
           icon: Icons.tune,
           children: [
             _CompactSlider(
-              label: 'Temperature',
+              label: l10n.temperature,
               valueLabel: s.temperature.toStringAsFixed(2),
               value: s.temperature.clamp(0, 2),
               min: 0,
@@ -103,7 +127,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   widget.onSamplingChanged(s.copyWith(temperature: v)),
             ),
             _CompactSlider(
-              label: 'Top-p',
+              label: l10n.topP,
               valueLabel: s.topP.toStringAsFixed(2),
               value: s.topP.clamp(0, 1),
               min: 0,
@@ -112,7 +136,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               onChanged: (v) => widget.onSamplingChanged(s.copyWith(topP: v)),
             ),
             _CompactSlider(
-              label: 'Top-k',
+              label: l10n.topK,
               valueLabel: '${s.topK}',
               value: s.topK.toDouble().clamp(0, 200),
               min: 0,
@@ -122,7 +146,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   widget.onSamplingChanged(s.copyWith(topK: v.round())),
             ),
             _CompactSlider(
-              label: 'Repetition penalty',
+              label: l10n.repeatPenalty,
               valueLabel: s.repeatPenalty.toStringAsFixed(2),
               value: s.repeatPenalty.clamp(0.5, 2.0),
               min: 0.5,
@@ -137,18 +161,18 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 onPressed: () => widget.onSamplingChanged(
                   SamplingSettings(systemPrompt: s.systemPrompt),
                 ),
-                child: const Text('Reset sampling defaults'),
+                child: Text(l10n.resetSamplingDefaults),
               ),
             ),
           ],
         ),
         const SizedBox(height: 14),
         _SettingsGroup(
-          title: 'Telemetry',
+          title: l10n.telemetryGroup,
           icon: Icons.monitor_heart_outlined,
           children: [
             _CompactSlider(
-              label: 'Auto-refresh interval',
+              label: l10n.autoRefreshInterval,
               valueLabel: '${widget.telemetryRefreshSeconds}s',
               value: widget.telemetryRefreshSeconds.toDouble().clamp(1, 30),
               min: 1,
@@ -160,13 +184,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
         ),
         const SizedBox(height: 14),
         _SettingsGroup(
-          title: 'Storage & Data',
+          title: l10n.storageGroup,
           icon: Icons.storage_outlined,
           children: [
             ListTile(
               contentPadding: EdgeInsets.zero,
               dense: true,
-              title: const Text('Conversations stored locally'),
+              title: Text(l10n.conversationsStored),
               trailing: Text(
                 '${widget.conversationCount}',
                 style: const TextStyle(
@@ -178,7 +202,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ListTile(
               contentPadding: EdgeInsets.zero,
               dense: true,
-              title: const Text('Saved servers'),
+              title: Text(l10n.savedServersCount),
               trailing: Text(
                 '${widget.savedServerCount}',
                 style: const TextStyle(
@@ -195,25 +219,25 @@ class _SettingsScreenState extends State<SettingsScreen> {
               ),
               onPressed: widget.onClearAllChats,
               icon: const Icon(Icons.delete_sweep_outlined, size: 18),
-              label: const Text('Clear all conversations'),
+              label: Text(l10n.clearAllChats),
             ),
           ],
         ),
         const SizedBox(height: 14),
-        const Card(
+        Card(
           child: Padding(
-            padding: EdgeInsets.all(14),
+            padding: const EdgeInsets.all(14),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  'Strust Mobile',
-                  style: TextStyle(fontWeight: FontWeight.w600),
+                  l10n.aboutTitle,
+                  style: const TextStyle(fontWeight: FontWeight.w600),
                 ),
-                SizedBox(height: 4),
+                const SizedBox(height: 4),
                 Text(
-                  'Rust-first Strata companion client · OpenAI-compatible SSE chat, QR pairing, live /v1/telemetry monitor, and multi-user speed estimator.',
-                  style: TextStyle(
+                  l10n.aboutDesc,
+                  style: const TextStyle(
                     fontSize: 12,
                     color: StrustTheme.textSecondary,
                     height: 1.4,

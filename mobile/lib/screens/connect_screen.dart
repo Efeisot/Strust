@@ -1,19 +1,25 @@
 import 'package:material_ui/material_ui.dart';
 
+import '../l10n/app_strings.dart';
 import '../models/chat_models.dart';
 import '../models/pairing.dart';
+import '../services/lan_discovery.dart';
 import '../theme/strust_theme.dart';
+import 'qr_scanner_screen.dart';
 
 class ConnectScreen extends StatefulWidget {
   final PairingConfig config;
   final List<SavedServer> savedServers;
   final String? activeServerId;
   final List<String> models;
+  final List<DiscoveredHost> discoveredHosts;
+  final bool isScanning;
   final String statusText;
   final bool isConnected;
   final bool isBusy;
   final int? latencyMs;
   final bool hasTelemetry;
+  final VoidCallback onScanLan;
   final ValueChanged<PairingConfig> onConnect;
   final void Function(PairingConfig config, String name) onSaveServer;
   final ValueChanged<SavedServer> onSelectServer;
@@ -26,11 +32,14 @@ class ConnectScreen extends StatefulWidget {
     required this.savedServers,
     required this.activeServerId,
     required this.models,
+    this.discoveredHosts = const [],
+    this.isScanning = false,
     required this.statusText,
     required this.isConnected,
     required this.isBusy,
     required this.latencyMs,
     required this.hasTelemetry,
+    required this.onScanLan,
     required this.onConnect,
     required this.onSaveServer,
     required this.onSelectServer,
@@ -76,21 +85,27 @@ class _ConnectScreenState extends State<ConnectScreen> {
     super.dispose();
   }
 
-  void _applyQr() {
-    final parsed = PairingConfig.parse(_qrCtrl.text);
+  void _applyQr([String? overrideRaw]) {
+    final raw = overrideRaw ?? _qrCtrl.text;
+    final parsed = PairingConfig.parse(raw);
     if (parsed == null) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text(
-            'Invalid QR payload. Paste JSON or a URL from `strata qr`.',
-          ),
-        ),
+        SnackBar(content: Text(context.l10n.invalidQrPayload)),
       );
       return;
     }
+    _qrCtrl.text = raw;
     _urlCtrl.text = parsed.url;
     _keyCtrl.text = parsed.apiKey ?? '';
     widget.onConnect(parsed);
+  }
+
+  Future<void> _openQrScanner() async {
+    final scanned = await Navigator.of(context).push<String>(
+      MaterialPageRoute(builder: (_) => const QrScannerScreen()),
+    );
+    if (!mounted || scanned == null || scanned.trim().isEmpty) return;
+    _applyQr(scanned);
   }
 
   PairingConfig _buildManualConfig() {
@@ -103,6 +118,7 @@ class _ConnectScreenState extends State<ConnectScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final l10n = context.l10n;
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
@@ -178,7 +194,7 @@ class _ConnectScreenState extends State<ConnectScreen> {
             children: [
               Chip(
                 avatar: const Icon(Icons.layers_outlined, size: 15),
-                label: Text('${widget.models.length} model(s)'),
+                label: Text(l10n.modelsCountChip(widget.models.length)),
               ),
               Chip(
                 avatar: Icon(
@@ -191,9 +207,7 @@ class _ConnectScreenState extends State<ConnectScreen> {
                       : StrustTheme.warning,
                 ),
                 label: Text(
-                  widget.hasTelemetry
-                      ? '/v1/telemetry active'
-                      : 'OpenAI-only server',
+                  widget.hasTelemetry ? l10n.telemetryActive : l10n.openAiOnly,
                 ),
               ),
             ],
@@ -202,28 +216,177 @@ class _ConnectScreenState extends State<ConnectScreen> {
 
         const SizedBox(height: 16),
 
-        // QR pairing section
+        // Nearby LAN host discovery card
         _SectionCard(
-          title: 'Pair with strata qr',
+          title: l10n.nearbyHostsTitle,
+          icon: Icons.radar,
+          trailing: FilledButton.tonalIcon(
+            style: FilledButton.styleFrom(
+              visualDensity: VisualDensity.compact,
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+            ),
+            onPressed: widget.isScanning ? null : widget.onScanLan,
+            icon: widget.isScanning
+                ? const SizedBox(
+                    width: 14,
+                    height: 14,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : const Icon(Icons.search, size: 16),
+            label: Text(
+              widget.isScanning ? l10n.scanningNetwork : l10n.scanNetwork,
+              style: const TextStyle(fontSize: 12),
+            ),
+          ),
+          children: [
+            if (widget.discoveredHosts.isEmpty)
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 4),
+                child: Text(
+                  l10n.noHostsFound,
+                  style: const TextStyle(
+                    fontSize: 12.5,
+                    color: StrustTheme.textSecondary,
+                    height: 1.4,
+                  ),
+                ),
+              )
+            else
+              for (final host in widget.discoveredHosts)
+                Container(
+                  margin: const EdgeInsets.only(bottom: 8),
+                  decoration: BoxDecoration(
+                    color: StrustTheme.surfaceElevated,
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(color: StrustTheme.border),
+                  ),
+                  child: ListTile(
+                    dense: true,
+                    leading: Icon(
+                      host.source == 'udp' ? Icons.wifi_tethering : Icons.lan,
+                      color: StrustTheme.success,
+                      size: 20,
+                    ),
+                    title: Row(
+                      children: [
+                        Flexible(
+                          child: Text(
+                            host.displayName,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontWeight: FontWeight.w600,
+                              fontSize: 13.5,
+                            ),
+                          ),
+                        ),
+                        if (host.backend.isNotEmpty) ...[
+                          const SizedBox(width: 6),
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 6,
+                              vertical: 1,
+                            ),
+                            decoration: BoxDecoration(
+                              color: StrustTheme.accentSoft,
+                              borderRadius: BorderRadius.circular(6),
+                            ),
+                            child: Text(
+                              host.backend,
+                              style: const TextStyle(
+                                fontSize: 10,
+                                fontFamily: 'monospace',
+                                color: StrustTheme.accent,
+                              ),
+                            ),
+                          ),
+                        ],
+                        if (host.authRequired) ...[
+                          const SizedBox(width: 6),
+                          Icon(
+                            Icons.lock_outline,
+                            size: 13,
+                            color: StrustTheme.warning,
+                          ),
+                        ],
+                      ],
+                    ),
+                    subtitle: Text(
+                      [
+                        host.url,
+                        if (host.model.isNotEmpty) host.model,
+                        '${host.latencyMs}ms',
+                      ].join(' · '),
+                      style: const TextStyle(
+                        fontSize: 11,
+                        fontFamily: 'monospace',
+                        color: StrustTheme.textSecondary,
+                      ),
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    trailing: FilledButton.tonal(
+                      style: FilledButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                        padding: const EdgeInsets.symmetric(horizontal: 10),
+                      ),
+                      onPressed: widget.isBusy
+                          ? null
+                          : () {
+                              _urlCtrl.text = host.url;
+                              widget.onConnect(
+                                PairingConfig(
+                                  url: host.url,
+                                  model: host.model.isNotEmpty
+                                      ? host.model
+                                      : widget.config.model,
+                                  apiKey: _keyCtrl.text.trim().isEmpty
+                                      ? null
+                                      : _keyCtrl.text.trim(),
+                                ),
+                              );
+                            },
+                      child: Text(
+                        l10n.connectAction,
+                        style: const TextStyle(fontSize: 12),
+                      ),
+                    ),
+                  ),
+                ),
+          ],
+        ),
+
+        const SizedBox(height: 14),
+
+        // QR pairing section (Camera + Paste)
+        _SectionCard(
+          title: l10n.pairWithQrTitle,
           icon: Icons.qr_code_scanner,
           children: [
-            const Text(
-              'Run `strata qr` on your host and paste the JSON payload or URL below.',
-              style: TextStyle(fontSize: 12.5, color: StrustTheme.textSecondary),
+            Text(
+              l10n.pairWithQrHint,
+              style: const TextStyle(
+                fontSize: 12.5,
+                color: StrustTheme.textSecondary,
+              ),
+            ),
+            const SizedBox(height: 10),
+            FilledButton.icon(
+              onPressed: widget.isBusy ? null : _openQrScanner,
+              icon: const Icon(Icons.camera_alt_outlined),
+              label: Text(l10n.scanQrCamera),
             ),
             const SizedBox(height: 10),
             TextField(
               controller: _qrCtrl,
               maxLines: 3,
-              decoration: const InputDecoration(
-                hintText: '{"type":"strust-connect","url":"http://..."}',
+              decoration: InputDecoration(
+                hintText: l10n.pasteHint,
               ),
             ),
             const SizedBox(height: 10),
-            FilledButton.icon(
-              onPressed: widget.isBusy ? null : _applyQr,
+            OutlinedButton.icon(
+              onPressed: widget.isBusy ? null : () => _applyQr(),
               icon: const Icon(Icons.qr_code_2),
-              label: const Text('Pair & Connect'),
+              label: Text(l10n.pairAndConnect),
             ),
           ],
         ),
@@ -232,21 +395,21 @@ class _ConnectScreenState extends State<ConnectScreen> {
 
         // Manual connection section
         _SectionCard(
-          title: 'Manual Server',
+          title: l10n.manualServerTitle,
           icon: Icons.dns_outlined,
           children: [
             TextField(
               controller: _nameCtrl,
-              decoration: const InputDecoration(
-                labelText: 'Label (optional)',
+              decoration: InputDecoration(
+                labelText: l10n.labelOptional,
                 hintText: 'Home RX 9060 XT',
               ),
             ),
             const SizedBox(height: 10),
             TextField(
               controller: _urlCtrl,
-              decoration: const InputDecoration(
-                labelText: 'Server URL',
+              decoration: InputDecoration(
+                labelText: l10n.serverUrlLabel,
                 hintText: 'http://192.168.1.10:8080',
               ),
             ),
@@ -254,8 +417,8 @@ class _ConnectScreenState extends State<ConnectScreen> {
             TextField(
               controller: _keyCtrl,
               obscureText: true,
-              decoration: const InputDecoration(
-                labelText: 'API Key (optional)',
+              decoration: InputDecoration(
+                labelText: l10n.apiKeyOptional,
               ),
             ),
             const SizedBox(height: 12),
@@ -267,7 +430,7 @@ class _ConnectScreenState extends State<ConnectScreen> {
                         ? null
                         : () => widget.onConnect(_buildManualConfig()),
                     icon: const Icon(Icons.wifi_tethering),
-                    label: const Text('Test & Connect'),
+                    label: Text(l10n.testAndConnect),
                   ),
                 ),
                 const SizedBox(width: 8),
@@ -284,7 +447,7 @@ class _ConnectScreenState extends State<ConnectScreen> {
                           _nameCtrl.clear();
                         },
                   icon: const Icon(Icons.bookmark_add_outlined),
-                  label: const Text('Save'),
+                  label: Text(l10n.save),
                 ),
               ],
             ),
@@ -295,7 +458,7 @@ class _ConnectScreenState extends State<ConnectScreen> {
         if (widget.models.isNotEmpty) ...[
           const SizedBox(height: 14),
           _SectionCard(
-            title: 'Served Models',
+            title: l10n.servedModels,
             icon: Icons.memory,
             children: [
               for (final m in widget.models)
@@ -328,7 +491,7 @@ class _ConnectScreenState extends State<ConnectScreen> {
         if (widget.savedServers.isNotEmpty) ...[
           const SizedBox(height: 14),
           _SectionCard(
-            title: 'Saved Servers',
+            title: l10n.savedServers,
             icon: Icons.bookmarks_outlined,
             children: [
               for (final s in widget.savedServers)
@@ -370,11 +533,13 @@ class _ConnectScreenState extends State<ConnectScreen> {
 class _SectionCard extends StatelessWidget {
   final String title;
   final IconData icon;
+  final Widget? trailing;
   final List<Widget> children;
 
   const _SectionCard({
     required this.title,
     required this.icon,
+    this.trailing,
     required this.children,
   });
 
@@ -390,13 +555,16 @@ class _SectionCard extends StatelessWidget {
               children: [
                 Icon(icon, size: 18, color: StrustTheme.accent),
                 const SizedBox(width: 8),
-                Text(
-                  title,
-                  style: const TextStyle(
-                    fontSize: 14.5,
-                    fontWeight: FontWeight.w600,
+                Expanded(
+                  child: Text(
+                    title,
+                    style: const TextStyle(
+                      fontSize: 14.5,
+                      fontWeight: FontWeight.w600,
+                    ),
                   ),
                 ),
+                ?trailing,
               ],
             ),
             const SizedBox(height: 12),
