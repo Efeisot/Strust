@@ -56,7 +56,7 @@ fn main() -> ExitCode {
         }
         Some("--native-status") => {
             println!("strata {PRODUCT_VERSION} (build {BUILD_VERSION})");
-            print!("{}", app::native_status());
+            println!("{}", app::native_status());
             ExitCode::SUCCESS
         }
         Some("qr") => qr::run(&args[1..]).unwrap_or_else(|| app::fallback(&args)),

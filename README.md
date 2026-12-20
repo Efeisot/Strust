@@ -10,7 +10,7 @@ Linked to [`Efeisot/Strata`](https://github.com/Efeisot/Strata) (synced with ups
   - `strata estimate` — multi-user decode throughput estimator (hardware BW or 1-req measured)
   - `--vram-mib`, `--vram-reserve-mib`, `--gpu-usage-limit` — GPU memory & duty-cycle safety flags
   - `hub`, `presets`, `connection`, `config show`, `status --json`, `monitor --once --json`, `logs --json`, `models list --served --json`, `topo`, `complete`, `install`
-- `mobile/` — Flutter mobile client with QR pairing, saved servers, live speed metrics, and streaming chat
+- `mobile/` — Flutter mobile client modeled after Strata's web UI: multi-conversation streaming chat with Markdown/code blocks & Thinking panel, Sampling sheet, QR pairing & saved servers, live `/v1/telemetry` & `/v1/activity` monitor, multi-user speed estimator, and grouped Settings with local JSON persistence
 - `engine/` — MiniCPM5 host router + config & GFX1200 GPU duty-cycle limiter headers and tests (full engine sources live in `Efeisot/Strata`, including `strata-nemochonk` Mistral 5 NemoChonk support)
 - `models/` — Local folder for GGUF / safetensors model weights (gitignored)
 - `engines/` — Local folder for compiled engine binaries (gitignored)
