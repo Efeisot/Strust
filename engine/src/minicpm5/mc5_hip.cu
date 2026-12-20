@@ -363,9 +363,9 @@ struct Mc5Runner::HipState {
     float* h_logits_pinned = nullptr;
     std::vector<float> h_x;
     std::vector<float> h_cold_acc;
-    std::vector<float> h_tmp;
-    std::vector<float> h_g;
-    std::vector<float> h_u;
+    std::vector<std::vector<float>> h_cold_g;
+    std::vector<std::vector<float>> h_cold_u;
+    std::vector<std::vector<float>> h_cold_out;
     std::vector<float> router_logits;
     std::vector<int32_t> top_ids;
     std::vector<float> top_w;
@@ -530,9 +530,11 @@ bool Mc5Runner::init(const Mc5Model& model, const RunnerOptions& opts, std::stri
             HIP_CHECK(hipHostMalloc(&hip_->h_logits_pinned, cfg.n_vocab * sizeof(float), hipHostMallocDefault));
             hip_->h_x.assign(N, 0.0f);
             hip_->h_cold_acc.assign(N, 0.0f);
-            hip_->h_tmp.assign(N, 0.0f);
-            hip_->h_g.assign(std::max({cfg.n_ff, cfg.n_ff_shexp, 1}), 0.0f);
-            hip_->h_u.assign(std::max({cfg.n_ff, cfg.n_ff_shexp, 1}), 0.0f);
+            const int tk = std::max(cfg.top_k, 1);
+            const int max_ff_moe = std::max({cfg.n_ff, cfg.n_ff_shexp, 1});
+            hip_->h_cold_g.assign(tk, std::vector<float>(max_ff_moe, 0.0f));
+            hip_->h_cold_u.assign(tk, std::vector<float>(max_ff_moe, 0.0f));
+            hip_->h_cold_out.assign(tk, std::vector<float>(N, 0.0f));
             hip_->router_logits.assign(std::max(cfg.n_expert, 1), 0.0f);
             hip_->top_ids.assign(std::max(cfg.top_k, 1), 0);
             hip_->top_w.assign(std::max(cfg.top_k, 1), 0.0f);
@@ -657,9 +659,9 @@ bool Mc5Runner::forward_token(int32_t token_id, int pos, std::vector<float>& log
         auto& h_x = hip_->h_x;
         float* h_xn = hip_->h_xn_pinned;
         auto& h_cold_acc = hip_->h_cold_acc;
-        auto& h_tmp = hip_->h_tmp;
-        auto& h_g = hip_->h_g;
-        auto& h_u = hip_->h_u;
+        auto& h_cold_g = hip_->h_cold_g;
+        auto& h_cold_u = hip_->h_cold_u;
+        auto& h_cold_out = hip_->h_cold_out;
         auto& router_logits = hip_->router_logits;
         auto& top_ids = hip_->top_ids;
         auto& top_w = hip_->top_w;
@@ -724,8 +726,8 @@ bool Mc5Runner::forward_token(int32_t token_id, int pos, std::vector<float>& log
                     cfg.expert_weights_scale, cfg.expert_weights_norm,
                     top_ids.data(), top_w.data());
 
-                bool any_cold = false;
-                std::fill(h_cold_acc.begin(), h_cold_acc.end(), 0.0f);
+                // Identify cold experts up front so we can overlap CPU cold experts with GPU hot experts!
+                std::vector<int> cold_slots;
                 const int FF = cfg.n_ff;
                 for (int r = 0; r < cfg.top_k; ++r) {
                     const int e = top_ids[r];
@@ -737,12 +739,40 @@ bool Mc5Runner::forward_token(int32_t token_id, int pos, std::vector<float>& log
                         matvec_kernel<<<N, 32, 0, s>>>(dl.exp_down[e], lw.ffn_down_exps.type, N, FF, hip_->d_ffn_g, hip_->d_ffn_tmp);
                         add_scaled_kernel<<<blocks_n, 256, 0, s>>>(hip_->d_x, hip_->d_ffn_tmp, w, N);
                     } else {
-                        any_cold = true;
-                        run_single_expert_cpu(lw, cfg, e, h_xn, h_g.data(), h_u.data(), h_tmp.data());
-                        for (int i = 0; i < N; ++i) h_cold_acc[i] += w * h_tmp[i];
+                        cold_slots.push_back(r);
                     }
                 }
-                if (any_cold) {
+                if (!cold_slots.empty()) {
+                    // Run cold experts in parallel across CPU threads (overlapping with GPU hot experts above!).
+                    const size_t n_cold = cold_slots.size();
+                    const size_t max_threads = std::min<size_t>(n_cold, std::max<unsigned>(1, std::thread::hardware_concurrency()));
+                    if (max_threads <= 1) {
+                        for (size_t idx = 0; idx < n_cold; ++idx) {
+                            const int r = cold_slots[idx];
+                            run_single_expert_cpu(lw, cfg, top_ids[r], h_xn,
+                                                  h_cold_g[r].data(), h_cold_u[r].data(), h_cold_out[r].data());
+                        }
+                    } else {
+                        std::vector<std::thread> workers;
+                        workers.reserve(max_threads);
+                        for (size_t tid = 0; tid < max_threads; ++tid) {
+                            workers.emplace_back([&, tid]() {
+                                for (size_t idx = tid; idx < n_cold; idx += max_threads) {
+                                    const int r = cold_slots[idx];
+                                    run_single_expert_cpu(lw, cfg, top_ids[r], h_xn,
+                                                          h_cold_g[r].data(), h_cold_u[r].data(), h_cold_out[r].data());
+                                }
+                            });
+                        }
+                        for (auto& th : workers) th.join();
+                    }
+                    // Deterministic ordered accumulation matching CPU reference.
+                    std::fill(h_cold_acc.begin(), h_cold_acc.end(), 0.0f);
+                    for (int r : cold_slots) {
+                        const float w = top_w[r];
+                        const float* src = h_cold_out[r].data();
+                        for (int i = 0; i < N; ++i) h_cold_acc[i] += w * src[i];
+                    }
                     HIP_CHECK(hipMemcpyAsync(hip_->d_ffn_tmp, h_cold_acc.data(), N * sizeof(float), hipMemcpyHostToDevice, s));
                     add_scaled_kernel<<<blocks_n, 256, 0, s>>>(hip_->d_x, hip_->d_ffn_tmp, 1.0f, N);
                 }
