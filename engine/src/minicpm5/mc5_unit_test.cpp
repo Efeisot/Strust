@@ -5,6 +5,7 @@
 //   * HIP gfx1200 vs CPU numerical parity (full-VRAM AND hybrid VRAM/CPU expert offload!)
 //   * `--write-fixture PATH`: emit a tiny valid minicpm5_moe GGUF for live HTTP+SSE/CLI/mobile tests
 #include "mc5_hip.hpp"
+#include "mc5_server.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -275,6 +276,69 @@ void test_quantizers() {
     float q6_ref = 0.0f;
     for (size_t i = 0; i < 256; ++i) q6_ref += q6_deq[i] * x[i];
     check(std::fabs(dot_row(q6blk.data(), GGML_Q6_K, 256, x.data()) - q6_ref) < 1e-4f, "quant: Q6_K dot_row == dequant dot");
+
+#ifdef MC5_ENABLE_HIP
+    // Verify HIP gfx1200 matvec_kernel parity for Q4_K and Q6_K (multiple rows)
+    std::string err;
+    std::vector<uint8_t> q4mat(144 * 4);
+    for (int r = 0; r < 4; ++r) {
+        std::memcpy(q4mat.data() + r * 144, q4blk.data(), 144);
+        uint16_t dr = fp32_to_fp16(0.05f * (r + 1));
+        std::memcpy(q4mat.data() + r * 144, &dr, 2);
+    }
+    std::vector<float> y_cpu4(4), y_hip4(4);
+    matvec(q4mat.data(), GGML_Q4_K, 4, 256, x.data(), y_cpu4.data());
+    check(matvec_hip_test(q4mat.data(), GGML_Q4_K, 4, 256, x.data(), y_hip4.data(), err),
+          "hip(quant): Q4_K matvec executes (" + err + ")");
+    check(cosine_similarity(y_cpu4, y_hip4) > 0.99999, "hip(quant): Q4_K matvec matches CPU (cos > 0.99999)");
+
+    std::vector<uint8_t> q6mat(210 * 4);
+    for (int r = 0; r < 4; ++r) {
+        std::memcpy(q6mat.data() + r * 210, q6blk.data(), 210);
+        uint16_t dr = fp32_to_fp16(0.03f * (r + 1));
+        std::memcpy(q6mat.data() + r * 210 + 208, &dr, 2);
+    }
+    std::vector<float> y_cpu6(4), y_hip6(4);
+    matvec(q6mat.data(), GGML_Q6_K, 4, 256, x.data(), y_cpu6.data());
+    check(matvec_hip_test(q6mat.data(), GGML_Q6_K, 4, 256, x.data(), y_hip6.data(), err),
+          "hip(quant): Q6_K matvec executes (" + err + ")");
+    check(cosine_similarity(y_cpu6, y_hip6) > 0.99999, "hip(quant): Q6_K matvec matches CPU (cos > 0.99999)");
+#endif
+}
+
+void test_chat_and_think_splitter() {
+    using namespace strata::mc5;
+    const std::string body =
+        R"({"messages":[{"role":"system","content":"Be concise."},{"role":"user","content":"Merhaba"}]})";
+    auto msgs = json_mini::extract_messages(body);
+    check(msgs.size() == 2 && msgs[0].role == "system" && msgs[1].role == "user",
+          "server: extract_messages preserves roles");
+    const std::string prompt = format_chatml(msgs, true);
+    check(prompt.find("<|im_start|>system\nBe concise.<|im_end|>\n") != std::string::npos &&
+              prompt.find("<|im_start|>user\nMerhaba<|im_end|>\n<|im_start|>assistant\n") != std::string::npos,
+          "server: format_chatml emits ChatML framing");
+
+    // Split tags across token boundaries
+    ThinkStreamSplitter sp;
+    std::string c, r;
+    auto push = [&](const char* s) {
+        auto d = sp.push(s);
+        c += d.content;
+        r += d.reasoning;
+    };
+    push("Pre ");
+    push("<thi");
+    push("nk>step 1");
+    push("</th");
+    push("ink>Answer ");
+    push("[TH");
+    push("INK]deep[/TH");
+    push("INK]done");
+    auto tail = sp.flush();
+    c += tail.content;
+    r += tail.reasoning;
+    check(c == "Pre Answer done" && r == "step 1deep",
+          "server: ThinkStreamSplitter splits <think> and [THINK] across chunks");
 }
 
 }  // namespace
@@ -293,13 +357,20 @@ int main(int argc, char** argv) {
 
     std::printf("strata-minicpm5 unit & parity suite\n");
     test_quantizers();
+    test_chat_and_think_splitter();
 
     const std::string path = (std::filesystem::temp_directory_path() / "strust_mc5_test_mixed.gguf").string();
     check(write_tiny_minicpm5_gguf(path, true), "fixture: wrote mixed F32/F16/BF16/Q8_0 minicpm5_moe GGUF");
 
     Mc5Model model;
     std::string err;
-    check(model.load(path, err), "loader: loads and passes Strata layout check (" + err + ")");
+    check(model.load(path, err, true), "loader: mmap loads and passes Strata layout check (" + err + ")");
+#if MC5_HAS_MMAP
+    check(model.is_mmapped, "loader: mmap flag is active");
+#endif
+    Mc5Model heap_model;
+    check(heap_model.load(path, err, false) && !heap_model.is_mmapped,
+          "loader: --no-mmap heap fallback works");
     check(model.cfg.n_layers == 2 && model.cfg.n_dense_layers == 1 && model.cfg.n_expert == 4,
           "loader: geometry parsed (2 layers, 1 dense, 4 experts)");
     check(model.vocab.size() == 64, "loader: full vocab table loaded from GGUF");
@@ -376,6 +447,25 @@ int main(int argc, char** argv) {
             check(cos > 0.99999, "hip(hybrid): cos > 0.99999 vs CPU reference");
             check(hyb_top1 == cpu_top1, "hip(hybrid): identical top-1 greedy token vs CPU");
         }
+    }
+    // HIP online-softmax long-context attention parity (pos = 64)
+    {
+        Mc5Runner cpu_long, hip_long;
+        RunnerOptions c_opts; c_opts.max_ctx = 96; c_opts.cpu_only = true;
+        RunnerOptions h_opts; h_opts.max_ctx = 96; h_opts.vram_reserve_mib = 1792;
+        check(cpu_long.init(model, c_opts, err) && hip_long.init(model, h_opts, err),
+              "hip(long-ctx): init");
+        std::vector<float> lc, lh;
+        bool ok_c = true, ok_h = true;
+        for (int p = 0; p < 65; ++p) {
+            const int32_t tok = (int32_t)((p * 7 + 3) % 64);
+            ok_c = ok_c && cpu_long.forward_token(tok, p, lc, err);
+            ok_h = ok_h && hip_long.forward_token(tok, p, lh, err);
+        }
+        check(ok_c && ok_h, "hip(long-ctx): 65-token online-softmax forward passes");
+        const double cos64 = cosine_similarity(lc, lh);
+        std::printf("    hip(long-ctx pos=64) vs cpu cos=%.8f\n", cos64);
+        check(cos64 > 0.99999, "hip(long-ctx): pos=64 cos > 0.99999 vs CPU reference");
     }
 #endif
 

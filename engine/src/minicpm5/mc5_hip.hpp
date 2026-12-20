@@ -36,8 +36,16 @@ struct RuntimeStats {
     int experts_on_cpu = 0;
     uint64_t ram_total_mib = 0;
     bool cpu_expert_offload = false;
+    bool mmapped = false;
+    double load_ms = 0.0;
     std::string plan_note;
 };
+
+#ifdef MC5_ENABLE_HIP
+/// Unit-test helper: run a single matvec on HIP gfx1200 to verify quantized kernel parity (Q4_K/Q6_K/etc.).
+bool matvec_hip_test(const uint8_t* w_host, uint32_t type, int n_rows, int n_cols,
+                     const float* x_host, float* y_host, std::string& err);
+#endif
 
 class Mc5Runner {
 public:

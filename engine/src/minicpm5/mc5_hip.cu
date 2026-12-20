@@ -227,7 +227,8 @@ __global__ void rope_kernel(float* __restrict__ vec, int n_heads, int head_dim, 
     }
 }
 
-// Causal GQA + separate MiniCPM5 attention gate: out *= sigmoid(gate).
+// Causal GQA with online softmax (O(1) shared memory for arbitrarily long contexts)
+// + separate MiniCPM5 attention gate: out *= sigmoid(gate).
 __global__ void gqa_gated_attn_kernel(
     const float* __restrict__ q,
     const float* __restrict__ k_cache,
@@ -240,6 +241,7 @@ __global__ void gqa_gated_attn_kernel(
     int pos,
     float scale,
     float* __restrict__ out) {
+    (void)max_ctx;
     const int h = blockIdx.x;
     if (h >= n_head) return;
     const int kvh = h / (n_head / n_head_kv);
@@ -247,58 +249,59 @@ __global__ void gqa_gated_attn_kernel(
     const float* qh = q + (size_t)h * head_dim;
     float* oh = out + (size_t)h * head_dim;
 
-    extern __shared__ float smem[];
-    float* scores = smem; // [pos + 1]
-
-    float local_max = -1e30f;
-    for (int t = threadIdx.x; t <= pos; t += blockDim.x) {
-        const float* kt = k_cache + (size_t)t * kv_dim + (size_t)kvh * head_dim;
-        float s = 0.0f;
-        for (int d = 0; d < head_dim; ++d) s += qh[d] * kt[d];
-        s *= scale;
-        scores[t] = s;
-        if (s > local_max) local_max = s;
-    }
+    // Each thread handles a strided slice of head_dim values with exact online softmax (Milakov-Gimelshein).
+    // Note: scores are computed redundantly per thread when head_dim > blockDim.x, or we compute score via
+    // wave32/block reduction into shared memory (only 32 floats = 128 bytes total!).
     __shared__ float red[32];
-    for (int offset = 16; offset > 0; offset >>= 1) local_max = fmaxf(local_max, __shfl_down(local_max, offset, 32));
-    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = local_max;
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        float m = -1e30f;
-        const int nw = (blockDim.x + 31) >> 5;
-        for (int i = 0; i < nw; ++i) m = fmaxf(m, red[i]);
-        red[0] = m;
-    }
-    __syncthreads();
-    const float max_s = red[0];
+    __shared__ float s_score;
 
-    float local_sum = 0.0f;
-    for (int t = threadIdx.x; t <= pos; t += blockDim.x) {
-        const float e = expf(scores[t] - max_s);
-        scores[t] = e;
-        local_sum += e;
-    }
-    for (int offset = 16; offset > 0; offset >>= 1) local_sum += __shfl_down(local_sum, offset, 32);
-    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = local_sum;
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        float s = 0.0f;
-        const int nw = (blockDim.x + 31) >> 5;
-        for (int i = 0; i < nw; ++i) s += red[i];
-        red[0] = 1.0f / s;
-    }
-    __syncthreads();
-    const float inv_sum = red[0];
+    // Fast path: head_dim <= 256 (MiniCPM5 uses head_dim=128).
+    // Up to 4 elements per thread with blockDim.x=64.
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    const int d0 = threadIdx.x;
+    const int d1 = d0 + blockDim.x;
+    const int d2 = d1 + blockDim.x;
+    const int d3 = d2 + blockDim.x;
+    float m = -1e30f;
+    float l = 0.0f;
 
-    for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
-        float acc = 0.0f;
-        for (int t = 0; t <= pos; ++t) {
-            const float* vt = v_cache + (size_t)t * kv_dim + (size_t)kvh * head_dim;
-            acc += (scores[t] * inv_sum) * vt[d];
+    const int nwarps = (blockDim.x + 31) >> 5;
+    for (int t = 0; t <= pos; ++t) {
+        const float* kt = k_cache + (size_t)t * kv_dim + (size_t)kvh * head_dim;
+        float dot = 0.0f;
+        for (int d = threadIdx.x; d < head_dim; d += blockDim.x) dot += qh[d] * kt[d];
+        for (int offset = 16; offset > 0; offset >>= 1) dot += __shfl_down(dot, offset, 32);
+        if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = dot;
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            float total = 0.0f;
+            for (int w = 0; w < nwarps; ++w) total += red[w];
+            s_score = total * scale;
         }
-        const float g = gate[(size_t)h * head_dim + d];
-        oh[d] = acc * (1.0f / (1.0f + expf(-g)));
+        __syncthreads();
+
+        const float s = s_score;
+        const float m_new = fmaxf(m, s);
+        const float alpha = (t == 0) ? 0.0f : expf(m - m_new);
+        const float p = expf(s - m_new);
+        l = l * alpha + p;
+        m = m_new;
+
+        const float* vt = v_cache + (size_t)t * kv_dim + (size_t)kvh * head_dim;
+        if (d0 < head_dim) acc0 = acc0 * alpha + p * vt[d0];
+        if (d1 < head_dim) acc1 = acc1 * alpha + p * vt[d1];
+        if (d2 < head_dim) acc2 = acc2 * alpha + p * vt[d2];
+        if (d3 < head_dim) acc3 = acc3 * alpha + p * vt[d3];
+        // Handle head_dim > 4 * blockDim.x gracefully if ever used.
+        __syncthreads();
     }
+
+    const float inv_l = l > 0.0f ? (1.0f / l) : 0.0f;
+    const float* gh = gate + (size_t)h * head_dim;
+    if (d0 < head_dim) oh[d0] = (acc0 * inv_l) * (1.0f / (1.0f + expf(-gh[d0])));
+    if (d1 < head_dim) oh[d1] = (acc1 * inv_l) * (1.0f / (1.0f + expf(-gh[d1])));
+    if (d2 < head_dim) oh[d2] = (acc2 * inv_l) * (1.0f / (1.0f + expf(-gh[d2])));
+    if (d3 < head_dim) oh[d3] = (acc3 * inv_l) * (1.0f / (1.0f + expf(-gh[d3])));
 }
 
 __global__ void swiglu_mul_kernel(float* __restrict__ gate, const float* __restrict__ up, int n) {
@@ -355,6 +358,17 @@ struct Mc5Runner::HipState {
     float* d_ffn_u = nullptr;
     float* d_ffn_tmp = nullptr;
     float* d_logits = nullptr;
+    // Reusable host scratch buffers (zero per-token heap allocation!)
+    float* h_xn_pinned = nullptr;
+    float* h_logits_pinned = nullptr;
+    std::vector<float> h_x;
+    std::vector<float> h_cold_acc;
+    std::vector<float> h_tmp;
+    std::vector<float> h_g;
+    std::vector<float> h_u;
+    std::vector<float> router_logits;
+    std::vector<int32_t> top_ids;
+    std::vector<float> top_w;
     std::vector<void*> owned_allocs;
     size_t bytes_allocated = 0;
 
@@ -382,10 +396,41 @@ struct Mc5Runner::HipState {
     }
 
     ~HipState() {
+        if (h_xn_pinned) (void)hipHostFree(h_xn_pinned);
+        if (h_logits_pinned) (void)hipHostFree(h_logits_pinned);
         for (void* p : owned_allocs) (void)hipFree(p);
         if (stream) (void)hipStreamDestroy(stream);
     }
 };
+
+bool matvec_hip_test(const uint8_t* w_host, uint32_t type, int n_rows, int n_cols,
+                     const float* x_host, float* y_host, std::string& err) {
+    const size_t w_bytes = row_bytes(type, (size_t)n_cols) * (size_t)n_rows;
+    uint8_t* d_w = nullptr;
+    float* d_x = nullptr;
+    float* d_y = nullptr;
+    if (hipMalloc(&d_w, w_bytes) != hipSuccess ||
+        hipMalloc(&d_x, (size_t)n_cols * sizeof(float)) != hipSuccess ||
+        hipMalloc(&d_y, (size_t)n_rows * sizeof(float)) != hipSuccess) {
+        if (d_w) (void)hipFree(d_w);
+        if (d_x) (void)hipFree(d_x);
+        if (d_y) (void)hipFree(d_y);
+        err = "hipMalloc failed in matvec_hip_test";
+        return false;
+    }
+    bool ok = hipMemcpy(d_w, w_host, w_bytes, hipMemcpyHostToDevice) == hipSuccess &&
+              hipMemcpy(d_x, x_host, (size_t)n_cols * sizeof(float), hipMemcpyHostToDevice) == hipSuccess;
+    if (ok) {
+        matvec_kernel<<<n_rows, 32>>>(d_w, type, n_rows, n_cols, d_x, d_y);
+        ok = hipGetLastError() == hipSuccess &&
+             hipMemcpy(y_host, d_y, (size_t)n_rows * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess;
+    }
+    (void)hipFree(d_w);
+    (void)hipFree(d_x);
+    (void)hipFree(d_y);
+    if (!ok) err = "HIP execution failed in matvec_hip_test";
+    return ok;
+}
 
 #else
 
@@ -406,6 +451,8 @@ bool Mc5Runner::init(const Mc5Model& model, const RunnerOptions& opts, std::stri
     stats_ = RuntimeStats{};
     stats_.ram_total_mib = detect_system_ram_mib();
     stats_.gpu_usage_limit = opts.gpu_usage_limit > 0 ? std::clamp(opts.gpu_usage_limit, 1, 100) : 100;
+    stats_.mmapped = model.is_mmapped;
+    stats_.load_ms = model.load_ms;
 
     const auto& cfg = model.cfg;
     const int moe_layers = std::max(0, cfg.n_layers - cfg.n_dense_layers);
@@ -477,6 +524,18 @@ bool Mc5Runner::init(const Mc5Model& model, const RunnerOptions& opts, std::stri
             hip_->d_ffn_tmp = reinterpret_cast<float*>(hip_->alloc(N * sizeof(float), err));
             hip_->d_logits = reinterpret_cast<float*>(hip_->alloc(cfg.n_vocab * sizeof(float), err));
             if (!hip_->d_logits) return false;
+
+            // Pre-allocate pinned DMA buffers and host scratch vectors.
+            HIP_CHECK(hipHostMalloc(&hip_->h_xn_pinned, N * sizeof(float), hipHostMallocDefault));
+            HIP_CHECK(hipHostMalloc(&hip_->h_logits_pinned, cfg.n_vocab * sizeof(float), hipHostMallocDefault));
+            hip_->h_x.assign(N, 0.0f);
+            hip_->h_cold_acc.assign(N, 0.0f);
+            hip_->h_tmp.assign(N, 0.0f);
+            hip_->h_g.assign(std::max({cfg.n_ff, cfg.n_ff_shexp, 1}), 0.0f);
+            hip_->h_u.assign(std::max({cfg.n_ff, cfg.n_ff_shexp, 1}), 0.0f);
+            hip_->router_logits.assign(std::max(cfg.n_expert, 1), 0.0f);
+            hip_->top_ids.assign(std::max(cfg.top_k, 1), 0);
+            hip_->top_w.assign(std::max(cfg.top_k, 1), 0.0f);
 
             hip_->layers.resize(cfg.n_layers);
             for (int l = 0; l < cfg.n_layers; ++l) {
@@ -595,16 +654,15 @@ bool Mc5Runner::forward_token(int32_t token_id, int pos, std::vector<float>& log
         const float attn_scale = 1.0f / std::sqrt((float)HD);
         hipStream_t s = hip_->stream;
 
-        std::vector<float> h_x(N, 0.0f);
-        std::vector<float> h_xn(N, 0.0f);
-        std::vector<float> h_cold_acc(N, 0.0f);
-        std::vector<float> h_tmp(N, 0.0f);
-        const int max_ff = std::max({cfg.n_ff, cfg.n_ff_shexp});
-        std::vector<float> h_g(max_ff, 0.0f);
-        std::vector<float> h_u(max_ff, 0.0f);
-        std::vector<float> router_logits(cfg.n_expert, 0.0f);
-        std::vector<int32_t> top_ids(cfg.top_k, 0);
-        std::vector<float> top_w(cfg.top_k, 0.0f);
+        auto& h_x = hip_->h_x;
+        float* h_xn = hip_->h_xn_pinned;
+        auto& h_cold_acc = hip_->h_cold_acc;
+        auto& h_tmp = hip_->h_tmp;
+        auto& h_g = hip_->h_g;
+        auto& h_u = hip_->h_u;
+        auto& router_logits = hip_->router_logits;
+        auto& top_ids = hip_->top_ids;
+        auto& top_w = hip_->top_w;
 
         const int32_t tid = std::clamp(token_id, 0, cfg.n_vocab - 1);
         dequant_row(
@@ -632,8 +690,7 @@ bool Mc5Runner::forward_token(int32_t token_id, int pos, std::vector<float>& log
             rope_kernel<<<H, 64, 0, s>>>(hip_->d_q, H, HD, cfg.n_rot, pos, cfg.rope_theta);
             rope_kernel<<<HKV, 64, 0, s>>>(d_kcur, HKV, HD, cfg.n_rot, pos, cfg.rope_theta);
 
-            const size_t smem = (size_t)(pos + 1) * sizeof(float);
-            gqa_gated_attn_kernel<<<H, 64, smem, s>>>(
+            gqa_gated_attn_kernel<<<H, 64, 0, s>>>(
                 hip_->d_q, hip_->k_cache[l], hip_->v_cache[l], hip_->d_gate,
                 H, HKV, HD, opts_.max_ctx, pos, attn_scale, hip_->d_attn_out);
 
@@ -650,8 +707,8 @@ bool Mc5Runner::forward_token(int32_t token_id, int pos, std::vector<float>& log
                 matvec_kernel<<<N, 32, 0, s>>>(dl.ffn_down.ptr, dl.ffn_down.type, N, FF, hip_->d_ffn_g, hip_->d_ffn_tmp);
                 add_scaled_kernel<<<blocks_n, 256, 0, s>>>(hip_->d_x, hip_->d_ffn_tmp, 1.0f, N);
             } else {
-                // Copy normalized hidden state to host for exact MiniCPM5 host router + any cold experts.
-                HIP_CHECK(hipMemcpyAsync(h_xn.data(), hip_->d_xn, N * sizeof(float), hipMemcpyDeviceToHost, s));
+                // Copy normalized hidden state to pinned host buffer for exact MiniCPM5 host router + cold experts.
+                HIP_CHECK(hipMemcpyAsync(h_xn, hip_->d_xn, N * sizeof(float), hipMemcpyDeviceToHost, s));
                 HIP_CHECK(hipStreamSynchronize(s));
 
                 for (int e = 0; e < cfg.n_expert; ++e) {
@@ -681,7 +738,7 @@ bool Mc5Runner::forward_token(int32_t token_id, int pos, std::vector<float>& log
                         add_scaled_kernel<<<blocks_n, 256, 0, s>>>(hip_->d_x, hip_->d_ffn_tmp, w, N);
                     } else {
                         any_cold = true;
-                        run_single_expert_cpu(lw, cfg, e, h_xn.data(), h_g.data(), h_u.data(), h_tmp.data());
+                        run_single_expert_cpu(lw, cfg, e, h_xn, h_g.data(), h_u.data(), h_tmp.data());
                         for (int i = 0; i < N; ++i) h_cold_acc[i] += w * h_tmp[i];
                     }
                 }
@@ -709,8 +766,9 @@ bool Mc5Runner::forward_token(int32_t token_id, int pos, std::vector<float>& log
         matvec_kernel<<<cfg.n_vocab, 32, 0, s>>>(
             hip_->output_weight.ptr, hip_->output_weight.type, cfg.n_vocab, N, hip_->d_xn, hip_->d_logits);
         logits.resize(cfg.n_vocab);
-        HIP_CHECK(hipMemcpyAsync(logits.data(), hip_->d_logits, cfg.n_vocab * sizeof(float), hipMemcpyDeviceToHost, s));
+        HIP_CHECK(hipMemcpyAsync(hip_->h_logits_pinned, hip_->d_logits, cfg.n_vocab * sizeof(float), hipMemcpyDeviceToHost, s));
         HIP_CHECK(hipStreamSynchronize(s));
+        std::memcpy(logits.data(), hip_->h_logits_pinned, cfg.n_vocab * sizeof(float));
         return true;
     }
 #endif

@@ -30,12 +30,17 @@ void print_usage() {
         "strata-minicpm5 --model PATH [options]\n"
         "  --model PATH              Path to MiniCPM5 GGUF (F32/F16/BF16/Q8_0/Q4_K/Q6_K)\n"
         "  --tokens \"1,2,3\"          Run raw token IDs\n"
-        "  --chat TEXT               Run text prompt\n"
-        "  --gen N                   Max tokens to generate (default: 32)\n"
+        "  --chat TEXT               Run text prompt (ChatML wrapped)\n"
+        "  --gen N                   Max tokens to generate (default: 64)\n"
         "  --bench                   Print prefill/decode tok/s benchmark\n"
+        "  --show-plan               Print JSON runtime VRAM/offload plan and exit\n"
+        "  --no-mmap                 Read GGUF into heap instead of POSIX mmap\n"
         "  --port PORT               Start built-in OpenAI+Strata HTTP+SSE server\n"
         "  --host HOST               Bind address (default: 127.0.0.1)\n"
         "  --served-model-name NAME  Model name reported by /v1/models\n"
+        "  --api-key KEY             Require Bearer token on /v1/* endpoints\n"
+        "  --no-discovery            Disable UDP LAN discovery beacon\n"
+        "  --discovery-port PORT     UDP discovery probe port (default: 45678)\n"
         "  --ctx N                   Max context length (default: 2048)\n"
         "  --temp F                  Sampling temperature (0 = greedy)\n"
         "  --top-p F                 Top-p nucleus sampling\n"
@@ -56,11 +61,17 @@ int main(int argc, char** argv) {
     std::string model_path;
     std::string tokens_csv;
     std::string chat_prompt;
-    int gen_n = 32;
+    int gen_n = 64;
     bool bench = false;
+    bool show_plan = false;
+    bool use_mmap = true;
     int port = 0;
     std::string host = "127.0.0.1";
     std::string served_name = "minicpm5-15b-a2.5b";
+    std::string api_key;
+    if (const char* env_key = std::getenv("STRATA_API_KEY")) api_key = env_key;
+    bool enable_discovery = true;
+    int discovery_port = 45678;
     RunnerOptions opts;
     SamplingParams sp;
 
@@ -73,9 +84,14 @@ int main(int argc, char** argv) {
         else if (a == "--chat") chat_prompt = next();
         else if (a == "--gen") gen_n = std::atoi(next());
         else if (a == "--bench") bench = true;
+        else if (a == "--show-plan") show_plan = true;
+        else if (a == "--no-mmap") use_mmap = false;
         else if (a == "--port") port = std::atoi(next());
         else if (a == "--host") host = next();
         else if (a == "--served-model-name") served_name = next();
+        else if (a == "--api-key") api_key = next();
+        else if (a == "--no-discovery") enable_discovery = false;
+        else if (a == "--discovery-port") discovery_port = std::atoi(next());
         else if (a == "--ctx") opts.max_ctx = std::atoi(next());
         else if (a == "--temp") sp.temperature = (float)std::atof(next());
         else if (a == "--top-p") sp.top_p = (float)std::atof(next());
@@ -100,9 +116,61 @@ int main(int argc, char** argv) {
 
     Mc5Model model;
     std::string err;
-    if (!model.load(model_path, err)) {
+    if (!model.load(model_path, err, use_mmap)) {
         std::fprintf(stderr, "strata-minicpm5: load failed: %s\n", err.c_str());
         return 1;
+    }
+
+    if (show_plan) {
+        const uint64_t footprint_mib = (model.total_tensor_bytes + (1024 * 1024 - 1)) / (1024 * 1024);
+        const uint64_t assumed_vram_mib = opts.vram_cap_mib > 0 ? opts.vram_cap_mib : 16304;
+        uint64_t ram_mib = 65536;
+#if defined(__linux__)
+        std::FILE* mf = std::fopen("/proc/meminfo", "r");
+        if (mf) {
+            char key[64];
+            unsigned long long kb = 0;
+            while (std::fscanf(mf, "%63s %llu %*[^\n]", key, &kb) == 2) {
+                if (std::string(key) == "MemTotal:") { ram_mib = kb / 1024; break; }
+            }
+            std::fclose(mf);
+        }
+#endif
+        const auto plan = strata::core::plan_minicpm5_runtime(
+            assumed_vram_mib, ram_mib, footprint_mib,
+            opts.vram_cap_mib, opts.vram_reserve_mib, opts.gpu_usage_limit);
+        std::printf(
+            "{\n"
+            "  \"model\": \"%s\",\n"
+            "  \"architecture\": \"minicpm5_moe\",\n"
+            "  \"layers\": %d,\n"
+            "  \"dense_layers\": %d,\n"
+            "  \"experts\": %d,\n"
+            "  \"top_k\": %d,\n"
+            "  \"vocab\": %d,\n"
+            "  \"tokenizer_model\": \"%s\",\n"
+            "  \"merges\": %zu,\n"
+            "  \"mmapped\": %s,\n"
+            "  \"load_ms\": %.2f,\n"
+            "  \"footprint_mib\": %llu,\n"
+            "  \"vram_budget_mib\": %llu,\n"
+            "  \"vram_reserve_mib\": %llu,\n"
+            "  \"cpu_expert_offload\": %s,\n"
+            "  \"gpu_usage_limit\": %d,\n"
+            "  \"note\": \"%s\"\n"
+            "}\n",
+            json_mini::escape(model_path).c_str(),
+            model.cfg.n_layers, model.cfg.n_dense_layers, model.cfg.n_expert, model.cfg.top_k,
+            model.cfg.n_vocab, json_mini::escape(model.cfg.tokenizer_model).c_str(),
+            model.merge_ranks.size(),
+            model.is_mmapped ? "true" : "false", model.load_ms,
+            (unsigned long long)footprint_mib,
+            (unsigned long long)plan.engine_vram_budget_mib,
+            (unsigned long long)plan.reserve_vram_mib,
+            plan.cpu_expert_offload ? "true" : "false",
+            plan.gpu_usage_limit_percent,
+            json_mini::escape(plan.note).c_str());
+        return 0;
     }
 
     Mc5Runner runner;
@@ -113,12 +181,15 @@ int main(int argc, char** argv) {
 
     const auto& st = runner.stats();
     std::fprintf(stderr,
-                 "strata-minicpm5: backend=%s (%s) experts=%d/%d GPU (%d CPU offload) vram=%llu/%llu MiB limit=%d%% — %s\n",
+                 "strata-minicpm5: backend=%s (%s) mmap=%s load=%.1fms experts=%d/%d GPU (%d CPU offload) vram=%llu/%llu MiB reserve=%llu MiB limit=%d%% — %s\n",
                  st.using_hip ? st.hip_arch.c_str() : "cpu",
                  st.device_name.c_str(),
+                 st.mmapped ? "on" : "off",
+                 st.load_ms,
                  st.experts_on_gpu, st.experts_total, st.experts_on_cpu,
                  (unsigned long long)st.vram_used_mib,
                  (unsigned long long)st.vram_budget_mib,
+                 (unsigned long long)st.vram_reserve_mib,
                  st.gpu_usage_limit,
                  st.plan_note.c_str());
 
@@ -130,6 +201,9 @@ int main(int argc, char** argv) {
         scfg.port = port;
         scfg.served_model_name = served_name;
         scfg.default_max_tokens = gen_n;
+        scfg.api_key = api_key;
+        scfg.enable_discovery = enable_discovery;
+        scfg.discovery_port = discovery_port;
         Mc5Server server(model, runner, scfg);
         if (!server.serve(g_stop, err)) {
             std::fprintf(stderr, "strata-minicpm5: server error: %s\n", err.c_str());
@@ -140,7 +214,7 @@ int main(int argc, char** argv) {
 
     std::vector<int32_t> prompt_ids;
     if (!tokens_csv.empty()) prompt_ids = parse_tokens_csv(tokens_csv);
-    else if (!chat_prompt.empty()) prompt_ids = model.encode_text(chat_prompt);
+    else if (!chat_prompt.empty()) prompt_ids = model.encode_text(format_chatml({{"user", chat_prompt}}, true));
     else prompt_ids = {model.cfg.bos_token_id};
     if (prompt_ids.empty()) prompt_ids.push_back(0);
 
@@ -168,7 +242,7 @@ int main(int argc, char** argv) {
         }
         history.push_back(next_id);
         ++generated;
-        if (next_id == model.cfg.eos_token_id && step > 0) break;
+        if (model.is_stop_token(next_id) && step > 0) break;
         if (step + 1 < gen_n && pos + 1 < opts.max_ctx) {
             if (!runner.forward_token(next_id, pos, logits, err)) {
                 std::fprintf(stderr, "\nstrata-minicpm5: forward failed: %s\n", err.c_str());
