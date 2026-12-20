@@ -473,9 +473,11 @@ bool Mc5Runner::init(const Mc5Model& model, const RunnerOptions& opts, std::stri
             size_t free_b = 0, total_b = 0;
             HIP_CHECK(hipMemGetInfo(&free_b, &total_b));
             const uint64_t total_vram_mib = total_b / (1024 * 1024);
+            const uint64_t free_vram_mib = free_b / (1024 * 1024);
 
+            // Plan against FREE VRAM (so we never starve the compositor or other GPU processes!).
             plan_ = strata::core::plan_minicpm5_runtime(
-                total_vram_mib, stats_.ram_total_mib, footprint_mib,
+                free_vram_mib, stats_.ram_total_mib, footprint_mib,
                 opts.vram_cap_mib, opts.vram_reserve_mib, opts.gpu_usage_limit);
 
             stats_.using_hip = true;
@@ -568,7 +570,8 @@ bool Mc5Runner::init(const Mc5Model& model, const RunnerOptions& opts, std::stri
                 }
             }
 
-            // Place MoE experts in VRAM up to the safe desktop VRAM budget (hybrid offload for the rest!)
+            // Place MoE experts in VRAM using ONE contiguous slab per layer (eliminates ROCm 2 MiB
+            // per-allocation fragmentation across thousands of experts and speeds up load!).
             const uint64_t budget_bytes = plan_.engine_vram_budget_mib * 1024ull * 1024ull;
             int on_gpu = 0;
             for (int l = 0; l < cfg.n_layers; ++l) {
@@ -579,23 +582,42 @@ bool Mc5Runner::init(const Mc5Model& model, const RunnerOptions& opts, std::stri
                 const size_t eu = lw.ffn_up_exps.expert_bytes;
                 const size_t ed = lw.ffn_down_exps.expert_bytes;
                 const size_t per_exp = eg + eu + ed;
-                int placed_here = 0;
-                for (int e = 0; e < cfg.n_expert; ++e) {
-                    if (opts.force_vram_experts_per_layer >= 0 && placed_here >= opts.force_vram_experts_per_layer)
-                        break;
-                    if (hip_->bytes_allocated + per_exp > budget_bytes)
-                        break;
-                    uint8_t* pg = reinterpret_cast<uint8_t*>(hip_->alloc(eg, err));
-                    uint8_t* pu = reinterpret_cast<uint8_t*>(hip_->alloc(eu, err));
-                    uint8_t* pd = reinterpret_cast<uint8_t*>(hip_->alloc(ed, err));
-                    if (!pg || !pu || !pd) { err.clear(); break; }
+                if (per_exp == 0) continue;
+
+                int max_fit = cfg.n_expert;
+                if (opts.force_vram_experts_per_layer >= 0) {
+                    max_fit = std::min(max_fit, opts.force_vram_experts_per_layer);
+                }
+                if (hip_->bytes_allocated >= budget_bytes) {
+                    max_fit = 0;
+                } else {
+                    const uint64_t rem = budget_bytes - hip_->bytes_allocated;
+                    const int fit_by_budget = (int)(rem / per_exp);
+                    max_fit = std::min(max_fit, fit_by_budget);
+                }
+                if (max_fit <= 0) continue;
+
+                const size_t slab_bytes = (size_t)max_fit * per_exp;
+                uint8_t* slab = reinterpret_cast<uint8_t*>(hip_->alloc(slab_bytes, err));
+                if (!slab) {
+                    err.clear();
+                    // Binary-free fallback: try half as many once before moving on.
+                    max_fit /= 2;
+                    if (max_fit <= 0) continue;
+                    slab = reinterpret_cast<uint8_t*>(hip_->alloc((size_t)max_fit * per_exp, err));
+                    if (!slab) { err.clear(); continue; }
+                }
+                uint8_t* cur = slab;
+                for (int e = 0; e < max_fit; ++e) {
+                    uint8_t* pg = cur; cur += eg;
+                    uint8_t* pu = cur; cur += eu;
+                    uint8_t* pd = cur; cur += ed;
                     HIP_CHECK(hipMemcpy(pg, lw.ffn_gate_exps.expert_ptr(e), eg, hipMemcpyHostToDevice));
                     HIP_CHECK(hipMemcpy(pu, lw.ffn_up_exps.expert_ptr(e), eu, hipMemcpyHostToDevice));
                     HIP_CHECK(hipMemcpy(pd, lw.ffn_down_exps.expert_ptr(e), ed, hipMemcpyHostToDevice));
                     dl.exp_gate[e] = pg;
                     dl.exp_up[e] = pu;
                     dl.exp_down[e] = pd;
-                    ++placed_here;
                     ++on_gpu;
                 }
             }
