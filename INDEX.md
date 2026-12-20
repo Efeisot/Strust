@@ -21,7 +21,7 @@ Complete index of **Strust** — Rust-first Strata companion repository (no desk
 | --- | --- |
 | Rust CLI | `cargo test --release --manifest-path cli/Cargo.toml && cargo build --release --manifest-path cli/Cargo.toml` |
 | Flutter Mobile | `cd mobile && flutter analyze && flutter test` |
-| Strust Engine Safety Tests (CTest) | `cmake -S engine -B /tmp/strust-engine-build -P` → `g++ -std=c++17` or `cp engine/CMakeLists.strust.txt` (`cmake -S engine` with full targets) |
+| Strust Engine Safety Tests (standalone) | `g++ -std=c++17 -O2 -Iengine/include engine/tests/core/{gpu_duty_limiter_test,minicpm5_router_test,minicpm5_config_test}.cpp` (or copy `engine/CMakeLists.strust.txt` into a scratch dir) |
 | AMD RX 9060 XT (`gfx1200`) HIP Build | `cmake -S engine -B build-hip-gfx1200 -G Ninja -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_HIP=ON -DSTRATA_ENABLE_CUDA=OFF -DCMAKE_HIP_ARCHITECTURES=gfx1200` |
 
 ## Quick Links
