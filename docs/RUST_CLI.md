@@ -27,6 +27,7 @@ so the feature set does not shrink while the migration is in progress.
 | `strata connect` (no harness) | Native: the app/harness table in its human and `--output json` forms. A named harness, `--check`, `--write` and the connection flags keep the Python path. |
 | `strata presets list\|show` | Native: reads the saved tuning presets, filters by model, and prints the same summaries, notices and JSON as Python. |
 | `strata presets apply\|rename\|delete\|undo\|export` | Native on POSIX: the same preset edits, history, atomic files and JSON/human messages as Python; the remaining presets subcommands keep the Python path. |
+| `strata serve --model PATH [--qr]` | Native in Strust: launches `engines/strata-minicpm5` with `--vram-mib` / `--vram-reserve-mib` / `--gpu-usage-limit`, optional `--api-key`, UDP LAN discovery beacon (`45678`/`45679`), and optional terminal `--qr` pairing. |
 
 Every other command (launch, connect, monitor, doctor, serve, models, downloads, bench, ...) is
 handed to `terminal/strata.py` with exactly the same arguments, environment and working directory.

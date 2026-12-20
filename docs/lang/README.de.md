@@ -192,7 +192,7 @@ Führe **`strata connect`** aus, um die Einrichtung für dein Tool zu sehen. [Ve
 ## Hilfe
 
 [Alle Anleitungen](..) · [Fehlerbehebung](../TROUBLESHOOTING.md) · [Fehler melden](https://github.com/Niko1221/Strata/issues/new/choose) ·
-[Benchmarks](../COMMUNITY_BENCHMARKS.md) · [So funktioniert es](../HOW_IT_WORKS.md) · [Mitmachen](../../.github/CONTRIBUTING.md)
+[Benchmarks](../COMMUNITY_BENCHMARKS.md) · [So funktioniert es](../HOW_IT_WORKS.md) · [Mitmachen](https://github.com/Niko1221/Strata/blob/v0.2.35/.github/CONTRIBUTING.md)
 
 ## Sponsoren von Strata
 

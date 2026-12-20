@@ -1,0 +1,86 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  rust-cli:
+    name: Rust CLI
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: cli
+      - name: Test Rust CLI
+        run: cargo test --release --manifest-path cli/Cargo.toml
+      - name: Build Rust CLI
+        run: cargo build --release --manifest-path cli/Cargo.toml
+
+  engine-safety-and-cpu:
+    name: Engine Safety & MiniCPM5 CPU
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run Strust safety C++ unit tests
+        run: |
+          g++ -std=c++17 -O2 -Iengine/include engine/tests/core/gpu_duty_limiter_test.cpp -o /tmp/gpu_duty_limiter_test
+          /tmp/gpu_duty_limiter_test
+          g++ -std=c++17 -O2 -Iengine/include engine/tests/core/minicpm5_router_test.cpp -o /tmp/minicpm5_router_test
+          /tmp/minicpm5_router_test
+          g++ -std=c++17 -O2 -Iengine/include engine/tests/core/minicpm5_config_test.cpp -o /tmp/minicpm5_config_test
+          /tmp/minicpm5_config_test
+      - name: Build & test strata-minicpm5 (CPU reference)
+        run: |
+          cmake -S engine/src/minicpm5 -B /tmp/mc5-cpu-build -DCMAKE_BUILD_TYPE=Release -DMC5_ENABLE_HIP=OFF
+          cmake --build /tmp/mc5-cpu-build -j
+          ctest --test-dir /tmp/mc5-cpu-build --output-on-failure
+
+  flutter-mobile:
+    name: Flutter Mobile
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - name: Analyze & Test
+        working-directory: mobile
+        run: |
+          flutter pub get
+          flutter analyze
+          flutter test
+
+  docs-links:
+    name: Docs Link Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify zero broken links in top-level & lang docs
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, sys
+          root = pathlib.Path(".")
+          targets = [root / "README.md", root / "INDEX.md"] + sorted((root / "docs").glob("*.md")) + sorted((root / "docs" / "lang").glob("*.md"))
+          link_re = re.compile(r'\[[^\]]+\]\(([^)#]+)(?:#[^)]*)?\)')
+          broken = []
+          for f in targets:
+              if not f.exists():
+                  continue
+              text = f.read_text(encoding="utf-8", errors="ignore")
+              for m in link_re.finditer(text):
+                  t = m.group(1).strip()
+                  if not t or t.startswith(("http://", "https://", "mailto:", "data:")):
+                      continue
+                  if not (f.parent / t).resolve().exists():
+                      broken.append((str(f), t))
+          if broken:
+              for s, t in broken:
+                  print(f"BROKEN: {s} -> {t}", file=sys.stderr)
+              sys.exit(1)
+          print(f"OK: 0 broken links across {len(targets)} markdown files")
+          PY

@@ -275,7 +275,7 @@ relevant to your workload, such as a completed coding task with test results, a
 tool call followed by its result, or an image question with an expected answer.
 
 For long-context recall, the repository includes
-[`terminal/tools/needle_bench.py`](../terminal/tools/needle_bench.py). With a running local server,
+[`terminal/tools/needle_bench.py`](https://github.com/Niko1221/Strata/blob/v0.2.35/terminal/tools/needle_bench.py). With a running local server,
 from the repository root:
 
 ```bash

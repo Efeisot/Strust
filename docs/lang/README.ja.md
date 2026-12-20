@@ -192,7 +192,7 @@ strata launch
 ## ヘルプ
 
 [すべてのガイド](..) · [トラブルシューティング](../TROUBLESHOOTING.md) · [不具合を報告](https://github.com/Niko1221/Strata/issues/new/choose) ·
-[ベンチマーク](../COMMUNITY_BENCHMARKS.md) · [仕組み](../HOW_IT_WORKS.md) · [貢献する](../../.github/CONTRIBUTING.md)
+[ベンチマーク](../COMMUNITY_BENCHMARKS.md) · [仕組み](../HOW_IT_WORKS.md) · [貢献する](https://github.com/Niko1221/Strata/blob/v0.2.35/.github/CONTRIBUTING.md)
 
 ## Strata のスポンサー
 

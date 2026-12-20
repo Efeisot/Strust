@@ -105,7 +105,7 @@ What the first run does (each step is skipped when it is already done):
    if the tuned one is unavailable. The tuned drafter uses `--spec 6` and `--draft-conf 0.7`. It is based on
    incoai/Qwen3.8-Flash-Next-DFlash2 and licensed under Apache-2.0. IQ3_S selects MTP.
    If DFlash2 is missing, the server uses MTP when it is available. `./setup.sh --setup` can fetch the drafter later.
-   [DFlash2 license notice](../terminal/data/dflash2-tuned/NOTICE.md)
+   [DFlash2 license notice](https://github.com/Niko1221/Strata/blob/v0.2.35/terminal/data/dflash2-tuned/NOTICE.md)
 7. **Writes `strata-<model>.json` and `run-<model>.sh`, then starts the server.**
 
 After that, `./setup.sh` or `./run-q2_0.sh` starts the model directly. The server is the same as on a PC: the OpenAI-compatible
