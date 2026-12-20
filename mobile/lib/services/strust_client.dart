@@ -170,7 +170,9 @@ class StrustClient {
         'messages': apiMessages,
         ...sampling.toRequestFields(),
       };
-      req.write(jsonEncode(payload));
+      final encodedBody = utf8.encode(jsonEncode(payload));
+      req.contentLength = encodedBody.length;
+      req.add(encodedBody);
       final res = await req.close();
       if (res.statusCode >= 400) {
         final body = await utf8.decodeStream(res);

@@ -44,6 +44,7 @@ Master guide index for **Strust** (`cli/`, `mobile/`, `engine/`, `tools/`, `docs
 
 | Topic | Guides |
 | --- | --- |
+| MiniCPM5-15B-A2.5B (`strata-minicpm5`) | [MINICPM5.md](MINICPM5.md) |
 | Mistral 5 NemoChonk | [NEMOCHONK.md](NEMOCHONK.md), [nemochonk/](nemochonk/) |
 | Qwen family | [QWEN36.md](QWEN36.md), [QWEN4_35B.md](QWEN4_35B.md) |
 | Quantization & Unsloth | [QUANTS.md](QUANTS.md), [UNSLOTH_Q4.md](UNSLOTH_Q4.md), [UNSLOTH_Q6.md](UNSLOTH_Q6.md), [GYRO.md](GYRO.md), [NVFP4.md](NVFP4.md), [QSAROWS.md](QSAROWS.md) |
