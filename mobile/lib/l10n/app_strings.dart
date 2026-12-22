@@ -33,16 +33,40 @@ class AppStrings {
   String get conversationsCleared =>
       isTr ? 'Sohbetler temizlendi' : 'Conversations cleared';
 
-  // Chat screen
+  // Chat screen & History Drawer
   String get conversations => isTr ? 'Sohbetler' : 'Conversations';
+  String get chatHistory => isTr ? 'Sohbet Geçmişi' : 'Chat History';
   String get newLabel => isTr ? 'Yeni' : 'New';
   String get newChat => isTr ? 'Yeni sohbet' : 'New chat';
+  String get newChatTitle => isTr ? 'Yeni Sohbet' : 'New Chat';
+  String get searchConversationsHint =>
+      isTr ? 'Sohbet veya mesajlarda ara…' : 'Search chats or messages…';
+  String get noMatchingConversations =>
+      isTr ? 'Eşleşen sohbet bulunamadı.' : 'No matching conversations.';
+  String get groupPinned => isTr ? 'Sabitlenenler' : 'Pinned';
+  String get groupToday => isTr ? 'Bugün' : 'Today';
+  String get groupYesterday => isTr ? 'Dün' : 'Yesterday';
+  String get groupEarlier => isTr ? 'Daha Eski' : 'Earlier';
+  String get pinAction => isTr ? 'Sabitle' : 'Pin';
+  String get unpinAction => isTr ? 'Sabitlemeyi kaldır' : 'Unpin';
+  String get renameAction => isTr ? 'Yeniden adlandır' : 'Rename';
+  String get renameConversationTitle =>
+      isTr ? 'Sohbeti yeniden adlandır' : 'Rename conversation';
+  String get conversationTitleLabel =>
+      isTr ? 'Sohbet başlığı' : 'Conversation title';
+  String get cancel => isTr ? 'İptal' : 'Cancel';
   String get selectModel => isTr ? 'Model seç' : 'Select model';
   String get responseSettings => isTr ? 'Yanıt ayarları' : 'Response settings';
   String get messageHint => isTr ? 'Strust\'a yaz...' : 'Message Strust...';
+  String get addCaptionHint =>
+      isTr ? 'Görselle ilgili bir soru ekle…' : 'Ask about this image…';
   String get stopGeneration => isTr ? 'Üretimi durdur' : 'Stop generation';
   String get sendMessage => isTr ? 'Mesaj gönder' : 'Send message';
   String get readyToChat => isTr ? 'Sohbete hazır' : 'Ready to chat';
+  String get greetingHello => isTr ? 'Merhaba' : 'Hello';
+  String get connectPageTitle =>
+      isTr ? 'Sunucu Bağlantısı' : 'Server Connection';
+  String get settingsPageTitle => isTr ? 'Uygulama Ayarları' : 'Preferences';
   String get connectToServerTitle =>
       isTr ? 'Bir Strata sunucusuna bağlan' : 'Connect to a Strata server';
   String get readyToChatHint => isTr
@@ -62,10 +86,30 @@ class AppStrings {
   String get copyLabel => isTr ? 'Kopyala' : 'Copy';
   String get regenerate => isTr ? 'Yeniden üret' : 'Regenerate';
   String get delete => isTr ? 'Sil' : 'Delete';
-  String get exportMarkdown => isTr ? 'Markdown olarak kopyala' : 'Copy as Markdown';
+  String get exportMarkdown =>
+      isTr ? 'Markdown olarak kopyala' : 'Copy as Markdown';
   String get markdownCopied =>
       isTr ? 'Sohbet Markdown olarak kopyalandı' : 'Conversation copied as Markdown';
   String get errorPrefix => isTr ? 'Hata' : 'Error';
+
+  // Vision / Image uploads
+  String get attachImage => isTr ? 'Görsel ekle' : 'Attach image';
+  String get visionDisabledHint => isTr
+      ? 'Etkin model görsel olarak algılanmadı. Ayarlar > Görsel yüklemeye izin ver seçeneğini açarak etkinleştirebilirsiniz.'
+      : 'Active model is not detected as vision-capable. Enable "Allow image uploads" in Settings to override.';
+  String get pickFromGallery => isTr ? 'Galeriden seç' : 'Choose from Gallery';
+  String get takePhoto => isTr ? 'Kamera ile çek' : 'Take a Photo';
+  String get chooseImageTitle => isTr ? 'Görsel Seç' : 'Choose Image';
+  String get browseFile => isTr ? 'Dosya Seç…' : 'Browse File…';
+  String get imagePathLabel =>
+      isTr ? 'Görsel dosya yolu' : 'Image file path';
+  String get imagePathHint => '/home/user/picture.png';
+  String get invalidImageFile => isTr
+      ? 'Geçerli bir görsel dosyası seçin veya yolunu girin.'
+      : 'Select or enter a valid image file path.';
+  String get removeAttachment => isTr ? 'Görseli kaldır' : 'Remove image';
+  String get imagePreviewTitle => isTr ? 'Görsel Önizleme' : 'Image Preview';
+
   List<String> get starterPrompts => isTr
       ? const [
           'MoE uzman aktarımının VRAM tasarrufunu özetle.',
@@ -131,8 +175,7 @@ class AppStrings {
       : 'No Strust/Strata hosts found on this network. Start strata serve --qr and scan again.';
   String get authRequiredBadge => isTr ? 'Anahtar gerekli' : 'API key';
   String get connectAction => isTr ? 'Bağlan' : 'Connect';
-  String get pairWithQrTitle =>
-      isTr ? 'QR ile Eşleştir' : 'Pair with QR';
+  String get pairWithQrTitle => isTr ? 'QR ile Eşleştir' : 'Pair with QR';
   String get pairWithQrHint => isTr
       ? 'Bilgisayardaki strata qr kodunu kamerayla okut veya JSON/URL verisini aşağıya yapıştır.'
       : 'Scan the strata qr code with your camera or paste the JSON/URL payload below.';
@@ -141,8 +184,7 @@ class AppStrings {
   String get invalidQrPayload => isTr
       ? 'Geçersiz QR verisi. strata qr JSON çıktısını veya URL yapıştırın.'
       : 'Invalid QR payload. Paste JSON or a URL from strata qr.';
-  String get manualServerTitle =>
-      isTr ? 'Manuel Sunucu' : 'Manual Server';
+  String get manualServerTitle => isTr ? 'Manuel Sunucu' : 'Manual Server';
   String get labelOptional => isTr ? 'Ad (isteğe bağlı)' : 'Label (optional)';
   String get serverUrlLabel => isTr ? 'Sunucu URL' : 'Server URL';
   String get apiKeyOptional =>
@@ -197,6 +239,11 @@ class AppStrings {
       isTr ? 'Uzman: $gpu / $total GPU' : 'Experts: $gpu / $total GPU';
 
   // Settings screen
+  String get appearanceGroup => isTr ? 'Görünüm ve Tema' : 'Appearance & Theme';
+  String get themeModeLabel => isTr ? 'Tema Modu' : 'Theme Mode';
+  String get themeSystem => isTr ? 'Sistem' : 'System';
+  String get themeDark => isTr ? 'Koyu' : 'Dark';
+  String get themeLight => isTr ? 'Açık' : 'Light';
   String get languageGroup => isTr ? 'Dil / Language' : 'Language / Dil';
   String get chatSystemPromptGroup =>
       isTr ? 'Sohbet ve Sistem İstemi' : 'Chat & System Prompt';
@@ -208,6 +255,11 @@ class AppStrings {
   String get showThinkingSubtitle => isTr
       ? 'Asistan mesajlarında açılır-kapanır düşünce bölümü.'
       : 'Expandable reasoning section on assistant messages.';
+  String get allowImageUploads =>
+      isTr ? 'Görsel yüklemeye izin ver' : 'Allow image uploads';
+  String get allowImageUploadsSubtitle => isTr
+      ? 'Sunucu veya model adından bağımsız olarak sohbette resim eklemeyi aç.'
+      : 'Always enable image attachments in chat, even if the model name is unrecognized.';
   String get samplingDefaultsGroup =>
       isTr ? 'Örnekleme Varsayılanları' : 'Sampling Defaults';
   String get resetSamplingDefaults =>
@@ -224,8 +276,8 @@ class AppStrings {
       isTr ? 'Tüm sohbetleri temizle' : 'Clear all conversations';
   String get aboutTitle => 'Strust Mobile';
   String get aboutDesc => isTr
-      ? 'Rust öncelikli Strata istemcisi · OpenAI uyumlu SSE sohbet, kamera/yapıştır QR eşleştirme, LAN sunucu keşfi, canlı /v1/telemetry izleme ve hız tahmincisi.'
-      : 'Rust-first Strata companion client · OpenAI-compatible SSE chat, camera/paste QR pairing, LAN host discovery, live /v1/telemetry monitor, and multi-user speed estimator.';
+      ? 'Rust öncelikli Strata istemcisi · Material You dinamik tema, OpenAI uyumlu SSE & görsel sohbet, kamera/yapıştır QR eşleştirme, LAN sunucu keşfi, canlı /v1/telemetry izleme.'
+      : 'Rust-first Strata companion client · Material You dynamic theme, OpenAI-compatible SSE & vision chat, camera/paste QR pairing, LAN host discovery, live /v1/telemetry monitor.';
 }
 
 class AppStringsScope extends InheritedWidget {

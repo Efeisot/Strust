@@ -2,9 +2,8 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../l10n/app_strings.dart';
-import '../theme/strust_theme.dart';
 
-/// Lightweight pure-Flutter renderer for fenced code blocks, bold, inline code, and lists.
+/// Lightweight pure-Flutter renderer for fenced code blocks, bold, and inline code.
 class MarkdownText extends StatelessWidget {
   final String text;
   final TextStyle? baseStyle;
@@ -17,16 +16,17 @@ class MarkdownText extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
     final style = baseStyle ??
         Theme.of(context).textTheme.bodyMedium?.copyWith(
-              color: StrustTheme.textPrimary,
-              height: 1.45,
+              color: scheme.onSurface,
+              height: 1.48,
             ) ??
-        const TextStyle(color: StrustTheme.textPrimary, height: 1.45);
+        TextStyle(color: scheme.onSurface, height: 1.48);
 
     final segments = _splitCodeFences(text);
     if (segments.length == 1 && !segments.first.isCode) {
-      return _buildProse(segments.first.body, style);
+      return _buildProse(segments.first.body, style, scheme);
     }
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -39,14 +39,14 @@ class MarkdownText extends StatelessWidget {
               code: segments[i].body,
             )
           else if (segments[i].body.trim().isNotEmpty)
-            _buildProse(segments[i].body.trim(), style),
+            _buildProse(segments[i].body.trim(), style, scheme),
         ],
       ],
     );
   }
 
-  Widget _buildProse(String raw, TextStyle style) {
-    final spans = _parseInline(raw, style);
+  Widget _buildProse(String raw, TextStyle style, ColorScheme scheme) {
+    final spans = _parseInline(raw, style, scheme);
     return SelectableText.rich(TextSpan(children: spans));
   }
 
@@ -80,7 +80,11 @@ class MarkdownText extends StatelessWidget {
     return result;
   }
 
-  static List<InlineSpan> _parseInline(String input, TextStyle base) {
+  static List<InlineSpan> _parseInline(
+    String input,
+    TextStyle base,
+    ColorScheme scheme,
+  ) {
     final pattern = RegExp(r'(`[^`\n]+`|\*\*[^*\n]+\*\*)');
     final spans = <InlineSpan>[];
     var cursor = 0;
@@ -98,8 +102,8 @@ class MarkdownText extends StatelessWidget {
           style: base.copyWith(
             fontFamily: 'monospace',
             fontSize: (base.fontSize ?? 14) - 1,
-            backgroundColor: StrustTheme.surfaceElevated,
-            color: const Color(0xFF93C5FD),
+            backgroundColor: scheme.surfaceContainerHighest,
+            color: scheme.primary,
           ),
         ));
       } else if (token.startsWith('**') && token.endsWith('**')) {
@@ -137,73 +141,84 @@ class _CodeBlock extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-      decoration: BoxDecoration(
-        color: const Color(0xFF0A0C10),
-        borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: StrustTheme.border),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-            decoration: const BoxDecoration(
-              color: StrustTheme.surfaceElevated,
-              borderRadius: BorderRadius.vertical(top: Radius.circular(9)),
-              border: Border(bottom: BorderSide(color: StrustTheme.border)),
-            ),
-            child: Row(
-              children: [
-                Text(
-                  language.isEmpty ? 'code' : language,
-                  style: const TextStyle(
-                    fontSize: 11,
-                    fontFamily: 'monospace',
-                    color: StrustTheme.textSecondary,
+    final scheme = Theme.of(context).colorScheme;
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(20),
+      child: Container(
+        color: scheme.surfaceContainerLowest,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+              color: scheme.surfaceContainerHigh,
+              child: Row(
+                children: [
+                  Text(
+                    language.isEmpty ? 'code' : language,
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      fontFamily: 'monospace',
+                      fontWeight: FontWeight.w600,
+                      color: scheme.onSurfaceVariant,
+                    ),
                   ),
-                ),
-                const Spacer(),
-                InkWell(
-                  onTap: () {
-                    final l10n = context.l10n;
-                    Clipboard.setData(ClipboardData(text: code));
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      SnackBar(
-                        content: Text(l10n.codeCopied),
-                        duration: const Duration(seconds: 1),
+                  const Spacer(),
+                  InkWell(
+                    borderRadius: BorderRadius.circular(10),
+                    onTap: () {
+                      final l10n = context.l10n;
+                      Clipboard.setData(ClipboardData(text: code));
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        SnackBar(
+                          content: Text(l10n.codeCopied),
+                          duration: const Duration(seconds: 1),
+                        ),
+                      );
+                    },
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 6,
+                        vertical: 2,
                       ),
-                    );
-                  },
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      const Icon(Icons.copy, size: 13, color: StrustTheme.textSecondary),
-                      const SizedBox(width: 4),
-                      Text(
-                        context.l10n.copyLabel,
-                        style: const TextStyle(fontSize: 11, color: StrustTheme.textSecondary),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            Icons.copy,
+                            size: 13,
+                            color: scheme.onSurfaceVariant,
+                          ),
+                          const SizedBox(width: 4),
+                          Text(
+                            context.l10n.copyLabel,
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: scheme.onSurfaceVariant,
+                            ),
+                          ),
+                        ],
                       ),
-                    ],
+                    ),
                   ),
-                ),
-              ],
-            ),
-          ),
-          SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            padding: const EdgeInsets.all(12),
-            child: SelectableText(
-              code,
-              style: const TextStyle(
-                fontFamily: 'monospace',
-                fontSize: 12.5,
-                height: 1.45,
-                color: Color(0xFFE2E8F0),
+                ],
               ),
             ),
-          ),
-        ],
+            SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.all(14),
+              child: SelectableText(
+                code,
+                style: TextStyle(
+                  fontFamily: 'monospace',
+                  fontSize: 12.5,
+                  height: 1.45,
+                  color: scheme.onSurface,
+                ),
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }

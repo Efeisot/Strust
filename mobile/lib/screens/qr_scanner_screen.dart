@@ -5,7 +5,6 @@ import 'package:mobile_scanner/mobile_scanner.dart';
 
 import '../l10n/app_strings.dart';
 import '../models/pairing.dart';
-import '../theme/strust_theme.dart';
 
 /// Full-screen QR scanner backed by `mobile_scanner` on Android/iOS,
 /// with a safe paste-fallback screen on desktop Linux (no camera plugin required).
@@ -66,6 +65,7 @@ class _QrScannerScreenState extends State<QrScannerScreen> {
   @override
   Widget build(BuildContext context) {
     final l10n = context.l10n;
+    final scheme = Theme.of(context).colorScheme;
     final useCamera = QrScannerScreen.supportsCamera && _controller != null;
 
     return Scaffold(
@@ -104,15 +104,14 @@ class _QrScannerScreenState extends State<QrScannerScreen> {
                     }
                   },
                 ),
-                // Viewfinder overlay
                 Center(
                   child: Container(
                     width: 240,
                     height: 240,
                     decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(20),
+                      borderRadius: BorderRadius.circular(28),
                       border: Border.all(
-                        color: StrustTheme.accent,
+                        color: scheme.primary,
                         width: 3,
                       ),
                     ),
@@ -124,19 +123,18 @@ class _QrScannerScreenState extends State<QrScannerScreen> {
                   bottom: 36,
                   child: Container(
                     padding: const EdgeInsets.symmetric(
-                      horizontal: 16,
-                      vertical: 12,
+                      horizontal: 18,
+                      vertical: 14,
                     ),
                     decoration: BoxDecoration(
-                      color: Colors.black.withValues(alpha: 0.72),
-                      borderRadius: BorderRadius.circular(14),
-                      border: Border.all(color: StrustTheme.border),
+                      color: scheme.surfaceContainerHigh.withValues(alpha: 0.92),
+                      borderRadius: BorderRadius.circular(24),
                     ),
                     child: Text(
                       l10n.qrScannerHint,
                       textAlign: TextAlign.center,
-                      style: const TextStyle(
-                        color: StrustTheme.textPrimary,
+                      style: TextStyle(
+                        color: scheme.onSurface,
                         fontSize: 13.5,
                       ),
                     ),
@@ -151,23 +149,23 @@ class _QrScannerScreenState extends State<QrScannerScreen> {
                   padding: const EdgeInsets.all(24),
                   child: Card(
                     child: Padding(
-                      padding: const EdgeInsets.all(20),
+                      padding: const EdgeInsets.all(22),
                       child: Column(
                         mainAxisSize: MainAxisSize.min,
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
-                          const Icon(
+                          Icon(
                             Icons.qr_code_scanner,
                             size: 48,
-                            color: StrustTheme.accent,
+                            color: scheme.primary,
                           ),
                           const SizedBox(height: 12),
                           Text(
                             l10n.qrDesktopNote,
                             textAlign: TextAlign.center,
-                            style: const TextStyle(
+                            style: TextStyle(
                               fontSize: 13.5,
-                              color: StrustTheme.textSecondary,
+                              color: scheme.onSurfaceVariant,
                               height: 1.45,
                             ),
                           ),

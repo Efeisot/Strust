@@ -6,7 +6,8 @@ import '../models/chat_models.dart';
 import '../models/pairing.dart';
 import '../models/telemetry.dart';
 
-export '../models/chat_models.dart' show ChatMessage;
+export '../models/chat_models.dart' show ChatAttachment, ChatMessage;
+export '../models/telemetry.dart' show supportsVision;
 
 class ChatStreamDelta {
   final String content;
@@ -54,7 +55,8 @@ class StrustClient {
     }
   }
 
-  Future<List<String>> fetchModels() async {
+  Future<({List<String> models, Map<String, bool> visionByModel})>
+      fetchModelsWithCapabilities() async {
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 6);
     try {
       final uri = Uri.parse('${config.url}/v1/models');
@@ -67,11 +69,48 @@ class StrustClient {
       }
       final json = jsonDecode(body) as Map<String, dynamic>;
       final data = (json['data'] as List?) ?? const [];
-      return data
-          .whereType<Map<String, dynamic>>()
-          .map((e) => e['id']?.toString() ?? '')
-          .where((id) => id.isNotEmpty)
-          .toList();
+      final models = <String>[];
+      final visionByModel = <String, bool>{};
+      for (final entry in data.whereType<Map<String, dynamic>>()) {
+        final id = entry['id']?.toString() ?? '';
+        if (id.isEmpty) continue;
+        models.add(id);
+        final v = parseVisionCapability(entry);
+        if (v != null) {
+          visionByModel[id] = v;
+        }
+      }
+      return (models: models, visionByModel: visionByModel);
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  Future<List<String>> fetchModels() async {
+    final result = await fetchModelsWithCapabilities();
+    return result.models;
+  }
+
+  Future<bool?> fetchInfoVisionCapability() async {
+    final client = HttpClient()..connectionTimeout = const Duration(seconds: 3);
+    try {
+      final uri = Uri.parse('${config.url}/v1/info');
+      final req = await client.getUrl(uri);
+      req.headers.set(HttpHeaders.acceptHeader, 'application/json');
+      _applyHeaders(req);
+      final res = await req.close();
+      if (res.statusCode >= 400) {
+        await res.drain<void>();
+        return null;
+      }
+      final body = await utf8.decodeStream(res);
+      final decoded = jsonDecode(body);
+      if (decoded is Map<String, dynamic>) {
+        return parseVisionCapability(decoded);
+      }
+      return null;
+    } catch (_) {
+      return null;
     } finally {
       client.close(force: true);
     }
@@ -79,19 +118,24 @@ class StrustClient {
 
   Future<ConnectionProbeResult> probeConnection() async {
     final sw = Stopwatch()..start();
-    final models = await fetchModels();
+    final modelsResult = await fetchModelsWithCapabilities();
     sw.stop();
     var hasTelemetry = false;
+    bool? telemetryVision;
     try {
-      await fetchTelemetry();
+      final snap = await fetchTelemetry();
       hasTelemetry = true;
+      telemetryVision = snap.supportsVision;
     } catch (_) {
       hasTelemetry = false;
     }
+    final infoVision = await fetchInfoVisionCapability();
     return ConnectionProbeResult(
-      models: models,
+      models: modelsResult.models,
       latencyMs: sw.elapsedMilliseconds,
       hasTelemetry: hasTelemetry,
+      modelVisionCapabilities: modelsResult.visionByModel,
+      serverSupportsVision: telemetryVision ?? infoVision,
     );
   }
 
@@ -141,6 +185,39 @@ class StrustClient {
     }
   }
 
+  /// Builds OpenAI-compatible messages list, converting messages with image
+  /// attachments into multimodal `content` parts.
+  static List<Map<String, dynamic>> buildApiMessages(
+    List<ChatMessage> messages, {
+    String systemPrompt = '',
+  }) {
+    final apiMessages = <Map<String, dynamic>>[];
+    final sys = systemPrompt.trim();
+    if (sys.isNotEmpty) {
+      apiMessages.add({'role': 'system', 'content': sys});
+    }
+    for (final m in messages) {
+      if (m.attachments.isNotEmpty) {
+        apiMessages.add({
+          'role': m.role,
+          'content': [
+            {'type': 'text', 'text': m.content},
+            for (final att in m.attachments)
+              {
+                'type': 'image_url',
+                'image_url': {
+                  'url': 'data:${att.mimeType};base64,${att.base64Data}',
+                },
+              },
+          ],
+        });
+      } else {
+        apiMessages.add({'role': m.role, 'content': m.content});
+      }
+    }
+    return apiMessages;
+  }
+
   /// Stream content and reasoning deltas from an OpenAI-compatible `/v1/chat/completions` endpoint.
   Stream<ChatStreamDelta> streamChat({
     required String model,
@@ -155,14 +232,10 @@ class StrustClient {
       final req = await client.postUrl(uri);
       _applyHeaders(req);
 
-      final apiMessages = <Map<String, String>>[];
-      final sys = sampling.systemPrompt.trim();
-      if (sys.isNotEmpty) {
-        apiMessages.add({'role': 'system', 'content': sys});
-      }
-      for (final m in messages) {
-        apiMessages.add({'role': m.role, 'content': m.content});
-      }
+      final apiMessages = buildApiMessages(
+        messages,
+        systemPrompt: sampling.systemPrompt,
+      );
 
       final payload = <String, dynamic>{
         'model': model,

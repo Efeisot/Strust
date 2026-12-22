@@ -1,5 +1,7 @@
 import 'dart:async';
 
+import 'package:dynamic_color/dynamic_color.dart';
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'l10n/app_strings.dart';
@@ -14,34 +16,77 @@ import 'services/lan_discovery.dart';
 import 'services/local_store.dart';
 import 'services/strust_client.dart';
 import 'theme/strust_theme.dart';
+import 'widgets/chat_history_drawer.dart';
+import 'widgets/m3e_widgets.dart';
 
 void main() {
+  WidgetsFlutterBinding.ensureInitialized();
+  SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
   runApp(const StrustApp());
 }
 
-class StrustApp extends StatelessWidget {
+ThemeMode _toMaterialThemeMode(AppThemeMode mode) {
+  switch (mode) {
+    case AppThemeMode.dark:
+      return ThemeMode.dark;
+    case AppThemeMode.light:
+      return ThemeMode.light;
+    case AppThemeMode.system:
+      return ThemeMode.system;
+  }
+}
+
+class StrustApp extends StatefulWidget {
   final LocalStore? store;
   final AppLanguage initialLanguage;
+  final AppThemeMode initialThemeMode;
   final bool autoScanOnStart;
 
   const StrustApp({
     super.key,
     this.store,
     this.initialLanguage = AppLanguage.en,
+    this.initialThemeMode = AppThemeMode.system,
     this.autoScanOnStart = true,
   });
 
   @override
+  State<StrustApp> createState() => _StrustAppState();
+}
+
+class _StrustAppState extends State<StrustApp> {
+  late AppThemeMode _themeMode;
+
+  @override
+  void initState() {
+    super.initState();
+    _themeMode = widget.initialThemeMode;
+  }
+
+  void _setThemeMode(AppThemeMode mode) {
+    if (_themeMode == mode) return;
+    setState(() => _themeMode = mode);
+  }
+
+  @override
   Widget build(BuildContext context) {
-    return MaterialApp(
-      title: 'Strust',
-      debugShowCheckedModeBanner: false,
-      theme: StrustTheme.dark(),
-      home: HomeShell(
-        store: store,
-        initialLanguage: initialLanguage,
-        autoScanOnStart: autoScanOnStart,
-      ),
+    return DynamicColorBuilder(
+      builder: (lightDynamic, darkDynamic) {
+        return MaterialApp(
+          title: 'Strust',
+          debugShowCheckedModeBanner: false,
+          theme: StrustTheme.light(lightDynamic),
+          darkTheme: StrustTheme.dark(darkDynamic),
+          themeMode: _toMaterialThemeMode(_themeMode),
+          home: HomeShell(
+            store: widget.store,
+            initialLanguage: widget.initialLanguage,
+            initialThemeMode: _themeMode,
+            onThemeModeChanged: _setThemeMode,
+            autoScanOnStart: widget.autoScanOnStart,
+          ),
+        );
+      },
     );
   }
 }
@@ -49,12 +94,16 @@ class StrustApp extends StatelessWidget {
 class HomeShell extends StatefulWidget {
   final LocalStore? store;
   final AppLanguage initialLanguage;
+  final AppThemeMode initialThemeMode;
+  final ValueChanged<AppThemeMode>? onThemeModeChanged;
   final bool autoScanOnStart;
 
   const HomeShell({
     super.key,
     this.store,
     this.initialLanguage = AppLanguage.en,
+    this.initialThemeMode = AppThemeMode.system,
+    this.onThemeModeChanged,
     this.autoScanOnStart = true,
   });
 
@@ -67,6 +116,8 @@ class _HomeShellState extends State<HomeShell> {
   final _discovery = LanDiscovery();
   int _tab = 0;
   late AppLanguage _language;
+  late AppThemeMode _themeMode;
+  bool _allowImageUploads = false;
 
   PairingConfig _config = const PairingConfig(
     url: 'http://192.168.1.10:8080',
@@ -75,6 +126,8 @@ class _HomeShellState extends State<HomeShell> {
   List<SavedServer> _servers = [];
   String? _activeServerId;
   List<String> _models = const [];
+  Map<String, bool> _modelVisionCapabilities = const {};
+  bool? _serverSupportsVision;
   List<DiscoveredHost> _discoveredHosts = const [];
   bool _isScanning = false;
   String? _customStatus;
@@ -99,10 +152,21 @@ class _HomeShellState extends State<HomeShell> {
 
   AppStrings get _l10n => AppStrings(_language);
 
+  bool get _visionSupported {
+    final modelCap =
+        _config.model != null ? _modelVisionCapabilities[_config.model!] : null;
+    final serverCap =
+        modelCap ?? _telemetry?.supportsVision ?? _serverSupportsVision;
+    return supportsVision(
+      model: _config.model,
+      serverReportsVision: serverCap,
+      forceEnable: _allowImageUploads,
+    );
+  }
+
   Conversation get _activeConversation {
-    final found = _conversations
-        .where((c) => c.id == _activeConversationId)
-        .firstOrNull;
+    final found =
+        _conversations.where((c) => c.id == _activeConversationId).firstOrNull;
     if (found != null) return found;
     if (_conversations.isEmpty) {
       final conv = Conversation(model: _config.model);
@@ -119,6 +183,7 @@ class _HomeShellState extends State<HomeShell> {
     super.initState();
     _store = widget.store ?? FileLocalStore();
     _language = widget.initialLanguage;
+    _themeMode = widget.initialThemeMode;
     _activeConversationId = _conversations.first.id;
     _loadState();
     if (widget.autoScanOnStart) {
@@ -136,8 +201,11 @@ class _HomeShellState extends State<HomeShell> {
   Future<void> _loadState() async {
     final loaded = await _store.load();
     if (!mounted) return;
+    final loadedThemeMode = parseAppThemeMode(loaded.themeMode);
     setState(() {
       _language = parseAppLanguage(loaded.language);
+      _themeMode = loadedThemeMode;
+      _allowImageUploads = loaded.allowImageUploads;
       if (loaded.servers.isNotEmpty) {
         _servers = List.of(loaded.servers);
         _activeServerId = loaded.activeServerId ?? _servers.first.id;
@@ -158,6 +226,7 @@ class _HomeShellState extends State<HomeShell> {
       _sampling = loaded.sampling;
       _telemetryRefreshSeconds = loaded.telemetryRefreshSeconds;
     });
+    widget.onThemeModeChanged?.call(loadedThemeMode);
   }
 
   Future<void> _persistState() async {
@@ -170,6 +239,8 @@ class _HomeShellState extends State<HomeShell> {
         sampling: _sampling,
         telemetryRefreshSeconds: _telemetryRefreshSeconds,
         language: _l10n.code,
+        themeMode: appThemeModeCode(_themeMode),
+        allowImageUploads: _allowImageUploads,
       ),
     );
   }
@@ -179,8 +250,15 @@ class _HomeShellState extends State<HomeShell> {
     _persistState();
   }
 
-  void _toggleLanguage() {
-    _setLanguage(_language == AppLanguage.en ? AppLanguage.tr : AppLanguage.en);
+  void _setThemeMode(AppThemeMode mode) {
+    setState(() => _themeMode = mode);
+    widget.onThemeModeChanged?.call(mode);
+    _persistState();
+  }
+
+  void _setAllowImageUploads(bool allowed) {
+    setState(() => _allowImageUploads = allowed);
+    _persistState();
   }
 
   Future<void> _scanLan() async {
@@ -216,6 +294,9 @@ class _HomeShellState extends State<HomeShell> {
         _activity = events;
         _telemetryError = null;
         _hasTelemetry = true;
+        if (snap.supportsVision != null) {
+          _serverSupportsVision = snap.supportsVision;
+        }
       });
     } catch (e) {
       if (!mounted) return;
@@ -240,6 +321,8 @@ class _HomeShellState extends State<HomeShell> {
               : (probe.models.isNotEmpty ? probe.models.first : cfg.model);
       setState(() {
         _models = probe.models;
+        _modelVisionCapabilities = probe.modelVisionCapabilities;
+        _serverSupportsVision = probe.serverSupportsVision;
         _config = PairingConfig(
           url: cfg.url,
           model: selectedModel,
@@ -340,12 +423,42 @@ class _HomeShellState extends State<HomeShell> {
     setState(() {
       _conversations = [conv, ..._conversations];
       _activeConversationId = conv.id;
+      _tab = 0;
     });
     _persistState();
   }
 
   void _selectConversation(String id) {
-    setState(() => _activeConversationId = id);
+    setState(() {
+      _activeConversationId = id;
+      _tab = 0;
+    });
+    _persistState();
+  }
+
+  void _togglePinConversation(String id) {
+    setState(() {
+      for (final c in _conversations) {
+        if (c.id == id) {
+          c.pinned = !c.pinned;
+          break;
+        }
+      }
+    });
+    _persistState();
+  }
+
+  void _renameConversation(String id, String title) {
+    final cleaned = title.trim();
+    if (cleaned.isEmpty) return;
+    setState(() {
+      for (final c in _conversations) {
+        if (c.id == id) {
+          c.title = cleaned;
+          break;
+        }
+      }
+    });
     _persistState();
   }
 
@@ -374,10 +487,17 @@ class _HomeShellState extends State<HomeShell> {
     );
   }
 
-  Future<void> _sendMessage(String text) async {
+  Future<void> _sendMessage(
+    String text, {
+    List<ChatAttachment> attachments = const [],
+  }) async {
     if (_isStreaming) return;
     final conv = _activeConversation;
-    final userMsg = ChatMessage(role: 'user', content: text);
+    final userMsg = ChatMessage(
+      role: 'user',
+      content: text,
+      attachments: attachments,
+    );
     setState(() {
       conv.messages.add(userMsg);
       conv.autoTitleFromFirstMessage();
@@ -485,6 +605,8 @@ class _HomeShellState extends State<HomeShell> {
   @override
   Widget build(BuildContext context) {
     final l10n = _l10n;
+    final scheme = Theme.of(context).colorScheme;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
     final statusText = _customStatus ?? l10n.notConnectedYet;
 
     final pages = [
@@ -497,6 +619,7 @@ class _HomeShellState extends State<HomeShell> {
         sampling: _sampling,
         isStreaming: _isStreaming,
         isConnected: _isConnected,
+        visionSupported: _visionSupported,
         onSend: _sendMessage,
         onStop: _stopStreaming,
         onRegenerate: _regenerateLast,
@@ -546,6 +669,10 @@ class _HomeShellState extends State<HomeShell> {
       SettingsScreen(
         language: _language,
         onLanguageChanged: _setLanguage,
+        themeMode: _themeMode,
+        onThemeModeChanged: _setThemeMode,
+        allowImageUploads: _allowImageUploads,
+        onAllowImageUploadsChanged: _setAllowImageUploads,
         sampling: _sampling,
         telemetryRefreshSeconds: _telemetryRefreshSeconds,
         conversationCount: _conversations.length,
@@ -563,99 +690,136 @@ class _HomeShellState extends State<HomeShell> {
       ),
     ];
 
+    final overlayStyle = SystemUiOverlayStyle(
+      statusBarColor: Colors.transparent,
+      systemNavigationBarColor: Colors.transparent,
+      statusBarIconBrightness: isDark ? Brightness.light : Brightness.dark,
+      systemNavigationBarIconBrightness:
+          isDark ? Brightness.light : Brightness.dark,
+    );
+
     return AppStringsScope(
       strings: l10n,
-      child: Scaffold(
-        appBar: AppBar(
-          title: Row(
-            children: [
-              Container(
-                width: 8,
-                height: 8,
-                margin: const EdgeInsets.only(right: 8),
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  color:
-                      _isConnected ? StrustTheme.success : StrustTheme.textMuted,
-                ),
-              ),
-              const Text(
-                'Strust',
-                style: TextStyle(fontWeight: FontWeight.w700, fontSize: 18),
-              ),
-            ],
+      child: AnnotatedRegion<SystemUiOverlayStyle>(
+        value: overlayStyle,
+        child: Scaffold(
+          extendBody: true,
+          drawer: ChatHistoryDrawer(
+            conversations: _conversations,
+            activeConversationId: _activeConversation.id,
+            onNewConversation: _newConversation,
+            onSelectConversation: _selectConversation,
+            onTogglePin: _togglePinConversation,
+            onRenameConversation: _renameConversation,
+            onDeleteConversation: _deleteConversation,
           ),
-          actions: [
-            TextButton(
-              style: TextButton.styleFrom(
-                visualDensity: VisualDensity.compact,
-                padding: const EdgeInsets.symmetric(horizontal: 8),
-                minimumSize: Size.zero,
-              ),
-              onPressed: _toggleLanguage,
-              child: Text(
-                l10n.isTr ? 'TR' : 'EN',
-                style: const TextStyle(
-                  fontSize: 11.5,
-                  fontWeight: FontWeight.w700,
-                  fontFamily: 'monospace',
-                  color: StrustTheme.accent,
-                ),
+          appBar: AppBar(
+            leading: Builder(
+              builder: (ctx) => IconButton(
+                tooltip: l10n.chatHistory,
+                icon: const Icon(Icons.menu),
+                onPressed: () => Scaffold.of(ctx).openDrawer(),
               ),
             ),
-            if (_latencyMs != null)
+            title: const Text(
+              'Strust',
+              style: TextStyle(
+                fontWeight: FontWeight.w700,
+                fontSize: 20,
+                letterSpacing: -0.3,
+              ),
+            ),
+            actions: [
               Padding(
-                padding: const EdgeInsets.only(right: 6),
-                child: Text(
-                  '${_latencyMs}ms',
-                  style: const TextStyle(
-                    fontSize: 11,
-                    fontFamily: 'monospace',
-                    color: StrustTheme.success,
+                padding: const EdgeInsets.only(right: 14),
+                child: Material(
+                  color: scheme.surfaceContainerHigh,
+                  borderRadius: BorderRadius.circular(20),
+                  clipBehavior: Clip.antiAlias,
+                  child: InkWell(
+                    onTap: () => setState(() => _tab = 1),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 6,
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Container(
+                            width: 8,
+                            height: 8,
+                            decoration: BoxDecoration(
+                              shape: BoxShape.circle,
+                              color: _isConnected
+                                  ? StrustTheme.success(scheme)
+                                  : scheme.onSurfaceVariant,
+                            ),
+                          ),
+                          const SizedBox(width: 7),
+                          ConstrainedBox(
+                            constraints: const BoxConstraints(maxWidth: 140),
+                            child: Text(
+                              _config.model ?? l10n.noModel,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w600,
+                                color: scheme.onSurface,
+                              ),
+                            ),
+                          ),
+                          if (_latencyMs != null) ...[
+                            const SizedBox(width: 6),
+                            Text(
+                              '${_latencyMs}ms',
+                              style: TextStyle(
+                                fontSize: 11,
+                                fontFamily: 'monospace',
+                                color: StrustTheme.success(scheme),
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
                   ),
                 ),
               ),
-            Padding(
-              padding: const EdgeInsets.only(right: 12),
-              child: Chip(
-                visualDensity: VisualDensity.compact,
-                label: Text(
-                  _config.model ?? l10n.noModel,
-                  style: const TextStyle(fontSize: 11.5),
-                ),
+            ],
+          ),
+          body: IndexedStack(index: _tab, children: pages),
+          bottomNavigationBar: M3eFloatingNavBar(
+            selectedIndex: _tab,
+            onDestinationSelected: (i) {
+              setState(() => _tab = i);
+              if (i == 2 && _isConnected && _telemetry == null) {
+                _refreshTelemetry();
+              }
+            },
+            destinations: [
+              M3eNavDestination(
+                icon: Icons.chat_bubble_outline,
+                selectedIcon: Icons.chat_bubble,
+                label: l10n.tabChat,
               ),
-            ),
-          ],
-        ),
-        body: IndexedStack(index: _tab, children: pages),
-        bottomNavigationBar: NavigationBar(
-          selectedIndex: _tab,
-          onDestinationSelected: (i) {
-            setState(() => _tab = i);
-            if (i == 2 && _isConnected && _telemetry == null) {
-              _refreshTelemetry();
-            }
-          },
-          destinations: [
-            NavigationDestination(
-              icon: const Icon(Icons.chat_bubble_outline),
-              selectedIcon: const Icon(Icons.chat_bubble),
-              label: l10n.tabChat,
-            ),
-            NavigationDestination(
-              icon: const Icon(Icons.qr_code_2),
-              label: l10n.tabConnect,
-            ),
-            NavigationDestination(
-              icon: const Icon(Icons.speed),
-              label: l10n.tabMonitor,
-            ),
-            NavigationDestination(
-              icon: const Icon(Icons.settings_outlined),
-              selectedIcon: const Icon(Icons.settings),
-              label: l10n.tabSettings,
-            ),
-          ],
+              M3eNavDestination(
+                icon: Icons.qr_code_2,
+                selectedIcon: Icons.qr_code_2,
+                label: l10n.tabConnect,
+              ),
+              M3eNavDestination(
+                icon: Icons.speed,
+                selectedIcon: Icons.speed,
+                label: l10n.tabMonitor,
+              ),
+              M3eNavDestination(
+                icon: Icons.settings_outlined,
+                selectedIcon: Icons.settings,
+                label: l10n.tabSettings,
+              ),
+            ],
+          ),
         ),
       ),
     );

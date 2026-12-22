@@ -1,3 +1,53 @@
+bool? parseVisionCapability(Map<String, dynamic>? json) {
+  if (json == null) return null;
+  final direct = json['vision'] ?? json['multimodal'];
+  if (direct is bool) return direct;
+  final caps = json['capabilities'];
+  if (caps is Map<String, dynamic>) {
+    final capVal = caps['vision'] ?? caps['multimodal'];
+    if (capVal is bool) return capVal;
+  }
+  final model = json['model'];
+  if (model is Map<String, dynamic>) {
+    final modelVal = parseVisionCapability(model);
+    if (modelVal != null) return modelVal;
+  }
+  return null;
+}
+
+/// Returns true if the server reports vision OR the model name indicates a
+/// multimodal/vision model OR the user explicitly enabled image uploads.
+bool supportsVision({
+  String? model,
+  bool? serverReportsVision,
+  bool forceEnable = false,
+}) {
+  if (forceEnable) return true;
+  if (serverReportsVision == true) return true;
+  final m = (model ?? '').trim().toLowerCase();
+  if (m.isEmpty) return false;
+  const directMatches = [
+    'vision',
+    'minicpm-v',
+    'minicpm5-v',
+    'llava',
+    'gemma-3',
+    'gemma3',
+    'pixtral',
+    'nemochonk',
+    'internvl',
+    'qwen2.5-vl',
+    'qwen3-vl',
+  ];
+  for (final k in directMatches) {
+    if (m.contains(k)) return true;
+  }
+  if (RegExp(r'(^|[-_.\s/:])vl($|[-_.\s/:0-9])').hasMatch(m)) {
+    return true;
+  }
+  return false;
+}
+
 class SlotStatus {
   final int slot;
   final String state;
@@ -44,6 +94,7 @@ class TelemetrySnapshot {
   final int? gpuUsageLimit;
   final String? topologyMode;
   final int? gpuCount;
+  final bool? supportsVision;
   final List<SlotStatus> slots;
   final DateTime fetchedAt;
 
@@ -67,6 +118,7 @@ class TelemetrySnapshot {
     this.gpuUsageLimit,
     this.topologyMode,
     this.gpuCount,
+    this.supportsVision,
     this.slots = const [],
     required this.fetchedAt,
   });
@@ -122,8 +174,10 @@ class TelemetrySnapshot {
           (rates?['gen_tok_s'] as num?)?.toDouble(),
       prefillTokS: (rates?['prefill_tok_s'] as num?)?.toDouble() ??
           (rates?['prompt_tok_s'] as num?)?.toDouble(),
-      ramUsedGiB: (ram?['used_gib'] as num?)?.toDouble() ?? toGiB(ram?['used_bytes']),
-      ramTotalGiB: (ram?['total_gib'] as num?)?.toDouble() ?? toGiB(ram?['total_bytes']),
+      ramUsedGiB:
+          (ram?['used_gib'] as num?)?.toDouble() ?? toGiB(ram?['used_bytes']),
+      ramTotalGiB:
+          (ram?['total_gib'] as num?)?.toDouble() ?? toGiB(ram?['total_bytes']),
       gpuName: gpu?['name']?.toString(),
       gpuArch: gpu?['arch']?.toString(),
       vramUsedMiB: (gpu?['vram_used_mib'] as num?)?.toInt(),
@@ -134,6 +188,7 @@ class TelemetrySnapshot {
       topologyMode: topology?['mode']?.toString(),
       gpuCount: (topology?['gpu_count'] as num?)?.toInt() ??
           (stages.isNotEmpty ? stages.length : null),
+      supportsVision: parseVisionCapability(json),
       slots: slots,
       fetchedAt: DateTime.now(),
     );
@@ -170,10 +225,14 @@ class ConnectionProbeResult {
   final List<String> models;
   final int latencyMs;
   final bool hasTelemetry;
+  final Map<String, bool> modelVisionCapabilities;
+  final bool? serverSupportsVision;
 
   const ConnectionProbeResult({
     required this.models,
     required this.latencyMs,
     required this.hasTelemetry,
+    this.modelVisionCapabilities = const {},
+    this.serverSupportsVision,
   });
 }

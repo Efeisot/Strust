@@ -23,8 +23,11 @@ void main() {
         req.response.write(jsonEncode({
           'object': 'list',
           'data': [
-            {'id': 'minicpm5-15b-a2.5b'},
-            {'id': 'qwen3.6-flash'},
+            {'id': 'minicpm5-15b-a2.5b', 'vision': false},
+            {
+              'id': 'qwen3.6-flash',
+              'capabilities': {'vision': true},
+            },
           ],
         }));
         await req.response.close();
@@ -59,7 +62,13 @@ void main() {
           'last_seq': 2,
           'events': [
             {'seq': 1, 'at': '14:00:00', 'request_id': 'r1', 'event': 'started'},
-            {'seq': 2, 'at': '14:00:01', 'request_id': 'r1', 'event': 'completed', 'outcome': 'ok'},
+            {
+              'seq': 2,
+              'at': '14:00:01',
+              'request_id': 'r1',
+              'event': 'completed',
+              'outcome': 'ok',
+            },
           ],
         }));
         await req.response.close();
@@ -68,7 +77,8 @@ void main() {
       if (path == '/v1/chat/completions') {
         final body = await utf8.decodeStream(req);
         lastChatRequest = jsonDecode(body) as Map<String, dynamic>;
-        req.response.headers.contentType = ContentType('text', 'event-stream', charset: 'utf-8');
+        req.response.headers.contentType =
+            ContentType('text', 'event-stream', charset: 'utf-8');
         req.response.write(
           'data: ${jsonEncode({'choices': [{'delta': {'reasoning_content': 'Plan first. '}}]})}\n\n',
         );
@@ -91,13 +101,17 @@ void main() {
     await server.close(force: true);
   });
 
-  test('probeConnection, fetchTelemetry, fetchActivity, and streamChat work end-to-end', () async {
+  test(
+      'probeConnection, fetchTelemetry, fetchActivity, and multimodal streamChat work end-to-end',
+      () async {
     final client = StrustClient(PairingConfig(url: baseUrl, apiKey: 'test-key'));
 
     final probe = await client.probeConnection();
     expect(probe.models, ['minicpm5-15b-a2.5b', 'qwen3.6-flash']);
     expect(probe.hasTelemetry, isTrue);
     expect(probe.latencyMs, greaterThanOrEqualTo(0));
+    expect(probe.modelVisionCapabilities['minicpm5-15b-a2.5b'], isFalse);
+    expect(probe.modelVisionCapabilities['qwen3.6-flash'], isTrue);
 
     final snap = await client.fetchTelemetry();
     expect(snap.modelName, 'minicpm5-15b-a2.5b');
@@ -114,9 +128,17 @@ void main() {
     final reasoning = StringBuffer();
     final content = StringBuffer();
     int? completionTokens;
+    final att = ChatAttachment(
+      path: '/tmp/photo.png',
+      mimeType: 'image/png',
+      base64Data: 'aGVsbG8=',
+      name: 'photo.png',
+    );
     await for (final delta in client.streamChat(
-      model: 'minicpm5-15b-a2.5b',
-      messages: [ChatMessage(role: 'user', content: 'Say hi')],
+      model: 'qwen3.6-flash',
+      messages: [
+        ChatMessage(role: 'user', content: 'Describe photo', attachments: [att]),
+      ],
       sampling: const SamplingSettings(
         temperature: 0.4,
         topP: 0.9,
@@ -144,6 +166,11 @@ void main() {
     final sentMsgs = lastChatRequest!['messages'] as List;
     expect(sentMsgs.first['role'], 'system');
     expect(sentMsgs.first['content'], 'Be brief.');
-    expect(sentMsgs.last['content'], 'Say hi');
+    final userContent = sentMsgs.last['content'] as List;
+    expect(userContent[0], {'type': 'text', 'text': 'Describe photo'});
+    expect(userContent[1], {
+      'type': 'image_url',
+      'image_url': {'url': 'data:image/png;base64,aGVsbG8='},
+    });
   });
 }

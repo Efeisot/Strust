@@ -1,117 +1,195 @@
 import 'package:material_ui/material_ui.dart';
 
-/// Color tokens and typography inspired by Strata's web interface dark theme.
+/// Material 3 Expressive (Android 16/17 AOSP) theme builder for Strust.
 class StrustTheme {
   StrustTheme._();
 
-  static const Color bg = Color(0xFF0E1014);
-  static const Color surface = Color(0xFF161A22);
-  static const Color surfaceElevated = Color(0xFF1E2430);
-  static const Color border = Color(0xFF2B3242);
-  static const Color accent = Color(0xFF5B9BFF);
-  static const Color accentSoft = Color(0x265B9BFF);
-  static const Color success = Color(0xFF34D399);
-  static const Color warning = Color(0xFFFBBF24);
-  static const Color danger = Color(0xFFF87171);
-  static const Color textPrimary = Color(0xFFF1F5F9);
-  static const Color textSecondary = Color(0xFF94A3B8);
-  static const Color textMuted = Color(0xFF64748B);
+  static const Color seedColor = Color(0xFF4C8DF6);
 
-  static ThemeData dark() {
-    final scheme = ColorScheme.fromSeed(
-      seedColor: accent,
-      brightness: Brightness.dark,
-    ).copyWith(
-      primary: accent,
-      surface: surface,
-      onSurface: textPrimary,
-      error: danger,
-      outline: border,
-    );
+  static ColorScheme lightScheme([ColorScheme? dynamicScheme]) {
+    return dynamicScheme ??
+        ColorScheme.fromSeed(
+          seedColor: seedColor,
+          brightness: Brightness.light,
+        );
+  }
+
+  static ColorScheme darkScheme([ColorScheme? dynamicScheme]) {
+    return dynamicScheme ??
+        ColorScheme.fromSeed(
+          seedColor: seedColor,
+          brightness: Brightness.dark,
+        );
+  }
+
+  static Color success(ColorScheme scheme) =>
+      scheme.brightness == Brightness.dark
+          ? const Color(0xFF34D399)
+          : const Color(0xFF0E7A55);
+
+  static Color warning(ColorScheme scheme) =>
+      scheme.brightness == Brightness.dark
+          ? const Color(0xFFFBBF24)
+          : const Color(0xFFB45309);
+
+  static Color danger(ColorScheme scheme) => scheme.error;
+
+  static ThemeData light([ColorScheme? dynamicScheme]) =>
+      _buildTheme(lightScheme(dynamicScheme));
+
+  static ThemeData dark([ColorScheme? dynamicScheme]) =>
+      _buildTheme(darkScheme(dynamicScheme));
+
+  static ThemeData _buildTheme(ColorScheme scheme) {
+    final isDark = scheme.brightness == Brightness.dark;
+    final tonalCard =
+        isDark ? scheme.surfaceContainerHigh : scheme.surfaceContainer;
 
     return ThemeData(
       useMaterial3: true,
-      brightness: Brightness.dark,
+      brightness: scheme.brightness,
       colorScheme: scheme,
-      scaffoldBackgroundColor: bg,
-      appBarTheme: const AppBarTheme(
-        backgroundColor: surface,
-        foregroundColor: textPrimary,
+      scaffoldBackgroundColor: scheme.surface,
+      appBarTheme: AppBarTheme(
+        backgroundColor: scheme.surface,
+        foregroundColor: scheme.onSurface,
         elevation: 0,
         scrolledUnderElevation: 0,
         surfaceTintColor: Colors.transparent,
         centerTitle: false,
       ),
       cardTheme: CardThemeData(
-        color: surface,
+        color: tonalCard,
         elevation: 0,
+        surfaceTintColor: Colors.transparent,
         shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(14),
-          side: const BorderSide(color: border, width: 1),
+          borderRadius: BorderRadius.circular(24),
+          side: BorderSide.none,
         ),
         margin: EdgeInsets.zero,
       ),
       inputDecorationTheme: InputDecorationTheme(
         filled: true,
-        fillColor: surfaceElevated,
+        fillColor: scheme.surfaceContainerHighest.withValues(alpha: 0.72),
         isDense: true,
-        contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+        contentPadding:
+            const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
         border: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(12),
-          borderSide: const BorderSide(color: border),
+          borderRadius: BorderRadius.circular(18),
+          borderSide: BorderSide.none,
         ),
         enabledBorder: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(12),
-          borderSide: const BorderSide(color: border),
+          borderRadius: BorderRadius.circular(18),
+          borderSide: BorderSide.none,
         ),
         focusedBorder: OutlineInputBorder(
-          borderRadius: BorderRadius.circular(12),
-          borderSide: const BorderSide(color: accent, width: 1.5),
+          borderRadius: BorderRadius.circular(18),
+          borderSide: BorderSide(color: scheme.primary, width: 2),
         ),
       ),
-      navigationBarTheme: NavigationBarThemeData(
-        backgroundColor: surface,
-        indicatorColor: accentSoft,
-        height: 64,
-        labelTextStyle: WidgetStateProperty.resolveWith((states) {
-          final selected = states.contains(WidgetState.selected);
-          return TextStyle(
-            fontSize: 12,
-            fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
-            color: selected ? accent : textSecondary,
-          );
+      sliderTheme: SliderThemeData(
+        trackHeight: 14,
+        trackGap: 6,
+        trackShape: const GappedSliderTrackShape(),
+        thumbShape: const HandleThumbShape(),
+        thumbSize: WidgetStateProperty.resolveWith((states) {
+          if (states.contains(WidgetState.dragged)) {
+            return const Size(4, 38);
+          }
+          return const Size(4, 34);
         }),
-        iconTheme: WidgetStateProperty.resolveWith((states) {
-          final selected = states.contains(WidgetState.selected);
-          return IconThemeData(
-            color: selected ? accent : textSecondary,
-            size: 22,
+        activeTrackColor: scheme.primary,
+        inactiveTrackColor: scheme.secondaryContainer,
+        thumbColor: scheme.primary,
+        overlayColor: scheme.primary.withValues(alpha: 0.12),
+        showValueIndicator: ShowValueIndicator.onDrag,
+      ),
+      switchTheme: SwitchThemeData(
+        thumbIcon: WidgetStateProperty.resolveWith((states) {
+          if (states.contains(WidgetState.selected)) {
+            return Icon(
+              Icons.check,
+              size: 16,
+              color: scheme.onPrimaryContainer,
+            );
+          }
+          return Icon(
+            Icons.close,
+            size: 14,
+            color: scheme.surfaceContainerHighest,
           );
         }),
       ),
-      dividerTheme: const DividerThemeData(color: border, thickness: 1),
-      bottomSheetTheme: const BottomSheetThemeData(
-        backgroundColor: surface,
+      filledButtonTheme: FilledButtonThemeData(
+        style: FilledButton.styleFrom(
+          shape: const StadiumBorder(),
+          padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 13),
+        ),
+      ),
+      outlinedButtonTheme: OutlinedButtonThemeData(
+        style: OutlinedButton.styleFrom(
+          shape: const StadiumBorder(),
+          padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 13),
+          side: BorderSide.none,
+          backgroundColor: scheme.surfaceContainerHighest,
+        ),
+      ),
+      segmentedButtonTheme: SegmentedButtonThemeData(
+        style: ButtonStyle(
+          shape: const WidgetStatePropertyAll(StadiumBorder()),
+          side: const WidgetStatePropertyAll(BorderSide.none),
+          backgroundColor: WidgetStateProperty.resolveWith((states) {
+            if (states.contains(WidgetState.selected)) {
+              return scheme.secondaryContainer;
+            }
+            return scheme.surfaceContainerHighest;
+          }),
+          foregroundColor: WidgetStateProperty.resolveWith((states) {
+            if (states.contains(WidgetState.selected)) {
+              return scheme.onSecondaryContainer;
+            }
+            return scheme.onSurfaceVariant;
+          }),
+        ),
+      ),
+      drawerTheme: DrawerThemeData(
+        backgroundColor: scheme.surfaceContainerLow,
         surfaceTintColor: Colors.transparent,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+        shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadius.horizontal(right: Radius.circular(28)),
+        ),
+      ),
+      dividerTheme: DividerThemeData(
+        color: scheme.outlineVariant.withValues(alpha: 0.35),
+        thickness: 1,
+      ),
+      bottomSheetTheme: BottomSheetThemeData(
+        backgroundColor: scheme.surfaceContainerLow,
+        surfaceTintColor: Colors.transparent,
+        showDragHandle: true,
+        shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
         ),
       ),
       dialogTheme: DialogThemeData(
-        backgroundColor: surface,
+        backgroundColor: scheme.surfaceContainerHigh,
+        surfaceTintColor: Colors.transparent,
         shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(16),
-          side: const BorderSide(color: border),
+          borderRadius: BorderRadius.circular(28),
         ),
       ),
       snackBarTheme: SnackBarThemeData(
-        backgroundColor: surfaceElevated,
-        contentTextStyle: const TextStyle(color: textPrimary),
+        backgroundColor: scheme.inverseSurface,
+        contentTextStyle: TextStyle(color: scheme.onInverseSurface),
         behavior: SnackBarBehavior.floating,
         shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(10),
-          side: const BorderSide(color: border),
+          borderRadius: BorderRadius.circular(18),
         ),
+      ),
+      chipTheme: ChipThemeData(
+        backgroundColor: tonalCard,
+        side: BorderSide.none,
+        shape: const StadiumBorder(),
       ),
     );
   }

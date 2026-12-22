@@ -5,6 +5,7 @@ import '../models/chat_models.dart';
 import '../models/pairing.dart';
 import '../services/lan_discovery.dart';
 import '../theme/strust_theme.dart';
+import '../widgets/m3e_widgets.dart';
 import 'qr_scanner_screen.dart';
 
 class ConnectScreen extends StatefulWidget {
@@ -119,111 +120,134 @@ class _ConnectScreenState extends State<ConnectScreen> {
   @override
   Widget build(BuildContext context) {
     final l10n = context.l10n;
+    final scheme = Theme.of(context).colorScheme;
+    final successColor = StrustTheme.success(scheme);
+    final warningColor = StrustTheme.warning(scheme);
+    final bottomInset = MediaQuery.paddingOf(context).bottom + 24;
+
     return ListView(
-      padding: const EdgeInsets.all(16),
+      padding: EdgeInsets.only(bottom: bottomInset),
       children: [
-        // Connection status card
-        Card(
-          child: Padding(
-            padding: const EdgeInsets.all(14),
-            child: Row(
-              children: [
-                Container(
-                  width: 10,
-                  height: 10,
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    color: widget.isConnected
-                        ? StrustTheme.success
-                        : StrustTheme.textMuted,
-                  ),
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
+        M3ePageHeader(title: l10n.connectPageTitle),
+
+        // Expressive status hero container
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 4, 16, 0),
+          child: Material(
+            color: widget.isConnected
+                ? scheme.primaryContainer
+                : scheme.surfaceContainerHigh,
+            borderRadius: BorderRadius.circular(28),
+            clipBehavior: Clip.antiAlias,
+            child: Padding(
+              padding: const EdgeInsets.all(18),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
                     children: [
-                      Text(
-                        widget.statusText,
-                        style: const TextStyle(
-                          fontWeight: FontWeight.w600,
-                          fontSize: 13.5,
+                      Container(
+                        width: 11,
+                        height: 11,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: widget.isConnected
+                              ? successColor
+                              : scheme.onSurfaceVariant,
                         ),
                       ),
-                      const SizedBox(height: 2),
-                      Text(
-                        widget.config.url,
-                        style: const TextStyle(
-                          fontSize: 12,
-                          fontFamily: 'monospace',
-                          color: StrustTheme.textSecondary,
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              widget.statusText,
+                              style: TextStyle(
+                                fontWeight: FontWeight.w700,
+                                fontSize: 15,
+                                color: widget.isConnected
+                                    ? scheme.onPrimaryContainer
+                                    : scheme.onSurface,
+                              ),
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              widget.config.url,
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                fontFamily: 'monospace',
+                                color: widget.isConnected
+                                    ? scheme.onPrimaryContainer
+                                        .withValues(alpha: 0.8)
+                                    : scheme.onSurfaceVariant,
+                              ),
+                            ),
+                          ],
                         ),
                       ),
+                      if (widget.latencyMs != null)
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 5,
+                          ),
+                          decoration: BoxDecoration(
+                            color: scheme.surface.withValues(alpha: 0.45),
+                            borderRadius: BorderRadius.circular(20),
+                          ),
+                          child: Text(
+                            '${widget.latencyMs} ms',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontFamily: 'monospace',
+                              fontWeight: FontWeight.w700,
+                              color: widget.isConnected
+                                  ? scheme.onPrimaryContainer
+                                  : successColor,
+                            ),
+                          ),
+                        ),
                     ],
                   ),
-                ),
-                if (widget.latencyMs != null)
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 8,
-                      vertical: 4,
+                  if (widget.isConnected) ...[
+                    const SizedBox(height: 12),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 6,
+                      children: [
+                        _StatusPill(
+                          icon: Icons.layers_outlined,
+                          label: l10n.modelsCountChip(widget.models.length),
+                          bg: scheme.surface.withValues(alpha: 0.45),
+                          fg: scheme.onPrimaryContainer,
+                        ),
+                        _StatusPill(
+                          icon: widget.hasTelemetry
+                              ? Icons.monitor_heart_outlined
+                              : Icons.info_outline,
+                          label: widget.hasTelemetry
+                              ? l10n.telemetryActive
+                              : l10n.openAiOnly,
+                          bg: scheme.surface.withValues(alpha: 0.45),
+                          fg: scheme.onPrimaryContainer,
+                        ),
+                      ],
                     ),
-                    decoration: BoxDecoration(
-                      color: StrustTheme.surfaceElevated,
-                      borderRadius: BorderRadius.circular(8),
-                      border: Border.all(color: StrustTheme.border),
-                    ),
-                    child: Text(
-                      '${widget.latencyMs} ms',
-                      style: const TextStyle(
-                        fontSize: 11,
-                        fontFamily: 'monospace',
-                        color: StrustTheme.success,
-                      ),
-                    ),
-                  ),
-              ],
+                  ],
+                ],
+              ),
             ),
           ),
         ),
 
-        if (widget.isConnected) ...[
-          const SizedBox(height: 8),
-          Wrap(
-            spacing: 8,
-            children: [
-              Chip(
-                avatar: const Icon(Icons.layers_outlined, size: 15),
-                label: Text(l10n.modelsCountChip(widget.models.length)),
-              ),
-              Chip(
-                avatar: Icon(
-                  widget.hasTelemetry
-                      ? Icons.monitor_heart_outlined
-                      : Icons.info_outline,
-                  size: 15,
-                  color: widget.hasTelemetry
-                      ? StrustTheme.success
-                      : StrustTheme.warning,
-                ),
-                label: Text(
-                  widget.hasTelemetry ? l10n.telemetryActive : l10n.openAiOnly,
-                ),
-              ),
-            ],
-          ),
-        ],
-
-        const SizedBox(height: 16),
-
-        // Nearby LAN host discovery card
-        _SectionCard(
+        // Nearby LAN host discovery
+        M3eSectionHeader(
           title: l10n.nearbyHostsTitle,
-          icon: Icons.radar,
           trailing: FilledButton.tonalIcon(
             style: FilledButton.styleFrom(
               visualDensity: VisualDensity.compact,
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
             ),
             onPressed: widget.isScanning ? null : widget.onScanLan,
             icon: widget.isScanning
@@ -238,247 +262,250 @@ class _ConnectScreenState extends State<ConnectScreen> {
               style: const TextStyle(fontSize: 12),
             ),
           ),
-          children: [
+        ),
+        M3eGroupedList(
+          items: [
             if (widget.discoveredHosts.isEmpty)
               Padding(
-                padding: const EdgeInsets.symmetric(vertical: 4),
+                padding: const EdgeInsets.all(16),
                 child: Text(
                   l10n.noHostsFound,
-                  style: const TextStyle(
-                    fontSize: 12.5,
-                    color: StrustTheme.textSecondary,
+                  style: TextStyle(
+                    fontSize: 13,
+                    color: scheme.onSurfaceVariant,
                     height: 1.4,
                   ),
                 ),
               )
             else
               for (final host in widget.discoveredHosts)
-                Container(
-                  margin: const EdgeInsets.only(bottom: 8),
-                  decoration: BoxDecoration(
-                    color: StrustTheme.surfaceElevated,
-                    borderRadius: BorderRadius.circular(10),
-                    border: Border.all(color: StrustTheme.border),
+                M3eGroupedTile(
+                  leading: Icon(
+                    host.source == 'udp' ? Icons.wifi_tethering : Icons.lan,
+                    color: successColor,
                   ),
-                  child: ListTile(
-                    dense: true,
-                    leading: Icon(
-                      host.source == 'udp' ? Icons.wifi_tethering : Icons.lan,
-                      color: StrustTheme.success,
-                      size: 20,
-                    ),
-                    title: Row(
-                      children: [
-                        Flexible(
+                  title: Row(
+                    children: [
+                      Flexible(
+                        child: Text(
+                          host.displayName,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                      if (host.backend.isNotEmpty) ...[
+                        const SizedBox(width: 8),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 7,
+                            vertical: 2,
+                          ),
+                          decoration: BoxDecoration(
+                            color: scheme.secondaryContainer,
+                            borderRadius: BorderRadius.circular(10),
+                          ),
                           child: Text(
-                            host.displayName,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
+                            host.backend,
+                            style: TextStyle(
+                              fontSize: 10.5,
+                              fontFamily: 'monospace',
                               fontWeight: FontWeight.w600,
-                              fontSize: 13.5,
+                              color: scheme.onSecondaryContainer,
                             ),
                           ),
                         ),
-                        if (host.backend.isNotEmpty) ...[
-                          const SizedBox(width: 6),
-                          Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 6,
-                              vertical: 1,
-                            ),
-                            decoration: BoxDecoration(
-                              color: StrustTheme.accentSoft,
-                              borderRadius: BorderRadius.circular(6),
-                            ),
-                            child: Text(
-                              host.backend,
-                              style: const TextStyle(
-                                fontSize: 10,
-                                fontFamily: 'monospace',
-                                color: StrustTheme.accent,
-                              ),
-                            ),
-                          ),
-                        ],
-                        if (host.authRequired) ...[
-                          const SizedBox(width: 6),
-                          Icon(
-                            Icons.lock_outline,
-                            size: 13,
-                            color: StrustTheme.warning,
-                          ),
-                        ],
                       ],
-                    ),
-                    subtitle: Text(
-                      [
-                        host.url,
-                        if (host.model.isNotEmpty) host.model,
-                        '${host.latencyMs}ms',
-                      ].join(' · '),
-                      style: const TextStyle(
-                        fontSize: 11,
-                        fontFamily: 'monospace',
-                        color: StrustTheme.textSecondary,
-                      ),
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                    trailing: FilledButton.tonal(
-                      style: FilledButton.styleFrom(
-                        visualDensity: VisualDensity.compact,
-                        padding: const EdgeInsets.symmetric(horizontal: 10),
-                      ),
-                      onPressed: widget.isBusy
-                          ? null
-                          : () {
-                              _urlCtrl.text = host.url;
-                              widget.onConnect(
-                                PairingConfig(
-                                  url: host.url,
-                                  model: host.model.isNotEmpty
-                                      ? host.model
-                                      : widget.config.model,
-                                  apiKey: _keyCtrl.text.trim().isEmpty
-                                      ? null
-                                      : _keyCtrl.text.trim(),
-                                ),
-                              );
-                            },
-                      child: Text(
-                        l10n.connectAction,
-                        style: const TextStyle(fontSize: 12),
-                      ),
-                    ),
+                      if (host.authRequired) ...[
+                        const SizedBox(width: 6),
+                        Icon(
+                          Icons.lock_outline,
+                          size: 14,
+                          color: warningColor,
+                        ),
+                      ],
+                    ],
                   ),
-                ),
-          ],
-        ),
-
-        const SizedBox(height: 14),
-
-        // QR pairing section (Camera + Paste)
-        _SectionCard(
-          title: l10n.pairWithQrTitle,
-          icon: Icons.qr_code_scanner,
-          children: [
-            Text(
-              l10n.pairWithQrHint,
-              style: const TextStyle(
-                fontSize: 12.5,
-                color: StrustTheme.textSecondary,
-              ),
-            ),
-            const SizedBox(height: 10),
-            FilledButton.icon(
-              onPressed: widget.isBusy ? null : _openQrScanner,
-              icon: const Icon(Icons.camera_alt_outlined),
-              label: Text(l10n.scanQrCamera),
-            ),
-            const SizedBox(height: 10),
-            TextField(
-              controller: _qrCtrl,
-              maxLines: 3,
-              decoration: InputDecoration(
-                hintText: l10n.pasteHint,
-              ),
-            ),
-            const SizedBox(height: 10),
-            OutlinedButton.icon(
-              onPressed: widget.isBusy ? null : () => _applyQr(),
-              icon: const Icon(Icons.qr_code_2),
-              label: Text(l10n.pairAndConnect),
-            ),
-          ],
-        ),
-
-        const SizedBox(height: 14),
-
-        // Manual connection section
-        _SectionCard(
-          title: l10n.manualServerTitle,
-          icon: Icons.dns_outlined,
-          children: [
-            TextField(
-              controller: _nameCtrl,
-              decoration: InputDecoration(
-                labelText: l10n.labelOptional,
-                hintText: 'Home RX 9060 XT',
-              ),
-            ),
-            const SizedBox(height: 10),
-            TextField(
-              controller: _urlCtrl,
-              decoration: InputDecoration(
-                labelText: l10n.serverUrlLabel,
-                hintText: 'http://192.168.1.10:8080',
-              ),
-            ),
-            const SizedBox(height: 10),
-            TextField(
-              controller: _keyCtrl,
-              obscureText: true,
-              decoration: InputDecoration(
-                labelText: l10n.apiKeyOptional,
-              ),
-            ),
-            const SizedBox(height: 12),
-            Row(
-              children: [
-                Expanded(
-                  child: FilledButton.tonalIcon(
+                  subtitle: Text(
+                    [
+                      host.url,
+                      if (host.model.isNotEmpty) host.model,
+                      '${host.latencyMs}ms',
+                    ].join(' · '),
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      fontFamily: 'monospace',
+                      color: scheme.onSurfaceVariant,
+                    ),
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  trailing: FilledButton.tonal(
+                    style: FilledButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                      padding: const EdgeInsets.symmetric(horizontal: 12),
+                    ),
                     onPressed: widget.isBusy
                         ? null
-                        : () => widget.onConnect(_buildManualConfig()),
-                    icon: const Icon(Icons.wifi_tethering),
-                    label: Text(l10n.testAndConnect),
+                        : () {
+                            _urlCtrl.text = host.url;
+                            widget.onConnect(
+                              PairingConfig(
+                                url: host.url,
+                                model: host.model.isNotEmpty
+                                    ? host.model
+                                    : widget.config.model,
+                                apiKey: _keyCtrl.text.trim().isEmpty
+                                    ? null
+                                    : _keyCtrl.text.trim(),
+                              ),
+                            );
+                          },
+                    child: Text(
+                      l10n.connectAction,
+                      style: const TextStyle(fontSize: 12),
+                    ),
                   ),
                 ),
-                const SizedBox(width: 8),
-                OutlinedButton.icon(
-                  onPressed: widget.isBusy
-                      ? null
-                      : () {
-                          final cfg = _buildManualConfig();
-                          if (cfg.url.isEmpty) return;
-                          final label = _nameCtrl.text.trim().isEmpty
-                              ? (Uri.tryParse(cfg.url)?.host ?? cfg.url)
-                              : _nameCtrl.text.trim();
-                          widget.onSaveServer(cfg, label);
-                          _nameCtrl.clear();
-                        },
-                  icon: const Icon(Icons.bookmark_add_outlined),
-                  label: Text(l10n.save),
-                ),
-              ],
+          ],
+        ),
+
+        // QR pairing section
+        M3eSectionHeader(title: l10n.pairWithQrTitle),
+        M3eGroupedList(
+          items: [
+            Padding(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Text(
+                    l10n.pairWithQrHint,
+                    style: TextStyle(
+                      fontSize: 13,
+                      color: scheme.onSurfaceVariant,
+                      height: 1.4,
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  FilledButton.icon(
+                    onPressed: widget.isBusy ? null : _openQrScanner,
+                    icon: const Icon(Icons.camera_alt_outlined),
+                    label: Text(l10n.scanQrCamera),
+                  ),
+                ],
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  TextField(
+                    controller: _qrCtrl,
+                    maxLines: 3,
+                    decoration: InputDecoration(
+                      hintText: l10n.pasteHint,
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  FilledButton.tonalIcon(
+                    onPressed: widget.isBusy ? null : () => _applyQr(),
+                    icon: const Icon(Icons.qr_code_2),
+                    label: Text(l10n.pairAndConnect),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+
+        // Manual connection section
+        M3eSectionHeader(title: l10n.manualServerTitle),
+        M3eGroupedList(
+          items: [
+            Padding(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  TextField(
+                    controller: _nameCtrl,
+                    decoration: InputDecoration(
+                      labelText: l10n.labelOptional,
+                      hintText: 'Home RX 9060 XT',
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: _urlCtrl,
+                    decoration: InputDecoration(
+                      labelText: l10n.serverUrlLabel,
+                      hintText: 'http://192.168.1.10:8080',
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: _keyCtrl,
+                    obscureText: true,
+                    decoration: InputDecoration(
+                      labelText: l10n.apiKeyOptional,
+                    ),
+                  ),
+                  const SizedBox(height: 14),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: FilledButton.icon(
+                          onPressed: widget.isBusy
+                              ? null
+                              : () => widget.onConnect(_buildManualConfig()),
+                          icon: const Icon(Icons.wifi_tethering),
+                          label: Text(l10n.testAndConnect),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      FilledButton.tonalIcon(
+                        onPressed: widget.isBusy
+                            ? null
+                            : () {
+                                final cfg = _buildManualConfig();
+                                if (cfg.url.isEmpty) return;
+                                final label = _nameCtrl.text.trim().isEmpty
+                                    ? (Uri.tryParse(cfg.url)?.host ?? cfg.url)
+                                    : _nameCtrl.text.trim();
+                                widget.onSaveServer(cfg, label);
+                                _nameCtrl.clear();
+                              },
+                        icon: const Icon(Icons.bookmark_add_outlined),
+                        label: Text(l10n.save),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
             ),
           ],
         ),
 
         // Served models section
         if (widget.models.isNotEmpty) ...[
-          const SizedBox(height: 14),
-          _SectionCard(
-            title: l10n.servedModels,
-            icon: Icons.memory,
-            children: [
+          M3eSectionHeader(title: l10n.servedModels),
+          M3eGroupedList(
+            items: [
               for (final m in widget.models)
-                ListTile(
-                  dense: true,
-                  contentPadding: EdgeInsets.zero,
+                M3eGroupedTile(
+                  selected: m == widget.config.model,
                   leading: Icon(
                     m == widget.config.model
                         ? Icons.radio_button_checked
                         : Icons.radio_button_off,
                     color: m == widget.config.model
-                        ? StrustTheme.accent
-                        : StrustTheme.textSecondary,
-                    size: 18,
+                        ? scheme.onSecondaryContainer
+                        : scheme.onSurfaceVariant,
                   ),
                   title: Text(
                     m,
                     style: const TextStyle(
                       fontFamily: 'monospace',
-                      fontSize: 12.5,
+                      fontSize: 13,
                     ),
                   ),
                   onTap: () => widget.onSelectModel(m),
@@ -489,23 +516,16 @@ class _ConnectScreenState extends State<ConnectScreen> {
 
         // Saved servers section
         if (widget.savedServers.isNotEmpty) ...[
-          const SizedBox(height: 14),
-          _SectionCard(
-            title: l10n.savedServers,
-            icon: Icons.bookmarks_outlined,
-            children: [
+          M3eSectionHeader(title: l10n.savedServers),
+          M3eGroupedList(
+            items: [
               for (final s in widget.savedServers)
-                ListTile(
-                  dense: true,
-                  contentPadding: EdgeInsets.zero,
+                M3eGroupedTile(
+                  selected: s.id == widget.activeServerId,
                   leading: Icon(
                     s.id == widget.activeServerId
                         ? Icons.cloud_done
                         : Icons.cloud_outlined,
-                    color: s.id == widget.activeServerId
-                        ? StrustTheme.accent
-                        : StrustTheme.textSecondary,
-                    size: 19,
                   ),
                   title: Text(s.name),
                   subtitle: Text(
@@ -513,11 +533,10 @@ class _ConnectScreenState extends State<ConnectScreen> {
                     style: const TextStyle(
                       fontSize: 11.5,
                       fontFamily: 'monospace',
-                      color: StrustTheme.textMuted,
                     ),
                   ),
                   trailing: IconButton(
-                    icon: const Icon(Icons.delete_outline, size: 18),
+                    icon: const Icon(Icons.delete_outline, size: 19),
                     onPressed: () => widget.onDeleteServer(s.id),
                   ),
                   onTap: () => widget.onSelectServer(s),
@@ -530,47 +549,41 @@ class _ConnectScreenState extends State<ConnectScreen> {
   }
 }
 
-class _SectionCard extends StatelessWidget {
-  final String title;
+class _StatusPill extends StatelessWidget {
   final IconData icon;
-  final Widget? trailing;
-  final List<Widget> children;
+  final String label;
+  final Color bg;
+  final Color fg;
 
-  const _SectionCard({
-    required this.title,
+  const _StatusPill({
     required this.icon,
-    this.trailing,
-    required this.children,
+    required this.label,
+    required this.bg,
+    required this.fg,
   });
 
   @override
   Widget build(BuildContext context) {
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(14),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Row(
-              children: [
-                Icon(icon, size: 18, color: StrustTheme.accent),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    title,
-                    style: const TextStyle(
-                      fontSize: 14.5,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                ),
-                ?trailing,
-              ],
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: BorderRadius.circular(20),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(icon, size: 14, color: fg),
+          const SizedBox(width: 6),
+          Text(
+            label,
+            style: TextStyle(
+              fontSize: 12,
+              fontWeight: FontWeight.w600,
+              color: fg,
             ),
-            const SizedBox(height: 12),
-            ...children,
-          ],
-        ),
+          ),
+        ],
       ),
     );
   }

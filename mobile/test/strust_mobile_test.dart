@@ -7,10 +7,16 @@ import 'package:strust_mobile/main.dart';
 import 'package:strust_mobile/models/chat_models.dart';
 import 'package:strust_mobile/models/pairing.dart';
 import 'package:strust_mobile/models/telemetry.dart';
+import 'package:strust_mobile/screens/chat_screen.dart';
 import 'package:strust_mobile/screens/connect_screen.dart';
 import 'package:strust_mobile/screens/monitor_screen.dart';
+import 'package:strust_mobile/screens/settings_screen.dart';
 import 'package:strust_mobile/services/lan_discovery.dart';
 import 'package:strust_mobile/services/local_store.dart';
+import 'package:strust_mobile/services/strust_client.dart';
+import 'package:strust_mobile/theme/strust_theme.dart';
+import 'package:strust_mobile/widgets/chat_history_drawer.dart';
+import 'package:strust_mobile/widgets/m3e_widgets.dart';
 import 'package:strust_mobile/widgets/markdown_text.dart';
 import 'package:strust_mobile/widgets/sampling_sheet.dart';
 
@@ -67,10 +73,26 @@ void main() {
     expect(req['seed'], 42);
   });
 
-  test('PersistedAppState round-trips language and Conversation exports Markdown',
+  test(
+      'PersistedAppState round-trips themeMode, pinned, attachments, and Markdown',
       () {
-    final conv = Conversation(title: 'New chat', model: 'minicpm5-15b');
-    conv.messages.add(ChatMessage(role: 'user', content: 'Explain MoE routing'));
+    final att = ChatAttachment(
+      id: 'att-1',
+      path: '/tmp/sample.png',
+      mimeType: 'image/png',
+      base64Data: 'iVBORw0KGgo=',
+      name: 'sample.png',
+    );
+    final conv = Conversation(
+      title: 'New chat',
+      model: 'minicpm5-v',
+      pinned: true,
+    );
+    conv.messages.add(ChatMessage(
+      role: 'user',
+      content: 'Explain MoE routing',
+      attachments: [att],
+    ));
     conv.messages.add(ChatMessage(
       role: 'assistant',
       reasoning: 'Check top-k sigmoid.',
@@ -83,6 +105,7 @@ void main() {
     final md = conv.toMarkdown();
     expect(md, contains('# Explain MoE routing'));
     expect(md, contains('## User'));
+    expect(md, contains('[Image: sample.png]'));
     expect(md, contains('## Assistant'));
     expect(md, contains('Check top-k sigmoid.'));
 
@@ -92,7 +115,7 @@ void main() {
           id: 'srv-1',
           name: 'RX 9060 XT',
           url: 'http://192.168.1.10:8080',
-          model: 'minicpm5-15b',
+          model: 'minicpm5-v',
           lastUsed: DateTime.utc(2026, 12, 20),
         ),
       ],
@@ -101,6 +124,8 @@ void main() {
       activeConversationId: conv.id,
       telemetryRefreshSeconds: 5,
       language: 'tr',
+      themeMode: 'light',
+      allowImageUploads: true,
     );
 
     final decoded = PersistedAppState.fromJson(
@@ -108,15 +133,75 @@ void main() {
     );
     expect(decoded.servers.length, 1);
     expect(decoded.servers.first.name, 'RX 9060 XT');
+    expect(decoded.conversations.first.pinned, isTrue);
     expect(decoded.conversations.first.messages.first.content,
         'Explain MoE routing');
+    expect(decoded.conversations.first.messages.first.attachments.length, 1);
+    expect(
+      decoded.conversations.first.messages.first.attachments.first.mimeType,
+      'image/png',
+    );
     expect(decoded.telemetryRefreshSeconds, 5);
     expect(decoded.language, 'tr');
+    expect(decoded.themeMode, 'light');
+    expect(decoded.allowImageUploads, isTrue);
   });
 
-  test('TelemetrySnapshot parses Strata /v1/telemetry including GPU info', () {
+  test('supportsVision detects vision models, server capabilities, and override',
+      () {
+    expect(supportsVision(model: 'minicpm5-15b'), isFalse);
+    expect(supportsVision(model: 'qwen3.6-flash'), isFalse);
+    expect(supportsVision(model: 'qwen2.5-vl-7b'), isTrue);
+    expect(supportsVision(model: 'qwen3-vl-8b'), isTrue);
+    expect(supportsVision(model: 'minicpm-v-2.6'), isTrue);
+    expect(supportsVision(model: 'minicpm5-v'), isTrue);
+    expect(supportsVision(model: 'llava-v1.6-mistral'), isTrue);
+    expect(supportsVision(model: 'gemma-3-12b-it'), isTrue);
+    expect(supportsVision(model: 'pixtral-12b'), isTrue);
+    expect(supportsVision(model: 'nemochonk'), isTrue);
+    expect(supportsVision(model: 'internvl2.5-8b'), isTrue);
+    expect(supportsVision(model: 'llama-3.2-11b-vision'), isTrue);
+    expect(supportsVision(model: 'custom-vl'), isTrue);
+    expect(
+      supportsVision(model: 'minicpm5-15b', serverReportsVision: true),
+      isTrue,
+    );
+    expect(
+      supportsVision(model: 'minicpm5-15b', forceEnable: true),
+      isTrue,
+    );
+  });
+
+  test('StrustClient.buildApiMessages creates OpenAI multimodal payload', () {
+    final att = ChatAttachment(
+      path: '/tmp/cat.jpg',
+      mimeType: 'image/jpeg',
+      base64Data: 'QUJD',
+      name: 'cat.jpg',
+    );
+    final msgs = [
+      ChatMessage(role: 'user', content: 'What is this?', attachments: [att]),
+      ChatMessage(role: 'assistant', content: 'A cat.'),
+    ];
+
+    final api = StrustClient.buildApiMessages(msgs, systemPrompt: 'Be helpful.');
+    expect(api.length, 3);
+    expect(api[0], {'role': 'system', 'content': 'Be helpful.'});
+    expect(api[1]['role'], 'user');
+    final parts = api[1]['content'] as List;
+    expect(parts.length, 2);
+    expect(parts[0], {'type': 'text', 'text': 'What is this?'});
+    expect(parts[1], {
+      'type': 'image_url',
+      'image_url': {'url': 'data:image/jpeg;base64,QUJD'},
+    });
+    expect(api[2], {'role': 'assistant', 'content': 'A cat.'});
+  });
+
+  test('TelemetrySnapshot parses Strata /v1/telemetry including GPU & vision',
+      () {
     final snap = TelemetrySnapshot.fromJson({
-      'model': {'name': 'minicpm5-15b', 'context': 8192},
+      'model': {'name': 'minicpm5-v', 'context': 8192, 'vision': true},
       'work': {
         'slots_effective': 4,
         'slots': [
@@ -144,8 +229,9 @@ void main() {
       },
       'topology': {'mode': 'single', 'gpu_count': 1},
     });
-    expect(snap.modelName, 'minicpm5-15b');
+    expect(snap.modelName, 'minicpm5-v');
     expect(snap.contextLength, 8192);
+    expect(snap.supportsVision, isTrue);
     expect(snap.slotsTotal, 4);
     expect(snap.slotsOccupied, 1);
     expect(snap.activeRequests, 1);
@@ -172,11 +258,22 @@ void main() {
     expect(ev.outcome, 'ok');
   });
 
+  test('StrustTheme builds Material 3 Light and Dark themes', () {
+    final light = StrustTheme.light();
+    final dark = StrustTheme.dark();
+    expect(light.useMaterial3, isTrue);
+    expect(light.brightness, Brightness.light);
+    expect(dark.useMaterial3, isTrue);
+    expect(dark.brightness, Brightness.dark);
+    expect(light.colorScheme.surface, isNot(equals(dark.colorScheme.surface)));
+  });
+
   testWidgets('MarkdownText renders fenced code block with language badge',
       (tester) async {
     await tester.pumpWidget(
-      const MaterialApp(
-        home: Scaffold(
+      MaterialApp(
+        theme: StrustTheme.light(),
+        home: const Scaffold(
           body: MarkdownText(
             text: 'Here is code:\n```rust\nfn main() {}\n```',
           ),
@@ -188,10 +285,12 @@ void main() {
     expect(find.textContaining('fn main()'), findsOneWidget);
   });
 
-  testWidgets('renders Strust shell, navigates all 4 tabs, and switches TR/EN',
+  testWidgets(
+      'renders Strust shell, navigates all 4 tabs, switches TR/EN & Light/Dark themes',
       (tester) async {
+    final store = MemoryLocalStore();
     await tester.pumpWidget(
-      StrustApp(store: MemoryLocalStore(), autoScanOnStart: false),
+      StrustApp(store: store, autoScanOnStart: false),
     );
     await tester.pumpAndSettle();
 
@@ -200,6 +299,8 @@ void main() {
     expect(find.text('Connect'), findsOneWidget);
     expect(find.text('Monitor'), findsOneWidget);
     expect(find.text('Settings'), findsOneWidget);
+    // Vision attach button is visible in composer
+    expect(find.byIcon(Icons.add_photo_alternate_outlined), findsOneWidget);
 
     await tester.tap(find.text('Connect'));
     await tester.pumpAndSettle();
@@ -219,16 +320,64 @@ void main() {
 
     await tester.tap(find.text('Settings'));
     await tester.pumpAndSettle();
+    expect(find.text('Appearance & Theme'), findsOneWidget);
     expect(find.text('Language / Dil'), findsOneWidget);
     expect(find.text('Chat & System Prompt'), findsOneWidget);
 
+    // Switch theme to Light and verify Brightness.light + persistence
+    await tester.tap(find.text('Light'));
+    await tester.pumpAndSettle();
+    var app = tester.widget<MaterialApp>(find.byType(MaterialApp));
+    expect(app.themeMode, ThemeMode.light);
+    expect((await store.load()).themeMode, 'light');
+
+    // Switch theme to Dark and verify Brightness.dark + persistence
+    await tester.tap(find.text('Dark'));
+    await tester.pumpAndSettle();
+    app = tester.widget<MaterialApp>(find.byType(MaterialApp));
+    expect(app.themeMode, ThemeMode.dark);
+    expect((await store.load()).themeMode, 'dark');
+
+    // Toggle "Allow image uploads"
+    final settingsScroll = find
+        .descendant(
+          of: find.byType(SettingsScreen),
+          matching: find.byType(Scrollable),
+        )
+        .first;
+    await tester.scrollUntilVisible(
+      find.text('Allow image uploads'),
+      150,
+      scrollable: settingsScroll,
+    );
+    await tester.ensureVisible(find.text('Allow image uploads'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Allow image uploads'));
+    await tester.pumpAndSettle();
+    expect((await store.load()).allowImageUploads, isTrue);
+
     // Switch to Turkish
+    await tester.scrollUntilVisible(
+      find.text('Türkçe (TR)'),
+      -150,
+      scrollable: settingsScroll,
+    );
+    await tester.ensureVisible(find.text('Türkçe (TR)'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('Türkçe (TR)'));
     await tester.pumpAndSettle();
     expect(find.text('Sohbet'), findsOneWidget);
     expect(find.text('Bağlan'), findsOneWidget);
     expect(find.text('İzle'), findsOneWidget);
     expect(find.text('Ayarlar'), findsOneWidget);
+    await tester.scrollUntilVisible(
+      find.text('Sistem'),
+      -150,
+      scrollable: settingsScroll,
+    );
+    expect(find.text('Sistem'), findsOneWidget);
+    expect(find.text('Koyu'), findsOneWidget);
+    expect(find.text('Açık'), findsOneWidget);
 
     await tester.tap(find.text('Bağlan'));
     await tester.pumpAndSettle();
@@ -242,11 +391,179 @@ void main() {
     expect(find.text('Kamerayla QR Oku'), findsOneWidget);
   });
 
+  testWidgets('ChatHistoryDrawer groups, searches, pins, renames, and deletes',
+      (tester) async {
+    final now = DateTime.now();
+    final convPinned = Conversation(
+      id: 'c1',
+      title: 'Rust Kernel Notes',
+      model: 'minicpm5-15b',
+      pinned: true,
+      updatedAt: now.subtract(const Duration(days: 5)),
+      messages: [ChatMessage(role: 'user', content: 'Explain io_uring')],
+    );
+    final convToday = Conversation(
+      id: 'c2',
+      title: 'Vision Test',
+      model: 'qwen3-vl',
+      updatedAt: now,
+      messages: [ChatMessage(role: 'user', content: 'Describe photo')],
+    );
+    final convYesterday = Conversation(
+      id: 'c3',
+      title: 'Yesterday Chat',
+      model: 'minicpm5-15b',
+      updatedAt: now.subtract(const Duration(days: 1)),
+    );
+    final convEarlier = Conversation(
+      id: 'c4',
+      title: 'Old Session',
+      model: 'gemma-3',
+      updatedAt: now.subtract(const Duration(days: 4)),
+    );
+
+    final conversations = [convPinned, convToday, convYesterday, convEarlier];
+    String? pinnedToggled;
+    String? renamedId;
+    String? renamedTitle;
+    String? deletedId;
+    String? selectedId;
+
+    await tester.pumpWidget(
+      AppStringsScope(
+        strings: const AppStrings(AppLanguage.en),
+        child: MaterialApp(
+          theme: StrustTheme.dark(),
+          home: Scaffold(
+            body: ChatHistoryDrawer(
+              conversations: conversations,
+              activeConversationId: 'c2',
+              onNewConversation: () {},
+              onSelectConversation: (id) => selectedId = id,
+              onTogglePin: (id) => pinnedToggled = id,
+              onRenameConversation: (id, t) {
+                renamedId = id;
+                renamedTitle = t;
+              },
+              onDeleteConversation: (id) => deletedId = id,
+            ),
+          ),
+        ),
+      ),
+    );
+
+    expect(find.text('New Chat'), findsOneWidget);
+    expect(find.text('Pinned'), findsOneWidget);
+    expect(find.text('Today'), findsOneWidget);
+    expect(find.text('Yesterday'), findsOneWidget);
+    expect(find.text('Earlier'), findsOneWidget);
+    expect(find.text('Rust Kernel Notes'), findsOneWidget);
+    expect(find.text('Vision Test'), findsOneWidget);
+    expect(find.text('qwen3-vl'), findsOneWidget);
+
+    // Search filters by message content ("io_uring" is inside c1)
+    await tester.enterText(find.byType(TextField), 'io_uring');
+    await tester.pumpAndSettle();
+    expect(find.text('Rust Kernel Notes'), findsOneWidget);
+    expect(find.text('Vision Test'), findsNothing);
+
+    // Clear search
+    await tester.tap(find.byIcon(Icons.close));
+    await tester.pumpAndSettle();
+    expect(find.text('Vision Test'), findsOneWidget);
+
+    // Open menu on first item (Rust Kernel Notes - pinned) and tap Unpin
+    await tester.tap(find.byIcon(Icons.more_vert).first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Unpin'));
+    await tester.pumpAndSettle();
+    expect(pinnedToggled, 'c1');
+
+    // Open menu on first item and Rename
+    await tester.tap(find.byIcon(Icons.more_vert).first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Rename'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField).last, 'Renamed Chat');
+    await tester.tap(find.text('Save'));
+    await tester.pumpAndSettle();
+    expect(renamedId, 'c1');
+    expect(renamedTitle, 'Renamed Chat');
+
+    // Open menu on first item and Delete
+    await tester.tap(find.byIcon(Icons.more_vert).first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Delete'));
+    await tester.pumpAndSettle();
+    expect(deletedId, 'c1');
+
+    // Tap conversation tile to select
+    await tester.tap(find.text('Vision Test'));
+    await tester.pumpAndSettle();
+    expect(selectedId, 'c2');
+  });
+
+  testWidgets('ChatScreen renders image attachments inside user bubble',
+      (tester) async {
+    final conv = Conversation(
+      id: 'vis-1',
+      model: 'qwen3-vl',
+      messages: [
+        ChatMessage(
+          role: 'user',
+          content: 'Check this image',
+          attachments: [
+            ChatAttachment(
+              path: '/tmp/test.png',
+              mimeType: 'image/png',
+              base64Data: 'invalid-or-placeholder',
+              name: 'diagram.png',
+            ),
+          ],
+        ),
+      ],
+    );
+
+    await tester.pumpWidget(
+      AppStringsScope(
+        strings: const AppStrings(AppLanguage.en),
+        child: MaterialApp(
+          theme: StrustTheme.light(),
+          home: Scaffold(
+            body: ChatScreen(
+              conversation: conv,
+              conversations: [conv],
+              models: const ['qwen3-vl'],
+              activeModel: 'qwen3-vl',
+              sampling: const SamplingSettings(),
+              isStreaming: false,
+              isConnected: true,
+              visionSupported: true,
+              onSend: (_, {attachments = const []}) {},
+              onStop: () {},
+              onRegenerate: () {},
+              onDeleteMessage: (_) {},
+              onNewConversation: () {},
+              onSelectConversation: (_) {},
+              onDeleteConversation: (_) {},
+              onSelectModel: (_) {},
+              onSamplingChanged: (_) {},
+              onOpenConnect: () {},
+            ),
+          ),
+        ),
+      ),
+    );
+    expect(find.text('Check this image'), findsOneWidget);
+    expect(find.text('diagram.png'), findsOneWidget);
+  });
+
   testWidgets('ConnectScreen displays discovered LAN hosts', (tester) async {
     await tester.pumpWidget(
       AppStringsScope(
         strings: const AppStrings(AppLanguage.tr),
         child: MaterialApp(
+          theme: StrustTheme.dark(),
           home: Scaffold(
             body: ConnectScreen(
               config: const PairingConfig(url: 'http://192.168.1.10:8080'),
@@ -308,6 +625,7 @@ void main() {
       AppStringsScope(
         strings: const AppStrings(AppLanguage.en),
         child: MaterialApp(
+          theme: StrustTheme.light(),
           home: Scaffold(
             body: MonitorScreen(
               isConnected: true,
@@ -349,6 +667,7 @@ void main() {
       AppStringsScope(
         strings: const AppStrings(AppLanguage.tr),
         child: MaterialApp(
+          theme: StrustTheme.dark(),
           home: Scaffold(
             body: SamplingSheet(
               initial: const SamplingSettings(),
@@ -365,5 +684,70 @@ void main() {
     await tester.tap(find.text('Uygula'));
     await tester.pumpAndSettle();
     expect(saved, isNotNull);
+  });
+
+  testWidgets('M3eGroupedList uses expressive segmented radii and M3eFloatingNavBar switches tabs',
+      (tester) async {
+    expect(m3eGroupItemRadius(0, 1), BorderRadius.circular(24));
+    expect(
+      m3eGroupItemRadius(0, 3),
+      const BorderRadius.vertical(
+        top: Radius.circular(24),
+        bottom: Radius.circular(6),
+      ),
+    );
+    expect(m3eGroupItemRadius(1, 3), BorderRadius.circular(6));
+    expect(
+      m3eGroupItemRadius(2, 3),
+      const BorderRadius.vertical(
+        top: Radius.circular(6),
+        bottom: Radius.circular(24),
+      ),
+    );
+
+    var selected = 0;
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: StrustTheme.light(),
+        home: StatefulBuilder(
+          builder: (ctx, setState) => Scaffold(
+            body: ListView(
+              children: const [
+                M3ePageHeader(title: 'Preferences'),
+                M3eSectionHeader(title: 'Group'),
+                M3eGroupedList(
+                  items: [
+                    M3eGroupedTile(title: Text('First')),
+                    M3eGroupedTile(title: Text('Middle')),
+                    M3eGroupedTile(title: Text('Last')),
+                  ],
+                ),
+              ],
+            ),
+            bottomNavigationBar: M3eFloatingNavBar(
+              selectedIndex: selected,
+              onDestinationSelected: (i) => setState(() => selected = i),
+              destinations: const [
+                M3eNavDestination(
+                  icon: Icons.chat_bubble_outline,
+                  selectedIcon: Icons.chat_bubble,
+                  label: 'Chat',
+                ),
+                M3eNavDestination(
+                  icon: Icons.settings_outlined,
+                  selectedIcon: Icons.settings,
+                  label: 'Settings',
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    expect(find.text('Preferences'), findsOneWidget);
+    expect(find.text('First'), findsOneWidget);
+    await tester.tap(find.text('Settings'));
+    await tester.pumpAndSettle();
+    expect(selected, 1);
   });
 }

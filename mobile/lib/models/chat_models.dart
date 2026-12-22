@@ -1,5 +1,29 @@
 import 'dart:convert';
 
+enum AppThemeMode { system, dark, light }
+
+AppThemeMode parseAppThemeMode(String? value) {
+  switch (value) {
+    case 'dark':
+      return AppThemeMode.dark;
+    case 'light':
+      return AppThemeMode.light;
+    default:
+      return AppThemeMode.system;
+  }
+}
+
+String appThemeModeCode(AppThemeMode mode) {
+  switch (mode) {
+    case AppThemeMode.dark:
+      return 'dark';
+    case AppThemeMode.light:
+      return 'light';
+    case AppThemeMode.system:
+      return 'system';
+  }
+}
+
 class SamplingSettings {
   final double temperature;
   final double topP;
@@ -126,12 +150,48 @@ class SavedServer {
 
   factory SavedServer.fromJson(Map<String, dynamic> json) {
     return SavedServer(
-      id: json['id']?.toString() ?? DateTime.now().microsecondsSinceEpoch.toString(),
+      id: json['id']?.toString() ??
+          DateTime.now().microsecondsSinceEpoch.toString(),
       name: json['name']?.toString() ?? 'Server',
       url: json['url']?.toString() ?? '',
       model: json['model']?.toString(),
       apiKey: json['api_key']?.toString(),
-      lastUsed: DateTime.tryParse(json['last_used']?.toString() ?? '') ?? DateTime.now(),
+      lastUsed:
+          DateTime.tryParse(json['last_used']?.toString() ?? '') ?? DateTime.now(),
+    );
+  }
+}
+
+class ChatAttachment {
+  final String id;
+  final String path;
+  final String mimeType;
+  final String base64Data;
+  final String name;
+
+  ChatAttachment({
+    String? id,
+    required this.path,
+    required this.mimeType,
+    required this.base64Data,
+    required this.name,
+  }) : id = id ?? DateTime.now().microsecondsSinceEpoch.toString();
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'path': path,
+        'mime_type': mimeType,
+        'base64_data': base64Data,
+        'name': name,
+      };
+
+  factory ChatAttachment.fromJson(Map<String, dynamic> json) {
+    return ChatAttachment(
+      id: json['id']?.toString(),
+      path: json['path']?.toString() ?? '',
+      mimeType: json['mime_type']?.toString() ?? 'image/jpeg',
+      base64Data: json['base64_data']?.toString() ?? '',
+      name: json['name']?.toString() ?? 'image.jpg',
     );
   }
 }
@@ -141,6 +201,7 @@ class ChatMessage {
   final String role;
   String content;
   String reasoning;
+  final List<ChatAttachment> attachments;
   double? decodeTokS;
   double? ttftMs;
   int? completionTokens;
@@ -151,11 +212,13 @@ class ChatMessage {
     required this.role,
     required this.content,
     this.reasoning = '',
+    List<ChatAttachment>? attachments,
     this.decodeTokS,
     this.ttftMs,
     this.completionTokens,
     DateTime? createdAt,
   })  : id = id ?? DateTime.now().microsecondsSinceEpoch.toString(),
+        attachments = attachments ?? const [],
         createdAt = createdAt ?? DateTime.now();
 
   Map<String, dynamic> toJson() => {
@@ -163,6 +226,8 @@ class ChatMessage {
         'role': role,
         'content': content,
         'reasoning': reasoning,
+        if (attachments.isNotEmpty)
+          'attachments': attachments.map((a) => a.toJson()).toList(),
         if (decodeTokS != null) 'decode_tok_s': decodeTokS,
         if (ttftMs != null) 'ttft_ms': ttftMs,
         if (completionTokens != null) 'completion_tokens': completionTokens,
@@ -170,11 +235,16 @@ class ChatMessage {
       };
 
   factory ChatMessage.fromJson(Map<String, dynamic> json) {
+    final rawAttachments = (json['attachments'] as List?) ?? const [];
     return ChatMessage(
       id: json['id']?.toString(),
       role: json['role']?.toString() ?? 'user',
       content: json['content']?.toString() ?? '',
       reasoning: json['reasoning']?.toString() ?? '',
+      attachments: rawAttachments
+          .whereType<Map<String, dynamic>>()
+          .map(ChatAttachment.fromJson)
+          .toList(),
       decodeTokS: (json['decode_tok_s'] as num?)?.toDouble(),
       ttftMs: (json['ttft_ms'] as num?)?.toDouble(),
       completionTokens: (json['completion_tokens'] as num?)?.toInt(),
@@ -187,6 +257,7 @@ class Conversation {
   final String id;
   String title;
   String? model;
+  bool pinned;
   final List<ChatMessage> messages;
   DateTime updatedAt;
 
@@ -194,6 +265,7 @@ class Conversation {
     String? id,
     this.title = 'New chat',
     this.model,
+    this.pinned = false,
     List<ChatMessage>? messages,
     DateTime? updatedAt,
   })  : id = id ?? DateTime.now().microsecondsSinceEpoch.toString(),
@@ -214,8 +286,16 @@ class Conversation {
     final firstUser = messages.where((m) => m.role == 'user').firstOrNull;
     if (firstUser == null) return;
     final cleaned = firstUser.content.trim().replaceAll(RegExp(r'\s+'), ' ');
-    if (cleaned.isEmpty) return;
-    title = cleaned.length > 36 ? '${cleaned.substring(0, 36)}…' : cleaned;
+    if (cleaned.isNotEmpty) {
+      title = cleaned.length > 36 ? '${cleaned.substring(0, 36)}…' : cleaned;
+      return;
+    }
+    if (firstUser.attachments.isNotEmpty) {
+      final name = firstUser.attachments.first.name.trim();
+      if (name.isNotEmpty) {
+        title = name.length > 36 ? '${name.substring(0, 36)}…' : name;
+      }
+    }
   }
 
   String toMarkdown() {
@@ -226,10 +306,18 @@ class Conversation {
     }
     buf.writeln();
     for (final m in messages) {
-      final who = m.role == 'user' ? 'User' : (m.role == 'assistant' ? 'Assistant' : m.role);
+      final who = m.role == 'user'
+          ? 'User'
+          : (m.role == 'assistant' ? 'Assistant' : m.role);
       buf.writeln('## $who');
       if (m.reasoning.isNotEmpty) {
-        buf.writeln('\n> **Thinking**\n>\n> ${m.reasoning.replaceAll('\n', '\n> ')}');
+        buf.writeln(
+            '\n> **Thinking**\n>\n> ${m.reasoning.replaceAll('\n', '\n> ')}');
+      }
+      if (m.attachments.isNotEmpty) {
+        for (final att in m.attachments) {
+          buf.writeln('\n_[Image: ${att.name}]_');
+        }
       }
       buf.writeln('\n${m.content}\n');
     }
@@ -240,6 +328,7 @@ class Conversation {
         'id': id,
         'title': title,
         if (model != null) 'model': model,
+        'pinned': pinned,
         'messages': messages.map((m) => m.toJson()).toList(),
         'updated_at': updatedAt.toIso8601String(),
       };
@@ -250,6 +339,7 @@ class Conversation {
       id: json['id']?.toString(),
       title: json['title']?.toString() ?? 'New chat',
       model: json['model']?.toString(),
+      pinned: json['pinned'] as bool? ?? false,
       messages: rawMessages
           .whereType<Map<String, dynamic>>()
           .map(ChatMessage.fromJson)
@@ -267,6 +357,8 @@ class PersistedAppState {
   final SamplingSettings sampling;
   final int telemetryRefreshSeconds;
   final String language;
+  final String themeMode;
+  final bool allowImageUploads;
 
   const PersistedAppState({
     this.servers = const [],
@@ -276,12 +368,14 @@ class PersistedAppState {
     this.sampling = const SamplingSettings(),
     this.telemetryRefreshSeconds = 3,
     this.language = 'en',
+    this.themeMode = 'system',
+    this.allowImageUploads = false,
   });
 
   String encode() => jsonEncode(toJson());
 
   Map<String, dynamic> toJson() => {
-        'version': 2,
+        'version': 3,
         'servers': servers.map((s) => s.toJson()).toList(),
         'active_server_id': activeServerId,
         'conversations': conversations.map((c) => c.toJson()).toList(),
@@ -289,6 +383,8 @@ class PersistedAppState {
         'sampling': sampling.toJson(),
         'telemetry_refresh_seconds': telemetryRefreshSeconds,
         'language': language,
+        'theme_mode': themeMode,
+        'allow_image_uploads': allowImageUploads,
       };
 
   factory PersistedAppState.fromJson(Map<String, dynamic> json) {
@@ -313,6 +409,10 @@ class PersistedAppState {
       telemetryRefreshSeconds:
           ((json['telemetry_refresh_seconds'] as num?)?.toInt() ?? 3).clamp(1, 30),
       language: json['language']?.toString() == 'tr' ? 'tr' : 'en',
+      themeMode: appThemeModeCode(
+        parseAppThemeMode(json['theme_mode']?.toString()),
+      ),
+      allowImageUploads: json['allow_image_uploads'] as bool? ?? false,
     );
   }
 }

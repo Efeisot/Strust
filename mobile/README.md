@@ -4,7 +4,10 @@ Flutter mobile/Linux client for **Strust**, modeled after the Strata web interfa
 
 ## Features
 
-- **TR / EN Localization** — Switch instantly between **Türkçe (TR)** and **English (EN)** from the top bar or Settings (persisted locally).
+- **Android 16/17 Material 3 Expressive (AOSP)** — `dynamic_color` wallpaper theming (System / Dark / Light), segmented grouped list containers (`24dp` outer / `6dp` inner radius, zero 1px card borders), chunky gapped expressive sliders, thumb-icon switches, large AOSP editorial headers, and a floating capsule navigation bar.
+- **Full Chat History Drawer** — Slide-out `NavigationDrawer` with search bar, date grouping (**Pinned**, **Today**, **Yesterday**, **Earlier**), pin/unpin, rename, Markdown export, and delete.
+- **Vision / Image Upload** — Automatic vision detection from `/v1/models`, `/v1/info`, `/v1/telemetry`, and model name heuristics, plus a manual **Allow image uploads** override in Settings. Gallery/Camera picker on Android/iOS (`image_picker`), desktop file chooser fallback on Linux, thumbnail previews, and OpenAI-compatible `image_url` base64 streaming.
+- **TR / EN Localization** — Switch cleanly between **Türkçe (TR)** and **English (EN)** in Settings (persisted locally).
 - **Same-Network LAN Host Discovery** — Automatically finds Strust / Strata servers on your LAN via UDP beacon (`45678`/`45679`) plus bounded-concurrency HTTP `/v1/info` and `/v1/models` subnet probing.
 - **QR Code Pairing (Camera + Paste)** — Live camera QR scanner (`mobile_scanner`) on Android/iOS with torch and camera switch, plus safe paste-fallback on desktop Linux.
 - **Chat** — Multi-conversation switcher, streaming OpenAI-compatible SSE replies, stop/cancel generation, collapsible `Thinking` reasoning blocks, lightweight Markdown & fenced code block rendering with copy button, message copy/regenerate/delete, TTFT & decode `tok/s` metrics, inline model picker, context usage ring, and Markdown export.

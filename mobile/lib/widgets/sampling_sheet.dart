@@ -2,7 +2,6 @@ import 'package:material_ui/material_ui.dart';
 
 import '../l10n/app_strings.dart';
 import '../models/chat_models.dart';
-import '../theme/strust_theme.dart';
 
 /// Per-response sampling sheet mirroring Strata Web UI's `SamplingDrawer.tsx`.
 class SamplingSheet extends StatefulWidget {
@@ -49,7 +48,8 @@ class _SamplingSheetState extends State<SamplingSheet> {
   }
 
   void _save() {
-    final maxTokens = int.tryParse(_maxTokensCtrl.text.trim()) ?? _local.maxTokens;
+    final maxTokens =
+        int.tryParse(_maxTokensCtrl.text.trim()) ?? _local.maxTokens;
     final seed = int.tryParse(_seedCtrl.text.trim()) ?? _local.seed;
     widget.onSave(
       _local.copyWith(
@@ -63,12 +63,13 @@ class _SamplingSheetState extends State<SamplingSheet> {
   @override
   Widget build(BuildContext context) {
     final l10n = context.l10n;
+    final scheme = Theme.of(context).colorScheme;
     return SafeArea(
       child: Padding(
         padding: EdgeInsets.only(
           left: 20,
           right: 20,
-          top: 16,
+          top: 8,
           bottom: MediaQuery.of(context).viewInsets.bottom + 16,
         ),
         child: SingleChildScrollView(
@@ -163,7 +164,9 @@ class _SamplingSheetState extends State<SamplingSheet> {
                     Expanded(
                       child: TextField(
                         controller: _seedCtrl,
-                        keyboardType: const TextInputType.numberWithOptions(signed: true),
+                        keyboardType: const TextInputType.numberWithOptions(
+                          signed: true,
+                        ),
                         decoration: InputDecoration(
                           labelText: l10n.seed,
                           helperText: l10n.randomSeed,
@@ -178,7 +181,10 @@ class _SamplingSheetState extends State<SamplingSheet> {
                   title: Text(l10n.showThinking),
                   subtitle: Text(
                     l10n.showThinkingHint,
-                    style: const TextStyle(fontSize: 12, color: StrustTheme.textSecondary),
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: scheme.onSurfaceVariant,
+                    ),
                   ),
                   value: _local.showThinking,
                   onChanged: (v) =>
@@ -221,6 +227,7 @@ class _SliderField extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -231,16 +238,16 @@ class _SliderField extends StatelessWidget {
             Container(
               padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
               decoration: BoxDecoration(
-                color: StrustTheme.surfaceElevated,
-                borderRadius: BorderRadius.circular(6),
-                border: Border.all(color: StrustTheme.border),
+                color: scheme.secondaryContainer,
+                borderRadius: BorderRadius.circular(8),
               ),
               child: Text(
                 valueText,
-                style: const TextStyle(
+                style: TextStyle(
                   fontSize: 12,
                   fontFamily: 'monospace',
-                  color: StrustTheme.accent,
+                  fontWeight: FontWeight.w600,
+                  color: scheme.onSecondaryContainer,
                 ),
               ),
             ),
@@ -255,7 +262,7 @@ class _SliderField extends StatelessWidget {
         ),
         Text(
           hint,
-          style: const TextStyle(fontSize: 12, color: StrustTheme.textSecondary),
+          style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant),
         ),
       ],
     );
