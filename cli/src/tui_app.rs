@@ -13,6 +13,7 @@ use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::mpsc;
 use std::thread;
+use std::time::Duration;
 
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::execute;
@@ -73,6 +74,48 @@ pub enum AppScreen {
 pub enum EditorFocus {
     Sidebar,
     Fields,
+    Extras,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExtraKind {
+    Mmproj,
+    Drafter,
+    Lora,
+}
+
+impl ExtraKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            ExtraKind::Mmproj => "mmproj",
+            ExtraKind::Drafter => "drafter",
+            ExtraKind::Lora => "lora",
+        }
+    }
+
+    pub fn color(self) -> Color {
+        match self {
+            ExtraKind::Mmproj => C_CYAN,
+            ExtraKind::Drafter => C_BLUE,
+            ExtraKind::Lora => C_VIOLET,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExtraAddon {
+    pub kind: ExtraKind,
+    pub download_id: String,
+    pub label: String,
+    pub repo: String,
+    pub family: String,
+    pub local_path: Option<String>,
+    pub installed: bool,
+    pub from_hf: bool,
+    pub approx_gb: Option<f64>,
+    pub downloads: Option<u64>,
+    pub likes: Option<u64>,
+    pub notes: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -290,6 +333,11 @@ pub enum PendingAction {
         repo: String,
         family: String,
     },
+    FetchHfLoras {
+        family: String,
+    },
+    DownloadExtra(ExtraAddon),
+    DownloadTickedExtras(Vec<ExtraAddon>),
     AttachMonitor { url: String, api_key: Option<String> },
     Quit,
 }
@@ -316,6 +364,10 @@ pub struct AppState {
     pub editor_field_idx: usize,
     pub editor_focus: EditorFocus,
     pub editor_dirty: bool,
+    pub extras_selected: usize,
+    pub hf_loras: Vec<ExtraAddon>,
+    pub hf_loras_family: Option<String>,
+    pub hf_loras_error: Option<String>,
     pub adv_only_experimental: bool,
     pub adv_filter: String,
 
@@ -354,6 +406,10 @@ impl AppState {
             editor_field_idx: 0,
             editor_focus: EditorFocus::Fields,
             editor_dirty: false,
+            extras_selected: 0,
+            hf_loras: Vec::new(),
+            hf_loras_family: None,
+            hf_loras_error: None,
             adv_only_experimental: false,
             adv_filter: String::new(),
             catalog_selected: 0,
@@ -383,6 +439,11 @@ impl AppState {
     pub fn refresh_local_inventory(&mut self) {
         self.local = scan_local_assets();
         self.catalog = curated_entries_with_local(&self.local);
+        for addon in &mut self.hf_loras {
+            let lp = find_installed_path_for_extra(&self.local, &addon.download_id, &addon.repo);
+            addon.installed = lp.is_some();
+            addon.local_path = lp;
+        }
         if self.presets.is_empty() || self.has_ephemeral_default {
             self.sync_presets_from_store(None);
         }
@@ -392,6 +453,17 @@ impl AppState {
         } else if filtered_len == 0 {
             self.catalog_selected = 0;
         }
+        let extras_len = self.extras_addons().len();
+        if self.extras_selected >= extras_len && extras_len > 0 {
+            self.extras_selected = extras_len - 1;
+        } else if extras_len == 0 {
+            self.extras_selected = 0;
+        }
+    }
+
+    pub fn extras_addons(&self) -> Vec<ExtraAddon> {
+        let fam = active_family_for_extras(&self.editor_config);
+        build_extras_addons(&self.catalog, &self.local, &self.hf_loras, fam.as_deref())
     }
 
     pub fn filtered_catalog(&self) -> Vec<&CuratedEntry> {
@@ -476,6 +548,7 @@ impl AppState {
         self.editor_field_idx = 0;
         self.editor_focus = EditorFocus::Fields;
         self.editor_dirty = false;
+        self.extras_selected = 0;
         self.modal = AppModal::None;
         self.screen = AppScreen::PresetEditor;
         self.set_status(
@@ -498,6 +571,7 @@ impl AppState {
         self.editor_field_idx = 0;
         self.editor_focus = EditorFocus::Fields;
         self.editor_dirty = true;
+        self.extras_selected = 0;
         self.modal = AppModal::None;
         self.screen = AppScreen::PresetEditor;
         self.set_status(
@@ -551,6 +625,15 @@ impl AppState {
         }
         self.editor_menu_idx = idx % n;
         self.editor_field_idx = 0;
+        if self.editor_menu_idx != 4 && self.editor_focus == EditorFocus::Extras {
+            self.editor_focus = EditorFocus::Fields;
+        }
+        if self.editor_menu_idx == 4 {
+            let len = self.extras_addons().len();
+            if self.extras_selected >= len {
+                self.extras_selected = len.saturating_sub(1);
+            }
+        }
     }
 
     fn persist_if_ephemeral(&mut self, preset: &Preset) {
@@ -632,6 +715,389 @@ fn find_installed_path_for_id(local: &LocalAssets, id: &str) -> Option<String> {
             p.contains(&needle) || n.contains(&needle)
         })
         .map(|a| a.path.to_string_lossy().to_string())
+}
+
+fn find_installed_path_for_extra(
+    local: &LocalAssets,
+    download_id: &str,
+    repo: &str,
+) -> Option<String> {
+    if let Some(p) = find_installed_path_for_id(local, download_id) {
+        return Some(p);
+    }
+    if let Some((_, repo_name)) = repo.rsplit_once('/') {
+        if !repo_name.is_empty() {
+            if let Some(p) = find_installed_path_for_id(local, repo_name) {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+pub fn active_family_for_extras(cfg: &PresetConfig) -> Option<String> {
+    if let Some(ref fam) = cfg.family {
+        let trimmed = fam.trim();
+        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("custom") {
+            return Some(trimmed.to_ascii_lowercase());
+        }
+    }
+    let probe = format!(
+        "{} {}",
+        cfg.model_path.as_deref().unwrap_or(""),
+        cfg.model.as_deref().unwrap_or("")
+    )
+    .to_ascii_lowercase();
+    for (needle, fam) in [
+        ("minicpm5", "minicpm5"),
+        ("qwen4", "qwen4"),
+        ("qwen3.8", "qwen38"),
+        ("qwen38", "qwen38"),
+        ("nemochonk", "nemochonk"),
+        ("inkling", "inkling2"),
+        ("ling-3.2", "ling32"),
+        ("ling32", "ling32"),
+        ("hy4", "hy4-flash"),
+        ("glimmer", "hy4-flash"),
+    ] {
+        if probe.contains(needle) {
+            return Some(fam.to_string());
+        }
+    }
+    None
+}
+
+pub fn is_mmproj_entry(entry: &CuratedEntry) -> bool {
+    let id_low = entry.id.to_ascii_lowercase();
+    if id_low.contains("vision") || id_low.contains("mmproj") {
+        return true;
+    }
+    entry.default_file.is_some_and(|f| {
+        let fl = f.to_ascii_lowercase();
+        fl.contains("vision") || fl.contains("mmproj")
+    })
+}
+
+fn family_matches_extra(active: &str, entry_family: &str) -> bool {
+    let a = active.trim().to_ascii_lowercase();
+    let e = entry_family.trim().to_ascii_lowercase();
+    if a == e {
+        return true;
+    }
+    let is_qwen38 = |s: &str| {
+        matches!(
+            s,
+            "qwen38" | "qwen3.8" | "qwen" | "swift" | "coder" | "unsloth" | "gyro" | "nvfp4"
+        )
+    };
+    if is_qwen38(&a) && is_qwen38(&e) {
+        return true;
+    }
+    let is_hy4 = |s: &str| matches!(s, "hy4" | "hy4-flash" | "glimmer");
+    is_hy4(&a) && is_hy4(&e)
+}
+
+pub fn extra_target_value(addon: &ExtraAddon) -> String {
+    if addon.installed {
+        if let Some(ref lp) = addon.local_path {
+            return lp.clone();
+        }
+    }
+    format!("hf:{}", addon.repo)
+}
+
+pub fn is_extra_ticked(cfg: &PresetConfig, addon: &ExtraAddon) -> bool {
+    let active = match addon.kind {
+        ExtraKind::Mmproj => cfg.vision_mmproj.as_deref(),
+        ExtraKind::Drafter => cfg.draft_model.as_deref(),
+        ExtraKind::Lora => cfg.lora.as_deref(),
+    };
+    let Some(val) = active.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    if let Some(ref lp) = addon.local_path {
+        if val == lp {
+            return true;
+        }
+    }
+    let hf_ref = format!("hf:{}", addon.repo);
+    val.eq_ignore_ascii_case(&hf_ref)
+        || val.eq_ignore_ascii_case(&addon.repo)
+        || val.eq_ignore_ascii_case(&addon.download_id)
+}
+
+/// Toggle an Extras add-on checkbox on/off in `cfg`. Returns `true` if now ticked.
+pub fn toggle_extra_addon(cfg: &mut PresetConfig, addon: &ExtraAddon) -> bool {
+    let currently_ticked = is_extra_ticked(cfg, addon);
+    if currently_ticked {
+        match addon.kind {
+            ExtraKind::Mmproj => {
+                cfg.vision_mmproj = None;
+                cfg.vision = None;
+            }
+            ExtraKind::Drafter => {
+                cfg.draft_model = None;
+                cfg.drafting = None;
+            }
+            ExtraKind::Lora => {
+                cfg.lora = None;
+            }
+        }
+        false
+    } else {
+        let target = extra_target_value(addon);
+        match addon.kind {
+            ExtraKind::Mmproj => {
+                cfg.vision = Some("on".to_string());
+                cfg.vision_mmproj = Some(target);
+            }
+            ExtraKind::Drafter => {
+                cfg.draft_model = Some(target);
+                cfg.drafting = Some("on".to_string());
+            }
+            ExtraKind::Lora => {
+                cfg.lora = Some(target);
+            }
+        }
+        true
+    }
+}
+
+/// After downloading an add-on, resolve its local path and update the preset field.
+pub fn apply_downloaded_extra(
+    cfg: &mut PresetConfig,
+    local: &LocalAssets,
+    addon: &ExtraAddon,
+) -> Option<String> {
+    let lp = find_installed_path_for_extra(local, &addon.download_id, &addon.repo)?;
+    match addon.kind {
+        ExtraKind::Mmproj => {
+            cfg.vision = Some("on".to_string());
+            cfg.vision_mmproj = Some(lp.clone());
+        }
+        ExtraKind::Drafter => {
+            cfg.draft_model = Some(lp.clone());
+            cfg.drafting = Some("on".to_string());
+        }
+        ExtraKind::Lora => {
+            cfg.lora = Some(lp.clone());
+        }
+    }
+    Some(lp)
+}
+
+/// Build the Extras Add-ons Checklist for Menu 5 (`Extras`).
+/// Combines `mmproj` / vision shards, `Category::Drafters`, `Category::Loras`,
+/// unmatched local drafters/LoRAs, and any live Hugging Face community LoRAs fetched via `f`.
+pub fn build_extras_addons(
+    catalog: &[CuratedEntry],
+    local: &LocalAssets,
+    hf_loras: &[ExtraAddon],
+    active_family: Option<&str>,
+) -> Vec<ExtraAddon> {
+    let mut curated_candidates: Vec<(&CuratedEntry, ExtraKind)> = Vec::new();
+    for entry in catalog {
+        if is_mmproj_entry(entry) {
+            curated_candidates.push((entry, ExtraKind::Mmproj));
+        } else if entry.category == Category::Drafters {
+            curated_candidates.push((entry, ExtraKind::Drafter));
+        } else if entry.category == Category::Loras {
+            curated_candidates.push((entry, ExtraKind::Lora));
+        }
+    }
+
+    let use_family_filter = active_family
+        .map(str::trim)
+        .filter(|f| !f.is_empty() && !f.eq_ignore_ascii_case("custom"));
+
+    let mut chosen: Vec<(&CuratedEntry, ExtraKind)> = if let Some(fam) = use_family_filter {
+        let filtered: Vec<_> = curated_candidates
+            .iter()
+            .copied()
+            .filter(|(e, _)| family_matches_extra(fam, e.family))
+            .collect();
+        if filtered.is_empty() {
+            curated_candidates
+        } else {
+            filtered
+        }
+    } else {
+        curated_candidates
+    };
+
+    // Stable grouping order: mmproj -> drafters -> loras.
+    chosen.sort_by_key(|(e, kind)| {
+        let ord = match kind {
+            ExtraKind::Mmproj => 0,
+            ExtraKind::Drafter => 1,
+            ExtraKind::Lora => 2,
+        };
+        (ord, e.id)
+    });
+
+    let mut out = Vec::new();
+    let mut seen_local_paths = BTreeSet::new();
+    let mut seen_repos = BTreeSet::new();
+
+    for (entry, kind) in chosen {
+        let local_path = find_installed_path_for_extra(local, entry.id, entry.repo);
+        let installed = entry.installed || local_path.is_some();
+        if let Some(ref lp) = local_path {
+            seen_local_paths.insert(lp.clone());
+        }
+        seen_repos.insert(entry.repo.to_ascii_lowercase());
+        out.push(ExtraAddon {
+            kind,
+            download_id: entry.id.to_string(),
+            label: entry.id.to_string(),
+            repo: entry.repo.to_string(),
+            family: entry.family.to_string(),
+            local_path,
+            installed,
+            from_hf: false,
+            approx_gb: entry.approx_gb,
+            downloads: None,
+            likes: None,
+            notes: entry.notes.to_string(),
+        });
+    }
+
+    // Include locally discovered drafters/LoRAs that didn't match a curated catalog entry.
+    for (asset, kind) in local
+        .drafters
+        .iter()
+        .map(|a| (a, ExtraKind::Drafter))
+        .chain(local.loras.iter().map(|a| (a, ExtraKind::Lora)))
+    {
+        let lp = asset.path.to_string_lossy().to_string();
+        if seen_local_paths.contains(&lp) {
+            continue;
+        }
+        seen_local_paths.insert(lp.clone());
+        let fam = asset.family.clone().unwrap_or_else(|| "local".to_string());
+        let gb = (asset.bytes > 0).then(|| asset.bytes as f64 / (1024.0 * 1024.0 * 1024.0));
+        out.push(ExtraAddon {
+            kind,
+            download_id: lp.clone(),
+            label: asset.name.clone(),
+            repo: asset.name.clone(),
+            family: fam,
+            local_path: Some(lp),
+            installed: true,
+            from_hf: false,
+            approx_gb: gb,
+            downloads: None,
+            likes: None,
+            notes: format!("local {}", asset.format),
+        });
+    }
+
+    // Append live Hugging Face community LoRAs (deduplicated against curated repos).
+    for hf in hf_loras {
+        if seen_repos.contains(&hf.repo.to_ascii_lowercase()) {
+            continue;
+        }
+        seen_repos.insert(hf.repo.to_ascii_lowercase());
+        out.push(hf.clone());
+    }
+
+    out
+}
+
+/// Parse JSON array returned by `GET https://huggingface.co/api/models?search=...`.
+pub fn parse_hf_lora_search_json(
+    json_str: &str,
+    family: &str,
+    local: &LocalAssets,
+) -> Result<Vec<ExtraAddon>, String> {
+    let val: serde_json::Value = serde_json::from_str(json_str)
+        .map_err(|e| format!("Invalid JSON from Hugging Face API: {e}"))?;
+    let arr = val
+        .as_array()
+        .ok_or_else(|| "Unexpected Hugging Face API response (expected JSON array).".to_string())?;
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(id) = item.get("id").and_then(|v| v.as_str()).map(str::trim) else {
+            continue;
+        };
+        if id.is_empty() || !id.contains('/') {
+            continue;
+        }
+        let downloads = item.get("downloads").and_then(|v| v.as_u64());
+        let likes = item.get("likes").and_then(|v| v.as_u64());
+        let local_path = find_installed_path_for_extra(local, id, id);
+        let installed = local_path.is_some();
+        out.push(ExtraAddon {
+            kind: ExtraKind::Lora,
+            download_id: id.to_string(),
+            label: id.to_string(),
+            repo: id.to_string(),
+            family: family.to_string(),
+            local_path,
+            installed,
+            from_hf: true,
+            approx_gb: None,
+            downloads,
+            likes,
+            notes: "Hugging Face community LoRA".to_string(),
+        });
+    }
+    Ok(out)
+}
+
+/// Fetch live community LoRAs from Hugging Face for the given model family.
+pub fn fetch_hf_loras(family: &str, local: &LocalAssets) -> Result<Vec<ExtraAddon>, String> {
+    let base = std::env::var("STRATA_HF_ENDPOINT")
+        .unwrap_or_else(|_| "https://huggingface.co".to_string())
+        .trim_end_matches('/')
+        .to_string();
+    let clean_fam = {
+        let t = family.trim();
+        if t.is_empty() || t.eq_ignore_ascii_case("custom") {
+            "llm"
+        } else {
+            t
+        }
+    };
+    let search_q = format!("{clean_fam} lora");
+    let mut parsed_url = url::Url::parse(&format!("{base}/api/models"))
+        .map_err(|e| format!("Invalid HF endpoint URL: {e}"))?;
+    parsed_url
+        .query_pairs_mut()
+        .append_pair("search", &search_q)
+        .append_pair("sort", "downloads")
+        .append_pair("limit", "12");
+    let url_str = parsed_url.to_string();
+
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(10))
+        .timeout_read(Duration::from_secs(15))
+        .build();
+    let resp = agent
+        .get(&url_str)
+        .set("Accept", "application/json")
+        .set("User-Agent", &format!("strata-cli/{}", env!("CARGO_PKG_VERSION")))
+        .call()
+        .map_err(|e| match e {
+            ureq::Error::Status(code, r) => {
+                format!("Hugging Face returned HTTP {code}: {}", r.status_text())
+            }
+            other => format!("Offline or HF API unreachable: {other}"),
+        })?;
+    let body = resp
+        .into_string()
+        .map_err(|e| format!("Failed reading Hugging Face response: {e}"))?;
+    parse_hf_lora_search_json(&body, clean_fam, local)
+}
+
+fn format_compact_count(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 1_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
 }
 
 /// Build the grouped tree rows for Menu 1's interactive Model Tree Picker.
@@ -1337,6 +1803,138 @@ fn handle_editor_key(state: &mut AppState, key: KeyEvent) -> PendingAction {
         return PendingAction::None;
     }
 
+    // Menu 5 (Extras): fetch HF LoRAs, toggle checklist focus, download add-ons.
+    if state.editor_menu_idx == 4 {
+        match key.code {
+            KeyCode::Char('f') | KeyCode::Char('F') => {
+                let family = active_family_for_extras(&state.editor_config)
+                    .unwrap_or_else(|| "llm".to_string());
+                return PendingAction::FetchHfLoras { family };
+            }
+            KeyCode::Char('c') | KeyCode::Char('C') => {
+                let extras = state.extras_addons();
+                if state.editor_focus == EditorFocus::Extras {
+                    state.editor_focus = EditorFocus::Fields;
+                } else if !extras.is_empty() {
+                    state.editor_focus = EditorFocus::Extras;
+                    if state.extras_selected >= extras.len() {
+                        state.extras_selected = extras.len() - 1;
+                    }
+                    state.set_status(
+                        "Extras Checklist — Space/Enter toggle [✓], d download selected, D download all ticked, f HF LoRAs",
+                        C_CYAN,
+                    );
+                } else {
+                    state.set_status(
+                        "No add-ons in checklist yet — press 'f' to fetch community LoRAs from Hugging Face.",
+                        C_AMBER,
+                    );
+                }
+                return PendingAction::None;
+            }
+            KeyCode::Char('D') => {
+                let extras = state.extras_addons();
+                let pending: Vec<ExtraAddon> = extras
+                    .into_iter()
+                    .filter(|a| !a.installed && is_extra_ticked(&state.editor_config, a))
+                    .collect();
+                if pending.is_empty() {
+                    state.set_status(
+                        "No ticked non-installed add-ons to download (Space ticks an add-on).",
+                        C_MUTED,
+                    );
+                    return PendingAction::None;
+                }
+                return PendingAction::DownloadTickedExtras(pending);
+            }
+            KeyCode::Char('d') if state.editor_focus == EditorFocus::Extras => {
+                let extras = state.extras_addons();
+                if let Some(addon) = extras.get(state.extras_selected).cloned() {
+                    if addon.installed {
+                        state.set_status(
+                            format!("'{}' is already installed locally.", addon.label),
+                            C_ACCENT,
+                        );
+                        return PendingAction::None;
+                    }
+                    return PendingAction::DownloadExtra(addon);
+                }
+                return PendingAction::None;
+            }
+            _ => {}
+        }
+
+        if state.editor_focus == EditorFocus::Extras {
+            let extras = state.extras_addons();
+            let len = extras.len();
+            if len > 0 && state.extras_selected >= len {
+                state.extras_selected = len - 1;
+            }
+            match key.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    if state.extras_selected == 0 {
+                        state.editor_focus = EditorFocus::Fields;
+                        let flen = state.active_section().fields.len();
+                        if flen > 0 {
+                            state.editor_field_idx = flen - 1;
+                        }
+                    } else {
+                        state.extras_selected -= 1;
+                    }
+                    return PendingAction::None;
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if len > 0 {
+                        state.extras_selected = (state.extras_selected + 1) % len;
+                    }
+                    return PendingAction::None;
+                }
+                KeyCode::PageUp => {
+                    state.extras_selected = state.extras_selected.saturating_sub(5);
+                    return PendingAction::None;
+                }
+                KeyCode::PageDown => {
+                    if len > 0 {
+                        state.extras_selected = (state.extras_selected + 5).min(len - 1);
+                    }
+                    return PendingAction::None;
+                }
+                KeyCode::Home => {
+                    state.extras_selected = 0;
+                    return PendingAction::None;
+                }
+                KeyCode::End => {
+                    if len > 0 {
+                        state.extras_selected = len - 1;
+                    }
+                    return PendingAction::None;
+                }
+                KeyCode::Left | KeyCode::Char('h') => {
+                    state.editor_focus = EditorFocus::Sidebar;
+                    return PendingAction::None;
+                }
+                KeyCode::Char(' ') | KeyCode::Enter => {
+                    if let Some(addon) = extras.get(state.extras_selected) {
+                        let ticked = toggle_extra_addon(&mut state.editor_config, addon);
+                        state.editor_dirty = true;
+                        let action = if ticked { "Enabled" } else { "Disabled" };
+                        let ref_note = if ticked && !addon.installed {
+                            format!(" (hf:{} — press 'd' to download)", addon.repo)
+                        } else {
+                            String::new()
+                        };
+                        state.set_status(
+                            format!("{action} {} '{}'{ref_note}", addon.kind.label(), addon.label),
+                            if ticked { C_ACCENT } else { C_AMBER },
+                        );
+                    }
+                    return PendingAction::None;
+                }
+                _ => {}
+            }
+        }
+    }
+
     // Menu 8 (Advanced) extra hotkeys mirroring Strata's AdvancedScreen.
     if state.editor_menu_idx == 7 {
         match key.code {
@@ -1534,7 +2132,15 @@ fn handle_editor_key(state: &mut AppState, key: KeyEvent) -> PendingAction {
             } else {
                 let len = state.active_section().fields.len();
                 if len > 0 {
-                    state.editor_field_idx = (state.editor_field_idx + 1) % len;
+                    if state.editor_menu_idx == 4
+                        && state.editor_field_idx + 1 >= len
+                        && !state.extras_addons().is_empty()
+                    {
+                        state.editor_focus = EditorFocus::Extras;
+                        state.extras_selected = 0;
+                    } else {
+                        state.editor_field_idx = (state.editor_field_idx + 1) % len;
+                    }
                 }
             }
             PendingAction::None
@@ -2106,6 +2712,29 @@ fn run_catalog_download(id: &str, repo: &str) {
     let _ = io::stdin().read_line(&mut buf);
 }
 
+fn run_extras_download_batch(addons: &[ExtraAddon]) {
+    let mut stdout = io::stdout();
+    let _ = execute!(stdout, crossterm::cursor::Show);
+    for (idx, addon) in addons.iter().enumerate() {
+        println!(
+            "[{}/{}] Strust Downloads — Fetching {} '{}' ({})\n",
+            idx + 1,
+            addons.len(),
+            addon.kind.label(),
+            addon.label,
+            addon.repo
+        );
+        let _ = stdout.flush();
+        let args = [OsString::from("get"), OsString::from(&addon.download_id)];
+        let code = downloads::run(&args).unwrap_or(ExitCode::from(1));
+        println!("  -> finished (exit {:?})\n", code);
+    }
+    println!("All downloads finished. Press Enter to return to Strust Launcher...");
+    let _ = stdout.flush();
+    let mut buf = String::new();
+    let _ = io::stdin().read_line(&mut buf);
+}
+
 #[cfg(unix)]
 fn is_tty() -> bool {
     unsafe { libc::isatty(libc::STDIN_FILENO) != 0 && libc::isatty(libc::STDOUT_FILENO) != 0 }
@@ -2204,6 +2833,70 @@ pub fn run_tui_app() -> ExitCode {
                 state.screen = AppScreen::PresetEditor;
                 state.editor_menu_idx = 0;
             }
+            PendingAction::FetchHfLoras { family } => {
+                match fetch_hf_loras(&family, &state.local) {
+                    Ok(loras) => {
+                        let cnt = loras.len();
+                        state.hf_loras = loras;
+                        state.hf_loras_family = Some(family.clone());
+                        state.hf_loras_error = None;
+                        state.set_status(
+                            format!("Fetched {cnt} community LoRA(s) from Hugging Face for '{family}'."),
+                            C_ACCENT,
+                        );
+                    }
+                    Err(err) => {
+                        state.hf_loras_error = Some(err.clone());
+                        state.set_status(format!("HF LoRA fetch failed: {err}"), C_AMBER);
+                    }
+                }
+                state.screen = AppScreen::PresetEditor;
+                state.editor_menu_idx = 4;
+            }
+            PendingAction::DownloadExtra(addon) => {
+                run_catalog_download(&addon.download_id, &addon.repo);
+                state.refresh_local_inventory();
+                if let Some(lp) = apply_downloaded_extra(&mut state.editor_config, &state.local, &addon) {
+                    state.editor_dirty = true;
+                    state.set_status(
+                        format!("Downloaded & enabled '{}' ({}).", addon.label, basename_str(&lp)),
+                        C_ACCENT,
+                    );
+                } else {
+                    state.set_status(
+                        format!("Download finished for '{}', but no local file matched automatically.", addon.label),
+                        C_AMBER,
+                    );
+                }
+                state.screen = AppScreen::PresetEditor;
+                state.editor_menu_idx = 4;
+                state.editor_focus = EditorFocus::Extras;
+            }
+            PendingAction::DownloadTickedExtras(addons) => {
+                run_extras_download_batch(&addons);
+                state.refresh_local_inventory();
+                let mut updated = 0usize;
+                for addon in &addons {
+                    if apply_downloaded_extra(&mut state.editor_config, &state.local, addon).is_some() {
+                        updated += 1;
+                    }
+                }
+                if updated > 0 {
+                    state.editor_dirty = true;
+                    state.set_status(
+                        format!("Downloaded & updated {updated}/{} ticked add-on(s).", addons.len()),
+                        C_ACCENT,
+                    );
+                } else {
+                    state.set_status(
+                        format!("Finished downloading {} add-on(s), but no local paths matched automatically.", addons.len()),
+                        C_AMBER,
+                    );
+                }
+                state.screen = AppScreen::PresetEditor;
+                state.editor_menu_idx = 4;
+                state.editor_focus = EditorFocus::Extras;
+            }
         }
     }
 }
@@ -2246,6 +2939,30 @@ fn run_ui_session(state: &mut AppState) -> PendingAction {
                     };
                     state.modal = AppModal::TestResult { report };
                     state.set_status(summary, color);
+                    continue;
+                }
+                if let PendingAction::FetchHfLoras { family } = next {
+                    state.set_status(
+                        format!("Fetching community LoRAs from Hugging Face for '{family}'..."),
+                        C_CYAN,
+                    );
+                    let _ = terminal.draw(|f| render_app_frame(f, state));
+                    match fetch_hf_loras(&family, &state.local) {
+                        Ok(loras) => {
+                            let cnt = loras.len();
+                            state.hf_loras = loras;
+                            state.hf_loras_family = Some(family.clone());
+                            state.hf_loras_error = None;
+                            state.set_status(
+                                format!("Fetched {cnt} community LoRA(s) from Hugging Face for '{family}'."),
+                                C_ACCENT,
+                            );
+                        }
+                        Err(err) => {
+                            state.hf_loras_error = Some(err.clone());
+                            state.set_status(format!("HF LoRA fetch failed: {err}"), C_AMBER);
+                        }
+                    }
                     continue;
                 }
                 if !matches!(next, PendingAction::None) {
@@ -2645,6 +3362,159 @@ fn render_detected_gpus_box(f: &mut Frame, area: Rect, state: &AppState) {
     f.render_widget(Paragraph::new(lines).block(block), area);
 }
 
+fn render_extras_checklist_box(f: &mut Frame, area: Rect, state: &AppState) {
+    let extras = state.extras_addons();
+    let focused = state.editor_focus == EditorFocus::Extras;
+    let fam_label = active_family_for_extras(&state.editor_config).unwrap_or_else(|| "all".to_string());
+    let ticked_pending = extras
+        .iter()
+        .filter(|a| !a.installed && is_extra_ticked(&state.editor_config, a))
+        .count();
+
+    let border_color = if focused { C_CYAN } else { C_BORDER };
+    let title_color = if focused { C_CYAN } else { C_BLUE };
+    let mut title_spans = vec![
+        Span::styled(
+            format!(" Extras Add-ons Checklist ({}) ", extras.len()),
+            Style::default().fg(title_color).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("[family: {fam_label} · f HF LoRAs · c focus · Space tick · d/D download] "),
+            Style::default().fg(C_MUTED),
+        ),
+    ];
+    if ticked_pending > 0 {
+        title_spans.push(Span::styled(
+            format!("({ticked_pending} to dl) "),
+            Style::default().fg(C_AMBER).add_modifier(Modifier::BOLD),
+        ));
+    }
+
+    let block = Block::default()
+        .title(Line::from(title_spans))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(border_color));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let (notice_area, table_area) = if state.hf_loras_error.is_some() && inner.height > 3 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(2)])
+            .split(inner);
+        (Some(chunks[0]), chunks[1])
+    } else {
+        (None, inner)
+    };
+
+    if let (Some(narea), Some(ref err)) = (notice_area, &state.hf_loras_error) {
+        f.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled("HF note: ", Style::default().fg(C_AMBER).add_modifier(Modifier::BOLD)),
+                Span::styled(err.as_str(), Style::default().fg(C_AMBER)),
+            ])),
+            narea,
+        );
+    }
+
+    if extras.is_empty() {
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "  No matching add-ons yet. Press 'f' to fetch community LoRAs from Hugging Face.",
+                Style::default().fg(C_MUTED),
+            ))),
+            table_area,
+        );
+        return;
+    }
+
+    let rows: Vec<Row> = extras
+        .iter()
+        .enumerate()
+        .map(|(idx, addon)| {
+            let ticked = is_extra_ticked(&state.editor_config, addon);
+            let marker = if focused && idx == state.extras_selected {
+                "▸"
+            } else {
+                " "
+            };
+            let check = if ticked { "[✓]" } else { "[ ]" };
+            let check_style = if ticked {
+                Style::default().fg(C_ACCENT).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(C_MUTED)
+            };
+            let type_text = if addon.from_hf {
+                "hf-lora"
+            } else {
+                addon.kind.label()
+            };
+            let info = if let (Some(dl), likes) = (addon.downloads, addon.likes) {
+                match likes {
+                    Some(lk) => format!("↓{} ★{}", format_compact_count(dl), format_compact_count(lk)),
+                    None => format!("↓{}", format_compact_count(dl)),
+                }
+            } else if let Some(gb) = addon.approx_gb {
+                format!("{gb:.2} GB")
+            } else if addon.from_hf {
+                "HF repo".to_string()
+            } else {
+                addon.family.clone()
+            };
+            let (status_text, status_color) = if addon.installed {
+                ("Installed", C_ACCENT)
+            } else if addon.from_hf {
+                ("HF", C_CYAN)
+            } else {
+                ("Available", C_AMBER)
+            };
+
+            Row::new(vec![
+                Cell::from(marker).style(Style::default().fg(C_CYAN)),
+                Cell::from(check).style(check_style),
+                Cell::from(type_text).style(Style::default().fg(addon.kind.color())),
+                Cell::from(addon.label.as_str()).style(
+                    Style::default()
+                        .fg(if ticked { Color::White } else { Color::Gray })
+                        .add_modifier(if ticked { Modifier::BOLD } else { Modifier::empty() }),
+                ),
+                Cell::from(info).style(Style::default().fg(C_MUTED)),
+                Cell::from(status_text).style(
+                    Style::default()
+                        .fg(status_color)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ])
+        })
+        .collect();
+
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Length(2),
+            Constraint::Length(4),
+            Constraint::Length(8),
+            Constraint::Min(22),
+            Constraint::Length(14),
+            Constraint::Length(10),
+        ],
+    )
+    .header(
+        Row::new(vec!["", "On", "Type", "Add-on", "Info", "Status"])
+            .style(Style::default().fg(C_MUTED).add_modifier(Modifier::BOLD)),
+    )
+    .row_highlight_style(if focused {
+        Style::default().bg(C_SEL_BG).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default()
+    });
+
+    let mut tstate = TableState::default();
+    tstate.select(Some(state.extras_selected.min(extras.len() - 1)));
+    f.render_stateful_widget(table, table_area, &mut tstate);
+}
+
 fn render_known_flags_box(f: &mut Frame, area: Rect, state: &AppState) {
     let filter_low = state.adv_filter.to_ascii_lowercase();
     let rows: Vec<Row> = KNOWN_EXTRA_FLAGS
@@ -2861,6 +3731,7 @@ fn render_preset_editor(f: &mut Frame, area: Rect, state: &AppState) {
 
     // Menu-specific contextual panels:
     // - Menu 2 (Cards): compact live Detected GPUs box at top
+    // - Menu 5 (Extras): interactive Extras Add-ons Checklist (mmproj, drafters, LoRAs + HF fetch)
     // - Menu 8 (Advanced): Known Engine Flags & Env quick reference box below fields
     // - Menu 9 (Access): live Harness Connection Snippet Preview box at bottom
     let (summary_area, gpu_box_area, table_area, help_area, extra_bottom_area) =
@@ -2877,6 +3748,21 @@ fn render_preset_editor(f: &mut Frame, area: Rect, state: &AppState) {
                     ])
                     .split(inner_area);
                 (chunks[0], Some(chunks[1]), chunks[2], chunks[3], None)
+            }
+            4 => {
+                let field_h = (section.fields.len() as u16)
+                    .min(inner_area.height.saturating_sub(9))
+                    .max(3);
+                let chunks = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([
+                        Constraint::Length(1),
+                        Constraint::Length(field_h),
+                        Constraint::Length(2),
+                        Constraint::Min(6),
+                    ])
+                    .split(inner_area);
+                (chunks[0], None, chunks[1], chunks[2], Some(chunks[3]))
             }
             7 => {
                 let chunks = Layout::default()
@@ -3017,7 +3903,9 @@ fn render_preset_editor(f: &mut Frame, area: Rect, state: &AppState) {
     );
 
     if let Some(barea) = extra_bottom_area {
-        if state.editor_menu_idx == 7 {
+        if state.editor_menu_idx == 4 {
+            render_extras_checklist_box(f, barea, state);
+        } else if state.editor_menu_idx == 7 {
             render_known_flags_box(f, barea, state);
         } else if state.editor_menu_idx == 8 {
             render_harness_snippet_box(f, barea, state);
@@ -3198,6 +4086,7 @@ fn render_footer(f: &mut Frame, area: Rect, state: &AppState) {
         }
         AppScreen::PresetEditor => match state.editor_menu_idx {
             0 => "1..9/Tab Menu · ↑/↓ Field · Enter Model Picker/Edit · ←/→ Cycle · Backspace Reset · t Test · Ctrl+S Save · s Launch · Esc Back",
+            4 => "1..9/Tab Menu · ↑/↓ Move · c Focus Checklist · Space/Enter Tick [✓] · f HF LoRAs · d Download · D Download Ticked · Ctrl+S Save · Esc Back",
             7 => "1..9/Tab Menu · ↑/↓ Field · Enter Edit · a Add Flag · x Exp Only · / Filter · t Test · Ctrl+S Save · s Launch · Esc Back",
             8 => "1..9/Tab Menu · ↑/↓ Field · Enter Edit · g New Key · t Toggle Key · Ctrl+S Save · s Launch · Esc Back",
             _ => "1..9/Tab Menu · ↑/↓ Field · Enter Edit/Toggle · ←/→ Cycle · Backspace Reset · t Test · Ctrl+S Save · s Launch · Esc Back",
@@ -4109,5 +4998,132 @@ mod tests {
         let warn_text = buffer_text(&terminal);
         assert!(warn_text.contains("WARNING"));
         assert!(warn_text.contains("partial CPU offload"));
+    }
+
+    #[test]
+    fn menu5_extras_checklist_renders_toggles_and_parses_hf_loras() {
+        let mut state = make_state();
+        let p = state.selected_preset().unwrap().clone();
+        state.open_editor_for_existing(&p);
+        // Set family to qwen4 so mmproj (qwen4-vision), drafter (qwen4-mtp), and LoRAs all appear.
+        state.editor_config.family = Some("qwen4".to_string());
+        state.editor_config.vision = None;
+        state.editor_config.vision_mmproj = None;
+        state.editor_config.draft_model = None;
+        state.editor_config.drafting = None;
+        state.editor_config.lora = None;
+
+        // Parse live HF community LoRA JSON and attach to state.
+        let hf_json = r#"[
+            {"id": "community/Qwen4-Coding-LoRA", "downloads": 1540, "likes": 42},
+            {"id": "org/qwen4-fast-lora", "downloads": 230, "likes": 7},
+            {"id": "invalid-no-slash", "downloads": 99}
+        ]"#;
+        let parsed = parse_hf_lora_search_json(hf_json, "qwen4", &state.local).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].downloads, Some(1540));
+        assert_eq!(parsed[0].likes, Some(42));
+        assert!(parsed[0].from_hf);
+        assert!(parse_hf_lora_search_json("{bad json", "qwen4", &state.local).is_err());
+        state.hf_loras = parsed;
+
+        // Switch to Menu 5 (Extras).
+        handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('5'), KeyModifiers::NONE));
+        assert_eq!(state.editor_menu_idx, 4);
+
+        // Press `f` -> FetchHfLoras action.
+        let fetch_act = handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE));
+        assert!(matches!(fetch_act, PendingAction::FetchHfLoras { ref family } if family == "qwen4"));
+
+        // Focus checklist via `c`.
+        handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        assert_eq!(state.editor_focus, EditorFocus::Extras);
+
+        let extras = state.extras_addons();
+        let mm_idx = extras.iter().position(|a| a.kind == ExtraKind::Mmproj).expect("mmproj entry");
+        let dr_idx = extras.iter().position(|a| a.kind == ExtraKind::Drafter && !a.installed).expect("drafter entry");
+        let hf_idx = extras.iter().position(|a| a.from_hf).expect("hf lora entry");
+
+        // Toggle mmproj on with Space.
+        state.extras_selected = mm_idx;
+        handle_key_event(&mut state, KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        assert_eq!(state.editor_config.vision.as_deref(), Some("on"));
+        assert!(state
+            .editor_config
+            .vision_mmproj
+            .as_deref()
+            .unwrap()
+            .starts_with("hf:"));
+
+        // Toggle drafter on with Enter.
+        state.extras_selected = dr_idx;
+        handle_key_event(&mut state, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(state.editor_config.drafting.as_deref(), Some("on"));
+        assert!(state
+            .editor_config
+            .draft_model
+            .as_deref()
+            .unwrap()
+            .starts_with("hf:"));
+
+        // Toggle live HF community LoRA on with Space.
+        state.extras_selected = hf_idx;
+        handle_key_event(&mut state, KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        assert_eq!(
+            state.editor_config.lora.as_deref(),
+            Some("hf:community/Qwen4-Coding-LoRA")
+        );
+
+        // `d` downloads selected non-installed HF LoRA.
+        let dl_one = handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        assert!(matches!(dl_one, PendingAction::DownloadExtra(ref a) if a.download_id == "community/Qwen4-Coding-LoRA"));
+
+        // `D` downloads all ticked non-installed add-ons (mmproj + drafter + HF LoRA = 3).
+        let dl_all = handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('D'), KeyModifiers::SHIFT));
+        match dl_all {
+            PendingAction::DownloadTickedExtras(items) => assert_eq!(items.len(), 3),
+            other => panic!("expected DownloadTickedExtras, got {other:?}"),
+        }
+
+        // Render Menu 5 and verify UI contains title, fields, checklist, [✓], and HF stats.
+        let backend = TestBackend::new(120, 40);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| render_app_frame(f, &state)).unwrap();
+        let text = buffer_text(&terminal);
+        assert!(text.contains("5. Extras"));
+        assert!(text.contains("Extras Add-ons Checklist"));
+        assert!(text.contains("[✓]"));
+        assert!(text.contains("mmproj"));
+        assert!(text.contains("drafter"));
+        assert!(text.contains("community/Qwen4-Coding-LoRA"));
+        assert!(text.contains("↓1.5k ★42"));
+
+        // Untick HF LoRA clears `lora`.
+        handle_key_event(&mut state, KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        assert!(state.editor_config.lora.is_none());
+
+        // Custom/empty family falls back to all curated add-ons.
+        let all_extras = build_extras_addons(&state.catalog, &state.local, &[], Some("custom"));
+        assert!(all_extras.iter().any(|a| a.kind == ExtraKind::Mmproj));
+        assert!(all_extras.iter().any(|a| a.kind == ExtraKind::Drafter));
+        assert!(all_extras.iter().any(|a| a.kind == ExtraKind::Lora));
+
+        // apply_downloaded_extra resolves local path after download.
+        let mut local_after = sample_local_assets();
+        local_after.loras.push(LocalAsset {
+            name: "Qwen4-Coding-LoRA".to_string(),
+            category: Category::Loras,
+            format: "peft".to_string(),
+            path: PathBuf::from("/models/Qwen4-Coding-LoRA"),
+            bytes: 128 * 1024 * 1024,
+            family: Some("qwen4".to_string()),
+            lora_rank: Some(16),
+            lora_alpha: Some(32.0),
+            base_model: None,
+        });
+        let hf_addon = &state.hf_loras[0];
+        let resolved = apply_downloaded_extra(&mut state.editor_config, &local_after, hf_addon);
+        assert_eq!(resolved.as_deref(), Some("/models/Qwen4-Coding-LoRA"));
+        assert_eq!(state.editor_config.lora.as_deref(), Some("/models/Qwen4-Coding-LoRA"));
     }
 }

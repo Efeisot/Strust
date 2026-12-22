@@ -26,7 +26,7 @@ pub const LOOP_MODES: &[&str] = &["off", "on"];
 pub const SPLIT_MODES: &[&str] = &["auto", "on", "off"];
 pub const THINKING_MODES: &[&str] = &["off", "on"];
 pub const TIER_MODES: &[&str] = &["auto", "A", "B", "C"];
-pub const DRAFTING_MODES: &[&str] = &["auto", "mtp", "dflash2", "off"];
+pub const DRAFTING_MODES: &[&str] = &["auto", "on", "mtp", "dflash2", "off"];
 pub const DRAFT_VOCAB_MODES: &[&str] = &["auto", "cjk", "en", "cyrillic", "fr", "latin", "arabic"];
 pub const KV_MODES: &[&str] = &[
     "auto", "int8", "q4_0", "k8v4", "fp16", "fp8", "k8v8", "bf16", "q8_0",
@@ -55,7 +55,7 @@ pub const MENU_TITLES: &[(&str, &str)] = &[
     ("cards", "Cards"),
     ("folder", "Folder"),
     ("context", "Context"),
-    ("pictures", "Pictures"),
+    ("extras", "Extras"),
     ("parallel", "Parallel"),
     ("tuning", "Tuning"),
     ("advanced", "Advanced"),
@@ -384,7 +384,7 @@ pub struct PresetConfig {
     pub conversation_cache_min_tokens: Option<u32>,
     pub conversation_cache_slots: Option<u32>,
 
-    // --- 5. Pictures (Vision) ---
+    // --- 5. Extras (Vision/mmproj, Drafter, Community LoRA) ---
     pub vision: Option<String>,
     pub vision_mmproj: Option<String>,
 
@@ -1041,9 +1041,9 @@ impl PresetConfig {
                 ],
             },
             SettingSection {
-                id: "pictures",
-                title: "Pictures",
-                summary: "Image understanding / vision projector placement and optional mmproj file.",
+                id: "extras",
+                title: "Extras",
+                summary: "Vision/mmproj, speculative drafter, and community LoRA add-ons (local or Hugging Face).",
                 fields: vec![
                     SettingField {
                         id: "vision",
@@ -1064,8 +1064,48 @@ impl PresetConfig {
                     SettingField {
                         id: "vision_mmproj",
                         label: "Vision mmproj file",
-                        help: "Optional explicit path to an mmproj .gguf or vision shard beside the model.",
+                        help: "Optional explicit path (or hf:<repo>) to an mmproj .gguf or vision shard.",
                         kind: SettingKind::Path,
+                        experimental: false,
+                        secret: false,
+                    },
+                    SettingField {
+                        id: "draft_model",
+                        label: "Drafter GGUF",
+                        help: "Local DSpark / draft GGUF path (or hf:<repo>) passed as --draft.",
+                        kind: SettingKind::Path,
+                        experimental: false,
+                        secret: false,
+                    },
+                    SettingField {
+                        id: "draft_conf",
+                        label: "Draft confidence",
+                        help: "DSpark confidence threshold (0.0-1.0, default 0.5).",
+                        kind: SettingKind::Float {
+                            min: Some(0.0),
+                            max: Some(1.0),
+                            step: 0.05,
+                        },
+                        experimental: false,
+                        secret: false,
+                    },
+                    SettingField {
+                        id: "lora",
+                        label: "LoRA adapter",
+                        help: "PEFT directory, .gguf/.safetensors LoRA path, hf:<repo>, or 'auto' beside model.",
+                        kind: SettingKind::Path,
+                        experimental: false,
+                        secret: false,
+                    },
+                    SettingField {
+                        id: "lora_scale",
+                        label: "LoRA scale",
+                        help: "Adapter weight multiplier (> 0, default 1.0 when unset).",
+                        kind: SettingKind::Float {
+                            min: Some(0.05),
+                            max: Some(4.0),
+                            step: 0.1,
+                        },
                         experimental: false,
                         secret: false,
                     },
@@ -1499,7 +1539,12 @@ impl PresetConfig {
     }
 
     pub fn section(id: &str) -> Option<SettingSection> {
-        Self::sections().into_iter().find(|s| s.id == id)
+        let key = if id.eq_ignore_ascii_case("pictures") {
+            "extras"
+        } else {
+            id
+        };
+        Self::sections().into_iter().find(|s| s.id == key)
     }
 
     pub fn find_field(field_id: &str) -> Option<SettingField> {
@@ -3339,11 +3384,19 @@ mod tests {
         assert_eq!(secs.len(), 9);
         assert_eq!(
             ids,
-            vec!["model", "cards", "folder", "context", "pictures", "parallel", "tuning", "advanced", "access"]
+            vec!["model", "cards", "folder", "context", "extras", "parallel", "tuning", "advanced", "access"]
         );
         assert_eq!(
             titles,
-            vec!["Model", "Cards", "Folder", "Context", "Pictures", "Parallel", "Tuning", "Advanced", "Access"]
+            vec!["Model", "Cards", "Folder", "Context", "Extras", "Parallel", "Tuning", "Advanced", "Access"]
+        );
+        // Backwards-compatible alias for Menu 5 ("pictures" -> "extras").
+        assert_eq!(PresetConfig::section("pictures").unwrap().id, "extras");
+        assert_eq!(PresetConfig::section("extras").unwrap().title, "Extras");
+        let extras_fields: Vec<&str> = secs[4].fields.iter().map(|f| f.id).collect();
+        assert_eq!(
+            extras_fields,
+            vec!["vision", "vision_mmproj", "draft_model", "draft_conf", "lora", "lora_scale"]
         );
         // Family is auto-inferred / kept on PresetConfig, not cluttered into Menu 1 UI.
         assert!(!secs[0].fields.iter().any(|f| f.id == "family"));
