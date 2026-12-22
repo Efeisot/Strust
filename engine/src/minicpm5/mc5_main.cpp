@@ -323,17 +323,31 @@ int main(int argc, char** argv) {
             verify_toks[0] = next_id;
             for (int i = 0; i < k; ++i) verify_toks[1 + i] = draft_toks[i];
 
-            if (!runner.forward_batch(verify_toks.data(), 1 + k, pos, logits_all, true, err)) {
-                std::fprintf(stderr, "\nstrata-minicpm5: verify forward_batch failed: %s\n", err.c_str());
-                return 1;
+            const bool fast_greedy = (sp.temperature <= 0.0f && sp.repeat_penalty == 1.0f);
+            std::vector<int32_t> greedy_ids;
+            if (fast_greedy) {
+                if (!runner.forward_batch_greedy_ids(verify_toks.data(), 1 + k, pos, greedy_ids, err)) {
+                    std::fprintf(stderr, "\nstrata-minicpm5: verify forward_batch_greedy_ids failed: %s\n", err.c_str());
+                    return 1;
+                }
+            } else {
+                if (!runner.forward_batch(verify_toks.data(), 1 + k, pos, logits_all, true, err)) {
+                    std::fprintf(stderr, "\nstrata-minicpm5: verify forward_batch failed: %s\n", err.c_str());
+                    return 1;
+                }
             }
 
             int n_accept = 0;
             int32_t bonus_tok = 0;
             bool stop_now = false;
             for (int i = 0; i <= k; ++i) {
-                std::memcpy(logits_slice.data(), logits_all.data() + (size_t)i * V, (size_t)V * sizeof(float));
-                const int32_t sampled = sample_token(logits_slice, history, sp, rng);
+                int32_t sampled = 0;
+                if (fast_greedy) {
+                    sampled = greedy_ids[static_cast<size_t>(i)];
+                } else {
+                    std::memcpy(logits_slice.data(), logits_all.data() + (size_t)i * V, (size_t)V * sizeof(float));
+                    sampled = sample_token(logits_slice, history, sp, rng);
+                }
                 if (!bench) {
                     std::printf("%s", model.decode_token(sampled).c_str());
                     std::fflush(stdout);

@@ -46,10 +46,10 @@ g++ -std=c++17 -O2 -Iengine/include engine/tests/core/minicpm5_config_test.cpp -
 
 | Quant | Mode | Prefill | Decode |
 | --- | --- | ---: | ---: |
-| `Q4_K_M` (9.12 GB) | Full VRAM (`4320/4320`, `2048` ctx) | **`1,523.6 tok/s`** | **`117.2–121.5 tok/s`** |
-| `Q4_K_M` + **DSpark** | Full VRAM (`--draft-conf 0.5`, exact) | **`769.3 tok/s`** (short) | **`125.3–132.8 tok/s`** |
-| `Q8_0` (15.97 GB) | Hybrid (`4153/4320` GPU, `512` pp) | **`865.3 tok/s`** | **`81.7 tok/s`** |
-| `Q8_0` + **DSpark** | Hybrid (`--draft-conf 0.5`, exact) | `246.5 tok/s` (short) | **`95.2–107.2 tok/s`** |
+| `Q4_K_M` (9.12 GB) | Full VRAM (`4320/4320`, `2048` ctx) | **`3,361.7 tok/s`** | **`117.2–121.5 tok/s`** |
+| `Q4_K_M` + **DSpark** | Full VRAM (`--draft-conf 0.5`, Q8_0 draft, exact) | **`3,361.7 tok/s`** (`2048`) | **`147.9 tok/s`** |
+| `Q8_0` (15.97 GB) | Hybrid (`4153/4320` GPU, `512` pp) | **`1,134.4 tok/s`** | **`81.7 tok/s`** |
+| `Q8_0` + **DSpark** | Hybrid (`3994/4320` GPU, `--draft-conf 0.5`, exact) | **`1,134.4 tok/s`** (`512`) | **`111.8 tok/s`** |
 
 See [docs/MINICPM5.md](docs/MINICPM5.md) for the full benchmark table and parity results.
 

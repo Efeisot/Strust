@@ -1403,7 +1403,12 @@ struct LtGemmEngine {
 
 template <uint32_t QT>
 void launch_matvec_m_typed(const uint8_t* w, int n_rows, int n_cols, const float* X, int M, float* Y, hipStream_t s) {
-    hip_k::matvec_m8_kernel<QT, 4><<<static_cast<unsigned>((n_rows + 3) / 4), 128, 0, s>>>(w, n_rows, n_cols, X, M, Y);
+    const unsigned grid = static_cast<unsigned>((n_rows + 3) / 4);
+    if (M <= 4) {
+        hip_k::matvec_m8_kernel<QT, 4, 4><<<grid, 128, 0, s>>>(w, n_rows, n_cols, X, M, Y);
+    } else {
+        hip_k::matvec_m8_kernel<QT, 4, 8><<<grid, 128, 0, s>>>(w, n_rows, n_cols, X, M, Y);
+    }
 }
 
 void launch_matvec_m(const uint8_t* w, uint32_t type, int n_rows, int n_cols, const float* X, int M, float* Y,
@@ -1424,6 +1429,51 @@ void launch_matvec_m(const uint8_t* w, uint32_t type, int n_rows, int n_cols, co
 #define MC5_MVM(QT) launch_matvec_m_typed<QT>(w, n_rows, n_cols, X, M, Y, s)
     MC5_SWITCH_QT(type, MC5_MVM);
 #undef MC5_MVM
+}
+
+template <uint32_t QT>
+void launch_matvec_qkvg_m_typed(
+    const uint8_t* wq, const uint8_t* wk, const uint8_t* wv, const uint8_t* wg,
+    int qdim, int kvdim, int n_cols, const float* X, int M,
+    float* yq, float* yk, float* yv, float* yg, hipStream_t s) {
+    const int total = (wg ? 2 * qdim : qdim) + 2 * kvdim;
+    const unsigned grid = static_cast<unsigned>((total + 3) / 4);
+    if (M <= 4) {
+        hip_k::matvec_qkvg_m8_kernel<QT, 4, 4><<<grid, 128, 0, s>>>(
+            wq, wk, wv, wg, qdim, kvdim, n_cols, X, M, yq, yk, yv, yg);
+    } else {
+        hip_k::matvec_qkvg_m8_kernel<QT, 4, 8><<<grid, 128, 0, s>>>(
+            wq, wk, wv, wg, qdim, kvdim, n_cols, X, M, yq, yk, yv, yg);
+    }
+}
+
+void launch_matvec_qkvg_m(
+    const uint8_t* wq, const uint8_t* wk, const uint8_t* wv, const uint8_t* wg,
+    uint32_t type, int qdim, int kvdim, int n_cols, const float* X, int M,
+    float* yq, float* yk, float* yv, float* yg, hipStream_t s) {
+#define MC5_QKVG_M(QT) launch_matvec_qkvg_m_typed<QT>(wq, wk, wv, wg, qdim, kvdim, n_cols, X, M, yq, yk, yv, yg, s)
+    MC5_SWITCH_QT(type, MC5_QKVG_M);
+#undef MC5_QKVG_M
+}
+
+template <uint32_t QT>
+void launch_matvec_swiglu_m_typed(
+    const uint8_t* wg, const uint8_t* wu, int n_ff, int n_cols,
+    const float* X, int M, float* Y, hipStream_t s) {
+    const unsigned grid = static_cast<unsigned>((n_ff + 3) / 4);
+    if (M <= 4) {
+        hip_k::matvec_swiglu_m8_kernel<QT, 4, 4><<<grid, 128, 0, s>>>(wg, wu, n_ff, n_cols, X, M, Y);
+    } else {
+        hip_k::matvec_swiglu_m8_kernel<QT, 4, 8><<<grid, 128, 0, s>>>(wg, wu, n_ff, n_cols, X, M, Y);
+    }
+}
+
+void launch_matvec_swiglu_m(
+    const uint8_t* wg, const uint8_t* wu, uint32_t type, int n_ff, int n_cols,
+    const float* X, int M, float* Y, hipStream_t s) {
+#define MC5_SWIGLU_M(QT) launch_matvec_swiglu_m_typed<QT>(wg, wu, n_ff, n_cols, X, M, Y, s)
+    MC5_SWITCH_QT(type, MC5_SWIGLU_M);
+#undef MC5_SWIGLU_M
 }
 
 void launch_gqa_attn(
@@ -1506,6 +1556,7 @@ struct Mc5Runner::HipState {
     hipStream_t stream = nullptr;
     hipblasHandle_t hipblas = nullptr;
     LtGemmEngine lt;
+    bool has_wmma = false;
     hipEvent_t ev_router_done = nullptr;
     DevTensor output_weight;
     float* output_norm = nullptr;
@@ -1621,6 +1672,62 @@ struct Mc5Runner::HipState {
         out.ptr = reinterpret_cast<uint8_t*>(alloc(out.bytes, err));
         if (!out.ptr) return false;
         HIP_CHECK(hipMemcpy(out.ptr, tv.data, out.bytes, hipMemcpyHostToDevice));
+        return true;
+    }
+
+    // On-the-fly BF16/F16/F32 -> Q8_0 quantization for DSpark drafter weights (cuts VRAM & bandwidth ~47%).
+    bool upload_tensor_q8_0(const TensorView& tv, DevTensor& out, std::string& err) {
+        if ((tv.type != GGML_BF16 && tv.type != GGML_F16 && tv.type != GGML_F32) ||
+            (tv.n_cols & 31u) != 0 || tv.n_rows * tv.n_cols < 65536u) {
+            return upload_tensor(tv, out, err);
+        }
+        const size_t n_rows = tv.n_rows;
+        const size_t n_cols = tv.n_cols;
+        const size_t n_blocks_per_row = n_cols >> 5;
+        const size_t dst_rb = n_blocks_per_row * 34u;
+        const size_t src_rb = row_bytes(tv.type, n_cols);
+        std::vector<uint8_t> qbuf(n_rows * dst_rb);
+
+        auto quant_rows = [&](int tid, int nw) {
+            const size_t chunk = (n_rows + static_cast<size_t>(nw) - 1u) / static_cast<size_t>(nw);
+            const size_t r0 = static_cast<size_t>(tid) * chunk;
+            const size_t r1 = std::min(n_rows, r0 + chunk);
+            std::vector<float> tmp(n_cols);
+            for (size_t r = r0; r < r1; ++r) {
+                dequant_row(tv.data + r * src_rb, tv.type, static_cast<int>(n_cols), tmp.data());
+                uint8_t* dr = qbuf.data() + r * dst_rb;
+                for (size_t b = 0; b < n_blocks_per_row; ++b) {
+                    const float* src = tmp.data() + (b << 5);
+                    float amax = 0.0f;
+                    for (int i = 0; i < 32; ++i) {
+                        const float av = std::fabs(src[i]);
+                        if (av > amax) amax = av;
+                    }
+                    const float d = amax / 127.0f;
+                    const float inv_d = (d > 0.0f) ? (1.0f / d) : 0.0f;
+                    uint8_t* blk = dr + b * 34u;
+                    const __half dh = __float2half(d);
+                    std::memcpy(blk, &dh, 2);
+                    int8_t* qs = reinterpret_cast<int8_t*>(blk + 2);
+                    for (int i = 0; i < 32; ++i) {
+                        int q = static_cast<int>(std::lrintf(src[i] * inv_d));
+                        if (q > 127) q = 127;
+                        else if (q < -127) q = -127;
+                        qs[i] = static_cast<int8_t>(q);
+                    }
+                }
+            }
+        };
+        if (pool) pool->parallel_for([&](int tid, int nw) { quant_rows(tid, nw); });
+        else quant_rows(0, 1);
+
+        out.type = GGML_Q8_0;
+        out.n_rows = static_cast<int>(n_rows);
+        out.n_cols = static_cast<int>(n_cols);
+        out.bytes = qbuf.size();
+        out.ptr = reinterpret_cast<uint8_t*>(alloc(out.bytes, err));
+        if (!out.ptr) return false;
+        HIP_CHECK(hipMemcpy(out.ptr, qbuf.data(), out.bytes, hipMemcpyHostToDevice));
         return true;
     }
 
@@ -1761,6 +1868,7 @@ bool Mc5Runner::init(const Mc5Model& model, const RunnerOptions& opts, std::stri
             limiter_.set_limit_percent(stats_.gpu_usage_limit);
 
             hip_ = new HipState();
+            hip_->has_wmma = strata::kernels::hip_unsloth::gcn_has_wmma(prop.gcnArchName);
             HIP_CHECK(hipStreamCreate(&hip_->stream));
             HIP_CHECK(hipEventCreateWithFlags(&hip_->ev_router_done, hipEventDisableTiming));
             HIPBLAS_CHECK(hipblasCreate(&hip_->hipblas));
@@ -2010,7 +2118,7 @@ bool Mc5Runner::init(const Mc5Model& model, const RunnerOptions& opts, std::stri
                 auto& ds = hip_->dspark;
                 const auto& dc = dspark_->cfg;
                 ds.active = true;
-                if (!hip_->upload_tensor(dspark_->fc, ds.fc, err)) return false;
+                if (!hip_->upload_tensor_q8_0(dspark_->fc, ds.fc, err)) return false;
                 ds.enc_norm = reinterpret_cast<float*>(hip_->alloc(dc.n_embd * sizeof(float), err));
                 ds.output_norm = reinterpret_cast<float*>(hip_->alloc(dc.n_embd * sizeof(float), err));
                 if (!ds.enc_norm || !ds.output_norm) return false;
@@ -2019,7 +2127,7 @@ bool Mc5Runner::init(const Mc5Model& model, const RunnerOptions& opts, std::stri
 
                 if (dspark_->markov_w1.data && dspark_->markov_w2.data) {
                     if (!hip_->upload_tensor(dspark_->markov_w1, ds.markov_w1, err)) return false;
-                    if (!hip_->upload_tensor(dspark_->markov_w2, ds.markov_w2, err)) return false;
+                    if (!hip_->upload_tensor_q8_0(dspark_->markov_w2, ds.markov_w2, err)) return false;
                 }
                 if (dc.has_confidence_head && !dspark_->conf_w.empty()) {
                     ds.conf_w = reinterpret_cast<float*>(hip_->alloc(dspark_->conf_w.size() * sizeof(float), err));
@@ -2059,13 +2167,13 @@ bool Mc5Runner::init(const Mc5Model& model, const RunnerOptions& opts, std::stri
                     HIP_CHECK(hipMemcpy(dl.ffn_norm, sl.ffn_norm.data(), dc.n_embd * sizeof(float), hipMemcpyHostToDevice));
                     HIP_CHECK(hipMemcpy(dl.attn_q_norm, sl.attn_q_norm.data(), dc.head_dim * sizeof(float), hipMemcpyHostToDevice));
                     HIP_CHECK(hipMemcpy(dl.attn_k_norm, sl.attn_k_norm.data(), dc.head_dim * sizeof(float), hipMemcpyHostToDevice));
-                    if (!hip_->upload_tensor(sl.attn_q, dl.attn_q, err)) return false;
-                    if (!hip_->upload_tensor(sl.attn_k, dl.attn_k, err)) return false;
-                    if (!hip_->upload_tensor(sl.attn_v, dl.attn_v, err)) return false;
-                    if (!hip_->upload_tensor(sl.attn_output, dl.attn_output, err)) return false;
-                    if (!hip_->upload_tensor(sl.ffn_gate, dl.ffn_gate, err)) return false;
-                    if (!hip_->upload_tensor(sl.ffn_up, dl.ffn_up, err)) return false;
-                    if (!hip_->upload_tensor(sl.ffn_down, dl.ffn_down, err)) return false;
+                    if (!hip_->upload_tensor_q8_0(sl.attn_q, dl.attn_q, err)) return false;
+                    if (!hip_->upload_tensor_q8_0(sl.attn_k, dl.attn_k, err)) return false;
+                    if (!hip_->upload_tensor_q8_0(sl.attn_v, dl.attn_v, err)) return false;
+                    if (!hip_->upload_tensor_q8_0(sl.attn_output, dl.attn_output, err)) return false;
+                    if (!hip_->upload_tensor_q8_0(sl.ffn_gate, dl.ffn_gate, err)) return false;
+                    if (!hip_->upload_tensor_q8_0(sl.ffn_up, dl.ffn_up, err)) return false;
+                    if (!hip_->upload_tensor_q8_0(sl.ffn_down, dl.ffn_down, err)) return false;
                 }
 
                 const int ds_qdim = dc.n_head * dc.head_dim;
@@ -2163,8 +2271,12 @@ bool Mc5Runner::init(const Mc5Model& model, const RunnerOptions& opts, std::stri
             if (stats_.cpu_expert_offload) {
                 hip_->pool = std::make_unique<CpuWorkerPool>(16);
             }
-            // Pre-warm hipblasLt heuristics & load .co kernels so first forward_batch runs at full speed
+            // Pre-warm our own HIP module (.co fatbinary) AND hipblasLt heuristics so first forward_batch runs at full speed
             {
+                hip_k::rms_norm_batch_kernel<<<1, 256, 0, hip_->stream>>>(
+                    hip_->d_x_batch, hip_->output_norm, N, cfg.rms_eps, hip_->d_xn_batch);
+                hip_k::f32_to_f16_kernel<<<1, 256, 0, hip_->stream>>>(
+                    hip_->d_xn_batch, hip_->d_x_f16, static_cast<size_t>(N));
                 const int cc = hip_->chunk_cap;
                 std::string werr;
                 (void)hip_->lt.matmul(hip_->hipblas, HIP_R_16F, HIP_R_16F, HIP_R_32F, QDIM, cc, N,
@@ -2577,12 +2689,26 @@ bool Mc5Runner::forward_token(int32_t token_id, int pos, std::vector<float>& log
 bool Mc5Runner::forward_batch(
     const int32_t* tokens, int n_tok, int start_pos,
     std::vector<float>& logits_out, bool return_all_logits, std::string& err) {
+    return forward_batch_impl(tokens, n_tok, start_pos, &logits_out, nullptr, return_all_logits, err);
+}
+
+bool Mc5Runner::forward_batch_greedy_ids(
+    const int32_t* tokens, int n_tok, int start_pos,
+    std::vector<int32_t>& greedy_ids_out, std::string& err) {
+    return forward_batch_impl(tokens, n_tok, start_pos, nullptr, &greedy_ids_out, true, err);
+}
+
+bool Mc5Runner::forward_batch_impl(
+    const int32_t* tokens, int n_tok, int start_pos,
+    std::vector<float>* logits_out, std::vector<int32_t>* greedy_ids_out,
+    bool return_all_logits, std::string& err) {
     if (!model_) {
         err = "runner not initialized";
         return false;
     }
     if (n_tok <= 0) {
-        logits_out.clear();
+        if (logits_out) logits_out->clear();
+        if (greedy_ids_out) greedy_ids_out->clear();
         return true;
     }
     if (start_pos < 0 || start_pos + n_tok > opts_.max_ctx) {
@@ -2592,8 +2718,8 @@ bool Mc5Runner::forward_batch(
 
 #ifdef MC5_ENABLE_HIP
     if (hip_) {
-        if (n_tok == 1) {
-            if (!forward_token(tokens[0], start_pos, logits_out, err)) return false;
+        if (n_tok == 1 && !greedy_ids_out) {
+            if (!forward_token(tokens[0], start_pos, *logits_out, err)) return false;
             if (!return_all_logits && hip_->dspark.active) {
                 return dspark_update_from_last_forward(1, start_pos, err);
             }
@@ -2613,10 +2739,12 @@ bool Mc5Runner::forward_batch(
         const int max_lr = hip_->max_lora_rank;
         const int n_taps = hip_->dspark.active ? static_cast<int>(dspark_->cfg.target_layer_ids.size()) : 0;
 
-        if (return_all_logits) {
-            logits_out.resize(static_cast<size_t>(n_tok) * cfg.n_vocab);
+        if (greedy_ids_out) {
+            greedy_ids_out->resize(static_cast<size_t>(n_tok));
+        } else if (return_all_logits) {
+            logits_out->resize(static_cast<size_t>(n_tok) * cfg.n_vocab);
         } else {
-            logits_out.resize(cfg.n_vocab);
+            logits_out->resize(cfg.n_vocab);
         }
 
         auto run_dspark_kv_chunk = [&](int c_len, int c_start_pos) -> bool {
@@ -2699,14 +2827,22 @@ bool Mc5Runner::forward_batch(
 
                 // Q, K, V, Gate projections
                 if (is_verify) {
-                    launch_matvec_m(dl.attn_q.ptr, dl.attn_q.type, QDIM, N, hip_->d_xn_batch, c_len, hip_->d_q_batch,
-                                    &hip_->lt, hip_->hipblas, hip_->d_x_f16, s);
-                    launch_matvec_m(dl.attn_k.ptr, dl.attn_k.type, KVDIM, N, hip_->d_xn_batch, c_len, hip_->d_k_batch,
-                                    &hip_->lt, hip_->hipblas, hip_->d_x_f16, s);
-                    launch_matvec_m(dl.attn_v.ptr, dl.attn_v.type, KVDIM, N, hip_->d_xn_batch, c_len, hip_->d_v_batch,
-                                    &hip_->lt, hip_->hipblas, hip_->d_x_f16, s);
-                    launch_matvec_m(dl.attn_gate.ptr, dl.attn_gate.type, QDIM, N, hip_->d_xn_batch, c_len, hip_->d_gate_batch,
-                                    &hip_->lt, hip_->hipblas, hip_->d_x_f16, s);
+                    if (dl.attn_q.type == dl.attn_k.type && dl.attn_q.type == dl.attn_v.type && dl.attn_q.type == dl.attn_gate.type &&
+                        dl.attn_q.type != GGML_BF16 && dl.attn_q.type != GGML_F16) {
+                        launch_matvec_qkvg_m(
+                            dl.attn_q.ptr, dl.attn_k.ptr, dl.attn_v.ptr, dl.attn_gate.ptr,
+                            dl.attn_q.type, QDIM, KVDIM, N, hip_->d_xn_batch, c_len,
+                            hip_->d_q_batch, hip_->d_k_batch, hip_->d_v_batch, hip_->d_gate_batch, s);
+                    } else {
+                        launch_matvec_m(dl.attn_q.ptr, dl.attn_q.type, QDIM, N, hip_->d_xn_batch, c_len, hip_->d_q_batch,
+                                        &hip_->lt, hip_->hipblas, hip_->d_x_f16, s);
+                        launch_matvec_m(dl.attn_k.ptr, dl.attn_k.type, KVDIM, N, hip_->d_xn_batch, c_len, hip_->d_k_batch,
+                                        &hip_->lt, hip_->hipblas, hip_->d_x_f16, s);
+                        launch_matvec_m(dl.attn_v.ptr, dl.attn_v.type, KVDIM, N, hip_->d_xn_batch, c_len, hip_->d_v_batch,
+                                        &hip_->lt, hip_->hipblas, hip_->d_x_f16, s);
+                        launch_matvec_m(dl.attn_gate.ptr, dl.attn_gate.type, QDIM, N, hip_->d_xn_batch, c_len, hip_->d_gate_batch,
+                                        &hip_->lt, hip_->hipblas, hip_->d_x_f16, s);
+                    }
                 } else {
                     hip_k::f32_to_f16_kernel<<<static_cast<unsigned>((static_cast<size_t>(c_len) * N + 1023) / 1024), 256, 0, s>>>(
                         hip_->d_xn_batch, hip_->d_x_f16, static_cast<size_t>(c_len) * N);
@@ -2743,6 +2879,10 @@ bool Mc5Runner::forward_batch(
                         hip_->d_q_batch, hip_->k_cache[l], hip_->v_cache[l], hip_->d_gate_batch,
                         H, HKV, HD, c_len, c_pos, c_pos + c_len, true, attn_scale, hip_->d_attn_out_batch,
                         hip_->d_attn_split_ml, hip_->d_attn_split_o, hip_->attn_max_split, s);
+                } else if (HD == 128 && hip_->has_wmma) {
+                    hip_k::gqa_gated_flash_prefill_wmma128_kernel<<<dim3(static_cast<unsigned>(H), static_cast<unsigned>((c_len + 63) / 64)), 128, 0, s>>>(
+                        hip_->d_q_batch, hip_->k_cache[l], hip_->v_cache[l], hip_->d_gate_batch,
+                        H, HKV, c_len, c_pos, attn_scale, hip_->d_attn_out_batch);
                 } else {
                     hip_k::gqa_gated_flash_prefill_kernel<<<dim3(static_cast<unsigned>(H), static_cast<unsigned>((c_len + 15) / 16)), 128, 0, s>>>(
                         hip_->d_q_batch, hip_->k_cache[l], hip_->v_cache[l], hip_->d_gate_batch,
@@ -2768,7 +2908,13 @@ bool Mc5Runner::forward_batch(
 
                 if (dl.is_dense) {
                     const int FF = cfg.n_ff_dense;
-                    if (is_verify) {
+                    const bool fused_dense = is_verify && dl.ffn_gate.type == dl.ffn_up.type &&
+                                             dl.ffn_gate.type != GGML_BF16 && dl.ffn_gate.type != GGML_F16 &&
+                                             dl.lora_ffn_gate.empty() && dl.lora_ffn_up.empty();
+                    if (fused_dense) {
+                        launch_matvec_swiglu_m(dl.ffn_gate.ptr, dl.ffn_up.ptr, dl.ffn_gate.type, FF, N,
+                                               hip_->d_xn_batch, c_len, hip_->d_ffn_g_batch, s);
+                    } else if (is_verify) {
                         launch_matvec_m(dl.ffn_gate.ptr, dl.ffn_gate.type, FF, N, hip_->d_xn_batch, c_len, hip_->d_ffn_g_batch,
                                         &hip_->lt, hip_->hipblas, hip_->d_x_f16, s);
                         launch_matvec_m(dl.ffn_up.ptr, dl.ffn_up.type, FF, N, hip_->d_xn_batch, c_len, hip_->d_ffn_u_batch,
@@ -2783,12 +2929,14 @@ bool Mc5Runner::forward_batch(
                                               hip_->d_x_f16, c_len, hip_->d_ffn_u_batch, FF,
                                               hip_->d_w_f16, hip_->w_f16_scratch_elems, s, err)) return false;
                     }
-                    if (has_loras) {
-                        apply_lora_gpu(dl.lora_ffn_gate, hip_->d_xn_batch, hip_->d_ffn_g_batch, c_len, hip_->d_lora_h, max_lr * hip_->chunk_cap, s);
-                        apply_lora_gpu(dl.lora_ffn_up, hip_->d_xn_batch, hip_->d_ffn_u_batch, c_len, hip_->d_lora_h, max_lr * hip_->chunk_cap, s);
-                    }
                     const int tot_ff = c_len * FF;
-                    swiglu_mul_kernel<<<(tot_ff + 255) / 256, 256, 0, s>>>(hip_->d_ffn_g_batch, hip_->d_ffn_u_batch, tot_ff);
+                    if (!fused_dense) {
+                        if (has_loras) {
+                            apply_lora_gpu(dl.lora_ffn_gate, hip_->d_xn_batch, hip_->d_ffn_g_batch, c_len, hip_->d_lora_h, max_lr * hip_->chunk_cap, s);
+                            apply_lora_gpu(dl.lora_ffn_up, hip_->d_xn_batch, hip_->d_ffn_u_batch, c_len, hip_->d_lora_h, max_lr * hip_->chunk_cap, s);
+                        }
+                        swiglu_mul_kernel<<<(tot_ff + 255) / 256, 256, 0, s>>>(hip_->d_ffn_g_batch, hip_->d_ffn_u_batch, tot_ff);
+                    }
                     if (is_verify) {
                         launch_matvec_m(dl.ffn_down.ptr, dl.ffn_down.type, N, FF, hip_->d_ffn_g_batch, c_len, hip_->d_ffn_tmp_batch,
                                         &hip_->lt, hip_->hipblas, hip_->d_x_f16, s);
@@ -2926,7 +3074,13 @@ bool Mc5Runner::forward_batch(
                     }
 
                     // Shared expert (batched)
-                    if (is_verify) {
+                    const bool fused_sh = is_verify && dl.ffn_gate_shexp.type == dl.ffn_up_shexp.type &&
+                                          dl.ffn_gate_shexp.type != GGML_BF16 && dl.ffn_gate_shexp.type != GGML_F16 &&
+                                          dl.lora_shexp_gate.empty() && dl.lora_shexp_up.empty();
+                    if (fused_sh) {
+                        launch_matvec_swiglu_m(dl.ffn_gate_shexp.ptr, dl.ffn_up_shexp.ptr, dl.ffn_gate_shexp.type, FS, N,
+                                               hip_->d_xn_batch, c_len, hip_->d_ffn_g_batch, s);
+                    } else if (is_verify) {
                         launch_matvec_m(dl.ffn_gate_shexp.ptr, dl.ffn_gate_shexp.type, FS, N, hip_->d_xn_batch, c_len, hip_->d_ffn_g_batch,
                                         &hip_->lt, hip_->hipblas, hip_->d_x_f16, s);
                         launch_matvec_m(dl.ffn_up_shexp.ptr, dl.ffn_up_shexp.type, FS, N, hip_->d_xn_batch, c_len, hip_->d_ffn_u_batch,
@@ -2941,12 +3095,14 @@ bool Mc5Runner::forward_batch(
                                               hip_->d_x_f16, c_len, hip_->d_ffn_u_batch, FS,
                                               hip_->d_w_f16, hip_->w_f16_scratch_elems, s, err)) return false;
                     }
-                    if (has_loras) {
-                        apply_lora_gpu(dl.lora_shexp_gate, hip_->d_xn_batch, hip_->d_ffn_g_batch, c_len, hip_->d_lora_h, max_lr * hip_->chunk_cap, s);
-                        apply_lora_gpu(dl.lora_shexp_up, hip_->d_xn_batch, hip_->d_ffn_u_batch, c_len, hip_->d_lora_h, max_lr * hip_->chunk_cap, s);
-                    }
                     const int tot_fs = c_len * FS;
-                    swiglu_mul_kernel<<<(tot_fs + 255) / 256, 256, 0, s>>>(hip_->d_ffn_g_batch, hip_->d_ffn_u_batch, tot_fs);
+                    if (!fused_sh) {
+                        if (has_loras) {
+                            apply_lora_gpu(dl.lora_shexp_gate, hip_->d_xn_batch, hip_->d_ffn_g_batch, c_len, hip_->d_lora_h, max_lr * hip_->chunk_cap, s);
+                            apply_lora_gpu(dl.lora_shexp_up, hip_->d_xn_batch, hip_->d_ffn_u_batch, c_len, hip_->d_lora_h, max_lr * hip_->chunk_cap, s);
+                        }
+                        swiglu_mul_kernel<<<(tot_fs + 255) / 256, 256, 0, s>>>(hip_->d_ffn_g_batch, hip_->d_ffn_u_batch, tot_fs);
+                    }
                     if (is_verify) {
                         launch_matvec_m(dl.ffn_down_shexp.ptr, dl.ffn_down_shexp.type, N, FS, hip_->d_ffn_g_batch, c_len, hip_->d_ffn_tmp_batch,
                                         &hip_->lt, hip_->hipblas, hip_->d_x_f16, s);
@@ -2961,8 +3117,9 @@ bool Mc5Runner::forward_batch(
                         apply_lora_gpu(dl.lora_shexp_down, hip_->d_ffn_g_batch, hip_->d_ffn_tmp_batch, c_len, hip_->d_lora_h, max_lr * hip_->chunk_cap, s);
                     }
 
+                    const int blocks_comb = ((N & 3) == 0) ? (((N >> 2) + 255) / 256) : blocks_n;
                     if (dl.all_experts_on_gpu) {
-                        hip_k::moe_combine_add_batch_kernel<false><<<dim3(static_cast<unsigned>(blocks_n), static_cast<unsigned>(c_len)), 256, 0, s>>>(
+                        hip_k::moe_combine_add_batch_kernel<false><<<dim3(static_cast<unsigned>(blocks_comb), static_cast<unsigned>(c_len)), 256, 0, s>>>(
                             hip_->d_x_batch, hip_->d_moe_parts_batch, hip_->d_top_ids_batch, hip_->d_top_w_batch,
                             dl.d_exp_down_ptrs, hip_->d_ffn_tmp_batch, nullptr, c_len, N, cfg.top_k);
                     } else {
@@ -3025,7 +3182,7 @@ bool Mc5Runner::forward_batch(
                             d_cold_ptr = hip_->d_cold_tmp_batch;
                         }
 
-                        hip_k::moe_combine_add_batch_kernel<true><<<dim3(static_cast<unsigned>(blocks_n), static_cast<unsigned>(c_len)), 256, 0, s>>>(
+                        hip_k::moe_combine_add_batch_kernel<true><<<dim3(static_cast<unsigned>(blocks_comb), static_cast<unsigned>(c_len)), 256, 0, s>>>(
                             hip_->d_x_batch, hip_->d_moe_parts_batch, hip_->d_top_ids_batch, hip_->d_top_w_batch,
                             dl.d_exp_down_ptrs, hip_->d_ffn_tmp_batch, d_cold_ptr, c_len, N, cfg.top_k);
                     }
@@ -3067,12 +3224,29 @@ bool Mc5Runner::forward_batch(
                     if (has_loras) {
                         apply_lora_gpu(hip_->lora_output, x_sub, hip_->d_logits_batch, sub_m, hip_->d_lora_h, max_lr * hip_->chunk_cap, s);
                     }
-                    const size_t copy_floats = static_cast<size_t>(sub_m) * cfg.n_vocab;
-                    HIP_CHECK(hipMemcpyAsync(hip_->h_logits_batch_pinned, hip_->d_logits_batch,
-                                             copy_floats * sizeof(float), hipMemcpyDeviceToHost, s));
-                    HIP_CHECK(hipStreamSynchronize(s));
-                    std::memcpy(logits_out.data() + static_cast<size_t>(offset + t0) * cfg.n_vocab,
-                                hip_->h_logits_batch_pinned, copy_floats * sizeof(float));
+                    if (greedy_ids_out) {
+                        for (int b = 0; b < sub_m; ++b) {
+                            hip_k::argmax_add_two_stage1_kernel<<<128, 256, 0, s>>>(
+                                hip_->d_logits_batch + static_cast<size_t>(b) * cfg.n_vocab, nullptr, cfg.n_vocab,
+                                hip_->d_attn_split_ml, reinterpret_cast<int32_t*>(hip_->d_attn_split_o));
+                            hip_k::argmax_add_two_stage2_kernel<<<1, 128, 0, s>>>(
+                                hip_->d_attn_split_ml, reinterpret_cast<int32_t*>(hip_->d_attn_split_o), 128,
+                                hip_->d_m8_uniq_exp + b);
+                        }
+                        HIP_CHECK(hipMemcpyAsync(hip_->h_top_ids_batch_pinned, hip_->d_m8_uniq_exp,
+                                                 static_cast<size_t>(sub_m) * sizeof(int32_t), hipMemcpyDeviceToHost, s));
+                        HIP_CHECK(hipStreamSynchronize(s));
+                        for (int b = 0; b < sub_m; ++b) {
+                            (*greedy_ids_out)[static_cast<size_t>(offset + t0 + b)] = hip_->h_top_ids_batch_pinned[b];
+                        }
+                    } else {
+                        const size_t copy_floats = static_cast<size_t>(sub_m) * cfg.n_vocab;
+                        HIP_CHECK(hipMemcpyAsync(hip_->h_logits_batch_pinned, hip_->d_logits_batch,
+                                                 copy_floats * sizeof(float), hipMemcpyDeviceToHost, s));
+                        HIP_CHECK(hipStreamSynchronize(s));
+                        std::memcpy(logits_out->data() + static_cast<size_t>(offset + t0) * cfg.n_vocab,
+                                    hip_->h_logits_batch_pinned, copy_floats * sizeof(float));
+                    }
                 }
             } else if (offset + c_len == n_tok) {
                 // Prompt prefill only needs logits for the last token!
@@ -3085,7 +3259,7 @@ bool Mc5Runner::forward_batch(
                 HIP_CHECK(hipMemcpyAsync(hip_->h_logits_pinned, hip_->d_logits,
                                          cfg.n_vocab * sizeof(float), hipMemcpyDeviceToHost, s));
                 HIP_CHECK(hipStreamSynchronize(s));
-                std::memcpy(logits_out.data(), hip_->h_logits_pinned, cfg.n_vocab * sizeof(float));
+                std::memcpy(logits_out->data(), hip_->h_logits_pinned, cfg.n_vocab * sizeof(float));
             }
         }
 
@@ -3096,7 +3270,8 @@ bool Mc5Runner::forward_batch(
 
     // CPU reference fallback
     std::vector<float> tmp_logits;
-    if (return_all_logits) logits_out.resize(static_cast<size_t>(n_tok) * model_->cfg.n_vocab);
+    if (greedy_ids_out) greedy_ids_out->resize(static_cast<size_t>(n_tok));
+    else if (return_all_logits) logits_out->resize(static_cast<size_t>(n_tok) * model_->cfg.n_vocab);
     cpu_last_taps_.clear();
     std::vector<float> row_taps;
     for (int i = 0; i < n_tok; ++i) {
@@ -3106,12 +3281,19 @@ bool Mc5Runner::forward_batch(
             dspark_ ? &dspark_->cfg.target_layer_ids : nullptr,
             dspark_ ? &row_taps : nullptr);
         if (dspark_) cpu_last_taps_.insert(cpu_last_taps_.end(), row_taps.begin(), row_taps.end());
-        if (return_all_logits) {
-            std::memcpy(logits_out.data() + static_cast<size_t>(i) * model_->cfg.n_vocab,
+        if (greedy_ids_out) {
+            int32_t best_i = 0;
+            float best_v = -1e38f;
+            for (int v = 0; v < model_->cfg.n_vocab; ++v) {
+                if (tmp_logits[v] > best_v) { best_v = tmp_logits[v]; best_i = v; }
+            }
+            (*greedy_ids_out)[static_cast<size_t>(i)] = best_i;
+        } else if (return_all_logits) {
+            std::memcpy(logits_out->data() + static_cast<size_t>(i) * model_->cfg.n_vocab,
                         tmp_logits.data(), tmp_logits.size() * sizeof(float));
         }
     }
-    if (!return_all_logits) logits_out = std::move(tmp_logits);
+    if (!return_all_logits && logits_out) *logits_out = std::move(tmp_logits);
     if (dspark_ && !return_all_logits) {
         return dspark_update_from_last_forward(n_tok, start_pos, err);
     }
@@ -3249,12 +3431,20 @@ bool Mc5Runner::dspark_draft(
             const auto& dl = ds.layers[l];
             hip_k::rms_norm_batch_kernel<<<static_cast<unsigned>(B), 256, 0, s>>>(
                 ds.d_x, dl.attn_norm, ds_N, dc.rms_eps, ds.d_xn);
-            launch_matvec_m(dl.attn_q.ptr, dl.attn_q.type, ds_QDIM, ds_N, ds.d_xn, B, ds.d_q,
-                            &hip_->lt, hip_->hipblas, hip_->d_x_f16, s);
-            launch_matvec_m(dl.attn_k.ptr, dl.attn_k.type, ds_KVDIM, ds_N, ds.d_xn, B, ds.d_k,
-                            &hip_->lt, hip_->hipblas, hip_->d_x_f16, s);
-            launch_matvec_m(dl.attn_v.ptr, dl.attn_v.type, ds_KVDIM, ds_N, ds.d_xn, B, ds.d_v,
-                            &hip_->lt, hip_->hipblas, hip_->d_x_f16, s);
+            if (dl.attn_q.type == dl.attn_k.type && dl.attn_q.type == dl.attn_v.type &&
+                dl.attn_q.type != GGML_BF16 && dl.attn_q.type != GGML_F16) {
+                launch_matvec_qkvg_m(
+                    dl.attn_q.ptr, dl.attn_k.ptr, dl.attn_v.ptr, nullptr,
+                    dl.attn_q.type, ds_QDIM, ds_KVDIM, ds_N, ds.d_xn, B,
+                    ds.d_q, ds.d_k, ds.d_v, nullptr, s);
+            } else {
+                launch_matvec_m(dl.attn_q.ptr, dl.attn_q.type, ds_QDIM, ds_N, ds.d_xn, B, ds.d_q,
+                                &hip_->lt, hip_->hipblas, hip_->d_x_f16, s);
+                launch_matvec_m(dl.attn_k.ptr, dl.attn_k.type, ds_KVDIM, ds_N, ds.d_xn, B, ds.d_k,
+                                &hip_->lt, hip_->hipblas, hip_->d_x_f16, s);
+                launch_matvec_m(dl.attn_v.ptr, dl.attn_v.type, ds_KVDIM, ds_N, ds.d_xn, B, ds.d_v,
+                                &hip_->lt, hip_->hipblas, hip_->d_x_f16, s);
+            }
             hip_k::head_rms_norm_batch_kernel<<<dim3(static_cast<unsigned>(ds_H), static_cast<unsigned>(B)), 128, 0, s>>>(
                 ds.d_q, dl.attn_q_norm, ds_H, ds_HD, dc.rms_eps);
             hip_k::head_rms_norm_batch_kernel<<<dim3(static_cast<unsigned>(ds_HKV), static_cast<unsigned>(B)), 128, 0, s>>>(
@@ -3270,11 +3460,16 @@ bool Mc5Runner::dspark_draft(
                             &hip_->lt, hip_->hipblas, hip_->d_x_f16, s);
             hip_k::residual_rmsnorm_batch_kernel<<<static_cast<unsigned>(B), 256, 0, s>>>(
                 ds.d_x, ds.d_proj, dl.ffn_norm, ds_N, dc.rms_eps, ds.d_xn);
-            launch_matvec_m(dl.ffn_gate.ptr, dl.ffn_gate.type, ds_FF, ds_N, ds.d_xn, B, ds.d_g,
-                            &hip_->lt, hip_->hipblas, hip_->d_x_f16, s);
-            launch_matvec_m(dl.ffn_up.ptr, dl.ffn_up.type, ds_FF, ds_N, ds.d_xn, B, ds.d_u,
-                            &hip_->lt, hip_->hipblas, hip_->d_x_f16, s);
-            swiglu_mul_kernel<<<(B * ds_FF + 255) / 256, 256, 0, s>>>(ds.d_g, ds.d_u, B * ds_FF);
+            if (dl.ffn_gate.type == dl.ffn_up.type && dl.ffn_gate.type != GGML_BF16 && dl.ffn_gate.type != GGML_F16) {
+                launch_matvec_swiglu_m(dl.ffn_gate.ptr, dl.ffn_up.ptr, dl.ffn_gate.type, ds_FF, ds_N,
+                                       ds.d_xn, B, ds.d_g, s);
+            } else {
+                launch_matvec_m(dl.ffn_gate.ptr, dl.ffn_gate.type, ds_FF, ds_N, ds.d_xn, B, ds.d_g,
+                                &hip_->lt, hip_->hipblas, hip_->d_x_f16, s);
+                launch_matvec_m(dl.ffn_up.ptr, dl.ffn_up.type, ds_FF, ds_N, ds.d_xn, B, ds.d_u,
+                                &hip_->lt, hip_->hipblas, hip_->d_x_f16, s);
+                swiglu_mul_kernel<<<(B * ds_FF + 255) / 256, 256, 0, s>>>(ds.d_g, ds.d_u, B * ds_FF);
+            }
             launch_matvec_m(dl.ffn_down.ptr, dl.ffn_down.type, ds_N, ds_FF, ds.d_g, B, ds.d_proj,
                             &hip_->lt, hip_->hipblas, hip_->d_x_f16, s);
             hip_k::add_vecs_kernel<<<(B * ds_N + 255) / 256, 256, 0, s>>>(ds.d_x, ds.d_proj, B * ds_N);

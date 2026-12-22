@@ -74,6 +74,8 @@ public:
     bool forward_token(int32_t token_id, int pos, std::vector<float>& logits, std::string& err);
     bool forward_batch(const int32_t* tokens, int n_tok, int start_pos,
                        std::vector<float>& logits_out, bool return_all_logits, std::string& err);
+    bool forward_batch_greedy_ids(const int32_t* tokens, int n_tok, int start_pos,
+                                  std::vector<int32_t>& greedy_ids_out, std::string& err);
 
     // DSpark speculative drafter interface (safe no-op / returns false when no drafter attached)
     bool dspark_available() const noexcept { return dspark_ != nullptr; }
@@ -101,6 +103,10 @@ private:
 
     struct HipState;
     HipState* hip_ = nullptr;
+
+    bool forward_batch_impl(const int32_t* tokens, int n_tok, int start_pos,
+                            std::vector<float>* logits_out, std::vector<int32_t>* greedy_ids_out,
+                            bool return_all_logits, std::string& err);
 };
 
 }  // namespace strata::mc5
