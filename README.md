@@ -53,6 +53,16 @@ g++ -std=c++17 -O2 -Iengine/include engine/tests/core/minicpm5_config_test.cpp -
 
 See [docs/MINICPM5.md](docs/MINICPM5.md) for the full benchmark table and parity results.
 
+## Screenshots
+
+| Native Rust 9-Menu Launcher (`strust launch`) | 7-Tab Live GPU & Throughput Monitor |
+| :---: | :---: |
+| ![9-Menu Launcher](docs/screenshots/tui-launcher-9menus.jpg) | ![Live Monitor Overview](docs/screenshots/tui-monitor-overview.jpg) |
+
+| Live Engine Logs, Activity & QR Pairing | Android Material 3 Expressive Client |
+| :---: | :---: |
+| ![Monitor Logs & QR](docs/screenshots/tui-monitor-logs.jpg) | <img src="docs/screenshots/mobile-chat.jpg" width="260" alt="Strust Mobile Chat" /> |
+
 ## Syncing with `Efeisot/Strata`
 
 ```bash
