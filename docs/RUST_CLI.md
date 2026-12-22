@@ -1,64 +1,58 @@
 # The Rust command line
 
-The `strata` command has a native Rust front end under `terminal/crates/strata-cli`. It is the
-entry point the launchers now prefer when a build is present. The Python CLI is still the
-reference implementation and the **exact fallback** for every command that has not been ported yet,
-so the feature set does not shrink while the migration is in progress.
+The `strust` command (also installed as the `strata` binary alias) is a 100% Python-free native
+Rust CLI under `Strust/cli`. All core user commands—interactive launcher, streaming chat, server
+serving, model discovery, downloads, telemetry status, live monitor, and activity logs—run
+natively with zero Python dependency.
 
 ## What is native today
 
 | Command | Status |
 | --- | --- |
-| `strata --version` | Native: the line names the Rust front end. |
-| `strata --native-status` | Native: what is ported, the application folder and the interpreter the fallback uses. |
-| `strata hub list` | Native: Hugging Face search by organisation, tag, search text or GGUF, with `--json`. |
-| `strata hub files REPO` | Native: the files of a repository with size and SHA-256. |
-| `strata hub download REPO` | Native: resumable, size- and SHA-256-checked download of model or adapter files; `--merged` leaves LoRA adapter files out so a merged harness-adapter GGUF can be picked with `--file`. |
-| `strata hub use PATH` | Native entry: starts the existing launch path with `--model-path PATH`. |
-| `strata downloads [list\|get\|loras]` | Native in Strust: curated catalog of models, drafters, and harness LoRA adapters (`--category`, `--family`, `--local`, `--json`), local `models/` + `$STRATA_HUB_DIR` inventory (including PEFT `adapter_config.json` metadata), and `get <id-or-repo>` delegating to `hub download` with SHA-256 verification. |
-| `strata complete --shell bash\|zsh\|fish` | Native: generated from the checked-in CLI grammar (`grammar.json`). |
-| `strata install [setup.py options]` | Native in a source checkout: the setup arguments and environment are handed to `setup.py`; bundle layouts, help and Windows use the Python path. |
-| `strata connection list\|show\|create\|set` | Native on POSIX: reads and edits owner-only connection records with the same validation, bytes and revision as Python. |
-| `strata config show` | Native on POSIX: resolves URL, connection, credential reference, timeout and their origins as Python does. |
-| `strata topo` | Native when `--exe`, `$STRATA_TOPO_EXE` or a source checkout names `strata-topo`: same probe arguments, timeout, crash-quiet environment, output and error codes as Python. Choosing an installed engine component by hardware uses the Python resolver until that part is ported. |
-| `strata status --json` | Native for a `/v1/telemetry` server with an explicit URL/connection or `STRATA_URL`/`STRATA_CONNECTION`: same request, bearer token, 2 MiB limit, error codes and field-by-field sanitized snapshot as Python. Human status, the running-launch lookup and older servers without `/v1/telemetry` keep the Python path. |
-| `strata monitor --once --output json` | Native when JSON output is requested and the address is explicit or in the environment: the same one-shot snapshot as status, with the interval/requests checks and the JSON-requires-`--once` error. Human output, the interactive monitor and the running-launch lookup keep the Python path. |
-| `strata logs --output json` (one-shot) | Native for the same server shape: same activity feed and JSON/human-rule errors. `--follow`, JSONL streaming, the human formatter and the running-launch lookup keep the Python path. |
-| `strata models list --served --output json` | Native for the same server shape, including the `--install-dir` refusal and the empty-model row rule. Local installed-model listing and human output keep the Python path. |
-| `strata connect` (no harness) | Native: the app/harness table in its human and `--output json` forms. A named harness, `--check`, `--write` and the connection flags keep the Python path. |
-| `strata presets list\|show` | Native: reads the saved tuning presets, filters by model, and prints the same summaries, notices and JSON as Python. |
-| `strata presets apply\|rename\|delete\|undo\|export` | Native on POSIX: the same preset edits, history, atomic files and JSON/human messages as Python; the remaining presets subcommands keep the Python path. |
-| `strata serve --model PATH [--model-path PATH] [--qr]` | Native in Strust: launches `engines/strata-minicpm5` with `--vram-mib` / `--vram-reserve-mib` / `--gpu-usage-limit`, repeatable `--lora PATH[:SCALE]` (or `--lora auto`), drafter flags (`--draft`/`--draft-model`, `--draft-window`, `--draft-conf`), optional `--api-key`, UDP LAN discovery beacon (`45678`/`45679`), and optional terminal `--qr` pairing. |
-| `strata families [NAME] [--json]` | Native in Strust: prints model family metadata (`minicpm5`, `glimmer`, `qwen4`, `nemochonk`). |
-| `strata estimate [--family NAME \| --preset NAME]` | Native in Strust: estimates single- and multi-user decode throughput using hardware or model-family presets. |
-| `strata update --check [--feed URL_OR_PATH]` | Native read-only feed check comparing installed `0.2.38` / `0.1.90` versions against `strata-feed.json`. |
+| `strust` / `strust launch [MODEL]` | Native: interactive TUI launcher that discovers local GGUF models, DSpark drafters, and LoRA adapters, plus non-interactive quick launch (`--quick`/`--auto`, `--model`, `--draft`, `--lora`, `--qr`/`--no-qr`, `--dry-run`). |
+| `strust chat [OPTIONS]` | Native: streaming SSE terminal chat client for any OpenAI / Strust server (`--url`, `--model`, `--api-key`, `--system`, `--temp`, `--max-tokens`, `--prompt`). |
+| `strust --version` / `-V` | Native: prints `strust / strata <version> (build <build>; native rust)`. |
+| `strust --help` / `-h` / `help` | Native: prints complete CLI usage and command overview. |
+| `strust --native-status` | Native: lists native commands, optional app folder, and optional Python interpreter. |
+| `strust status [--url URL] [--json]` | Native: defaults to `http://127.0.0.1:8080` when no URL/connection/env is set; renders a clean ANSI table (status, model ID, vision support, GPU VRAM/experts, throughput, slots, RAM, totals) or sanitized v1 JSON (`--json`). Falls back to `/v1/models` if `/v1/telemetry` returns 404. |
+| `strust models [list] [--served\|--installed] [--json]` | Native: lists local installed GGUF/LoRA inventory by default (`--installed` / `--install-dir`), or queries the served model with `--served` from `/v1/telemetry` (with `/v1/models` fallback for human output). |
+| `strust monitor [--url URL] [--once] [--interval S] [--json]` | Native: defaults to `http://127.0.0.1:8080`; live-refreshing 1s ANSI monitor (exits cleanly on Ctrl-C), single snapshot with `--once`, or v1 JSON snapshot with `--once --json`. |
+| `strust logs [--url URL] [--follow] [--interval S] [--json]` | Native: defaults to `http://127.0.0.1:8080`; renders recent activity/events from `/v1/activity` (with `/v1/telemetry` fallback), supports `--follow` polling (human or `--output jsonl`), and one-shot `--json`. |
+| `strust hub list\|files\|download\|use` | Native: Hugging Face browser and resumable, size- and SHA-256-checked downloader. |
+| `strust downloads [list\|get\|loras]` | Native: curated catalog of models, drafters, and harness LoRA adapters (`--category`, `--family`, `--local`, `--json`), local `models/` + `$STRATA_HUB_DIR` inventory (including PEFT `adapter_config.json` metadata), and `get <id-or-repo>` delegating to `hub download` with SHA-256 verification. |
+| `strust serve --model PATH [--model-path PATH] [--qr]` | Native: launches `engines/strata-minicpm5` with `--vram-mib` / `--vram-reserve-mib` / `--gpu-usage-limit`, repeatable `--lora PATH[:SCALE]` (or `--lora auto`), drafter flags (`--draft`/`--draft-model`, `--draft-window`, `--draft-conf`), optional `--api-key`, UDP LAN discovery beacon (`45678`/`45679`), and optional terminal `--qr` pairing. |
+| `strust connect [qr\|list]` / `strust qr` | Native: mobile QR pairing and app/harness table in human and `--output json` forms. |
+| `strust families [NAME] [--json]` | Native: prints model family metadata (`minicpm5`, `glimmer`, `qwen4`, `nemochonk`). |
+| `strust estimate [--family NAME \| --preset NAME]` | Native: estimates single- and multi-user decode throughput using hardware or model-family presets. |
+| `strust update --check [--feed URL_OR_PATH]` | Native: read-only feed check comparing installed versions against `strata-feed.json`. |
+| `strust connection list\|show\|create\|set` | Native on POSIX: reads and edits owner-only connection records with validation and revisioning. |
+| `strust config show` | Native on POSIX: resolves URL, connection, credential reference, timeout and their origins. |
+| `strust presets list\|show\|apply\|rename\|delete\|undo\|export` | Native on POSIX: reads and edits saved tuning presets with history and atomic writes. |
+| `strust complete --shell bash\|zsh\|fish` | Native: generated from the checked-in CLI grammar (`grammar.json`). |
+| `strust install [setup.py options]` | Native in a source checkout: passes setup arguments to `setup.py`. |
+| `strust topo` | Native when `--exe`, `$STRATA_TOPO_EXE`, or a source checkout provides `strata-topo`. |
 
-Every other command (launch, connect, monitor, doctor, bench, background `downloads add|pause|resume|cancel|clear`, ...) is
-handed to `terminal/strata.py` with exactly the same arguments, environment and working directory.
-The new `hub` command has a Python reference implementation in `strata_cli/hub.py` as well, so a
-checkout whose native binary has not been built still lists and downloads from Hugging Face; the
-native path is used once it exists. Set `STRATA_CLI_TRACE=1` to see which path ran;
-`STRATA_CLI_PYTHON=off` makes a non-native command fail instead of falling back, which is how a
-test proves a command is native. Set `STRATA_PYTHON_CLI=1` to start the Python entry point from the
-launcher.
+Set `STRATA_CLI_TRACE=1` to see whether an optional Python fallback path was invoked;
+`STRATA_CLI_PYTHON=off` refuses any Python fallback. When `strata.py` is absent (standalone
+Strust installation), all core commands above continue to work with zero Python dependency.
 
 ## Build and run
 
 ```sh
-cd terminal/crates/strata-cli
+cd Strust/cli
 cargo build --release
-./target/release/strata --version
-./target/release/strata --native-status
-./target/release/strata hub list --org openbmb --gguf
+./target/release/strust --version
+./target/release/strust --native-status
+./target/release/strust launch --quick --dry-run
+./target/release/strust models
+./target/release/strust status
+./target/release/strust monitor --once
+./target/release/strust logs
+./target/release/strust chat
 ```
 
-The launcher (`terminal/bin/strata`, `strata.cmd`, `strata-direct.ps1`) prefers, in this order:
-`$STRATA_RUST_CLI_BIN`, `bin/strata-native(.exe)`, `bin/strata-native(.exe)` under the root, then
-`crates/strata-cli/target/release/strata(.exe)` and the debug build in a source checkout. A release
-archive should build the crate and place the binary as `bin/strata-native`; `cargo build --release`
-followed by `terminal/crates/strata-cli/build.sh` does exactly that, and `package_terminal.py`
-includes the file when it is there. The launcher then uses it with no environment change.
-`bin/strata-native` is the long-term replacement for the shell and script launchers.
+Both `target/release/strust` and `target/release/strata` are built from the same crate and can be
+installed to `~/.local/bin/strust` and `~/.local/bin/strata`.
 
 ## Browse models and harness adapters
 
@@ -121,9 +115,9 @@ when a native binary is built, checks that its three scripts are byte-identical 
 
 ## Remaining work
 
-The interactive part (`launch`, the monitor TUI, `connect`) and the remaining queue/admin commands
-(`doctor`, `status`, `models`, `scan`, background `downloads` queue actions) are not fully ported yet. Their logic is in
-`strata_cli` and `strata_control`; porting them is the next milestone and does not need a change
-to the Python server or the engine. The Python source stays in the archive until the last command
-is ported; the launcher prefers the native binary at every step, so a ported command is used even
-when the fallback is still present for the others.
+All core Strust CLI commands (`launch`, `serve`, `chat`, `downloads`, `models`, `status`,
+`monitor`, `logs`, `hub`, `families`, `estimate`, `qr`, `connect`, `connection`, `config`,
+`presets`, `update --check`, `complete`, `install`, `topo`) are native Rust and run with zero
+Python dependency when `strata.py` is absent. Optional legacy commands not used by standalone
+Strust (e.g. background `downloads add|pause|resume|cancel|clear`) only fall back if
+`strata.py` is present and `STRATA_CLI_PYTHON` is not `off`.

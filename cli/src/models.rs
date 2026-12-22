@@ -1,15 +1,13 @@
-//! `strata models list --served --output json`: the model the current server instance reports.
-//!
-//! The machine one-shot uses the same resolved connection, `/v1/telemetry` request and sanitizer as `status --json`.
-//! Local installed-model listing, human output and older servers without `/v1/telemetry` keep the Python path.
+//! `strust models`: list local installed models/LoRAs or the currently served model.
 
 use std::ffi::OsString;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use serde_json::{json, Value};
 
-use crate::client::{snapshot, SnapshotError};
-use crate::connection::{resolve_config, ConnError};
+use crate::client::{fetch_json, resolve_target, snapshot, use_color, SnapshotError};
+use crate::downloads;
 
 struct Options {
     served: bool,
@@ -20,9 +18,30 @@ struct Options {
     timeout: Option<f64>,
     output: String,
     json: bool,
+    help: bool,
 }
 
-fn parse(args: &[&str]) -> Option<Options> {
+fn print_help() {
+    println!(
+        "strust models — list local installed models or the currently served model\n\n\
+         USAGE:\n\
+           strust models [list] [OPTIONS]\n\n\
+         OPTIONS:\n\
+           --served                Query the running server (/v1/telemetry or /v1/models)\n\
+           --installed             List local models and LoRAs (default)\n\
+           --install-dir DIR       Scan a specific local directory (with --installed)\n\
+           --url URL               Server base URL (default: $STRATA_URL or http://127.0.0.1:8080)\n\
+           --connection NAME       Saved connection name (or $STRATA_CONNECTION)\n\
+           --credential-env VAR    Environment variable holding the Bearer token\n\
+           --timeout SECONDS       Request timeout in seconds (0 < t <= 30)\n\
+           --output human|json     Output format (default: human)\n\
+           --json                  Shorthand for --output json\n\
+           --quiet                 Accepted for compatibility\n\
+           -h, --help              Show this help"
+    );
+}
+
+fn parse(args: &[&str]) -> Result<Options, String> {
     let mut served = false;
     let mut installed = false;
     let mut install_dir = None::<String>;
@@ -32,6 +51,7 @@ fn parse(args: &[&str]) -> Option<Options> {
     let mut timeout = None::<f64>;
     let mut output = "human".to_string();
     let mut json_flag = false;
+    let mut help = false;
     let mut i = 0;
     while i < args.len() {
         match args[i] {
@@ -44,27 +64,46 @@ fn parse(args: &[&str]) -> Option<Options> {
                 i += 1;
             }
             "--install-dir" => {
-                install_dir = Some(args.get(i + 1)?.to_string());
+                install_dir = Some(
+                    args.get(i + 1)
+                        .ok_or("--install-dir requires a path")?
+                        .to_string(),
+                );
                 i += 2;
             }
             "--url" => {
-                url = Some(args.get(i + 1)?.to_string());
+                url = Some(args.get(i + 1).ok_or("--url requires a value")?.to_string());
                 i += 2;
             }
             "--connection" => {
-                connection = Some(args.get(i + 1)?.to_string());
+                connection = Some(
+                    args.get(i + 1)
+                        .ok_or("--connection requires a value")?
+                        .to_string(),
+                );
                 i += 2;
             }
             "--credential-env" => {
-                credential_env = Some(args.get(i + 1)?.to_string());
+                credential_env = Some(
+                    args.get(i + 1)
+                        .ok_or("--credential-env requires a value")?
+                        .to_string(),
+                );
                 i += 2;
             }
             "--timeout" => {
-                timeout = Some(args.get(i + 1)?.parse::<f64>().ok()?);
+                let raw = args.get(i + 1).ok_or("--timeout requires a value")?;
+                timeout = Some(
+                    raw.parse::<f64>()
+                        .map_err(|_| format!("invalid --timeout: {raw}"))?,
+                );
                 i += 2;
             }
             "--output" => {
-                output = args.get(i + 1)?.to_string();
+                output = args
+                    .get(i + 1)
+                    .ok_or("--output requires a value")?
+                    .to_string();
                 i += 2;
             }
             "--json" => {
@@ -74,14 +113,22 @@ fn parse(args: &[&str]) -> Option<Options> {
             "--quiet" => {
                 i += 1;
             }
-            "-h" | "--help" => return None,
-            _ => return None,
+            "-h" | "--help" => {
+                help = true;
+                i += 1;
+            }
+            other => return Err(format!("unknown option for models: {other}")),
         }
     }
-    if !matches!(output.as_str(), "human" | "json") || (served && installed) {
-        return None;
+    if !help && !matches!(output.as_str(), "human" | "json") {
+        return Err(format!(
+            "invalid --output '{output}' (expected human or json)"
+        ));
     }
-    Some(Options {
+    if served && installed {
+        return Err("choose --served or --installed, not both".to_string());
+    }
+    Ok(Options {
         served,
         install_dir,
         url,
@@ -90,6 +137,7 @@ fn parse(args: &[&str]) -> Option<Options> {
         timeout,
         output,
         json: json_flag,
+        help,
     })
 }
 
@@ -100,7 +148,7 @@ fn print_failure(machine: bool, message: String, code: u8) -> ExitCode {
             json!({"schema_version": 1, "ok": false, "error": {"code": code, "message": message}})
         );
     } else {
-        eprintln!("strata: {message}");
+        eprintln!("strust: {message}");
     }
     ExitCode::from(code)
 }
@@ -145,19 +193,226 @@ pub fn served_models_payload(root: &str, prefix: &str, snapshot: &Value) -> Valu
     })
 }
 
+fn fmt_size(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 * 1024 {
+        format!("{:.2} GiB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    } else if bytes >= 1024 * 1024 {
+        format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KiB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn render_served_table(server: &str, rows: &[Value], color: bool) -> String {
+    let mut lines = Vec::new();
+    let rule = "──────────────────────────────────────────────────────────────────";
+    if color {
+        lines.push(format!(
+            "\x1b[1;36mServed Models\x1b[0m  \x1b[2m({server})\x1b[0m"
+        ));
+        lines.push(format!("\x1b[2m{rule}\x1b[0m"));
+        lines.push(format!(
+            "  \x1b[1;34m{:<30} {:<8} {:<8} {:<8} {}\x1b[0m",
+            "MODEL ID", "LOADED", "VISION", "CONTEXT", "INSTANCE / OWNER"
+        ));
+    } else {
+        lines.push(format!("Served Models  ({server})"));
+        lines.push(rule.to_string());
+        lines.push(format!(
+            "  {:<30} {:<8} {:<8} {:<8} {}",
+            "MODEL ID", "LOADED", "VISION", "CONTEXT", "INSTANCE / OWNER"
+        ));
+    }
+    if rows.is_empty() {
+        lines.push("  (no model currently served)".to_string());
+    } else {
+        for row in rows {
+            let id = row.get("id").and_then(Value::as_str).unwrap_or("-");
+            let loaded = match row.get("loaded").and_then(Value::as_bool) {
+                Some(true) => "yes",
+                Some(false) => "no",
+                None => "-",
+            };
+            let vision = match row.get("vision").and_then(Value::as_bool) {
+                Some(true) => "yes",
+                Some(false) => "no",
+                None => "-",
+            };
+            let ctx = row
+                .get("context")
+                .and_then(Value::as_u64)
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "-".to_string());
+            let owner = row
+                .get("instance_id")
+                .or_else(|| row.get("owned_by"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("-");
+            lines.push(format!(
+                "  {id:<30} {loaded:<8} {vision:<8} {ctx:<8} {owner}"
+            ));
+        }
+    }
+    if color {
+        lines.push(format!("\x1b[2m{rule}\x1b[0m"));
+    } else {
+        lines.push(rule.to_string());
+    }
+    lines.join("\n")
+}
+
+fn rows_from_telemetry(data: &Value) -> Vec<Value> {
+    let model = data.get("model").and_then(Value::as_object);
+    let model_id = model
+        .and_then(|m| m.get("id").or_else(|| m.get("name")))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if model_id.is_empty() {
+        return Vec::new();
+    }
+    let vision = model
+        .and_then(|m| m.get("vision").or_else(|| m.get("multimodal")))
+        .and_then(Value::as_bool);
+    let mut row = json!({
+        "id": model_id,
+        "loaded": model.and_then(|m| m.get("loaded")).cloned().unwrap_or(Value::Null),
+        "context": model.and_then(|m| m.get("context")).cloned().unwrap_or(Value::Null),
+        "instance_id": data
+            .get("instance")
+            .and_then(Value::as_object)
+            .and_then(|i| i.get("id"))
+            .cloned()
+            .unwrap_or(Value::Null),
+    });
+    if let Some(v) = vision {
+        row.as_object_mut()
+            .expect("row is object")
+            .insert("vision".to_string(), Value::Bool(v));
+    }
+    vec![row]
+}
+
+fn rows_from_v1_models(data: &Value) -> Vec<Value> {
+    let Some(items) = data.get("data").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let id = item.get("id").and_then(Value::as_str)?;
+            let mut row = json!({
+                "id": id,
+                "loaded": true,
+                "owned_by": item.get("owned_by").cloned().unwrap_or(Value::Null),
+            });
+            if let Some(v) = item
+                .get("vision")
+                .or_else(|| item.get("multimodal"))
+                .and_then(Value::as_bool)
+            {
+                row.as_object_mut()
+                    .expect("row is object")
+                    .insert("vision".to_string(), Value::Bool(v));
+            }
+            Some(row)
+        })
+        .collect()
+}
+
+fn run_local(install_dir: Option<&str>, machine: bool) -> ExitCode {
+    if let Some(dir) = install_dir {
+        let items = downloads::scan_local_roots(&[PathBuf::from(dir)]);
+        if machine {
+            println!(
+                "{}",
+                json!({
+                    "schema_version": 1,
+                    "ok": true,
+                    "scope": "local_installed",
+                    "install_dir": dir,
+                    "models": items,
+                    "model_count": items.len(),
+                })
+            );
+            return ExitCode::SUCCESS;
+        }
+        let color = use_color("auto");
+        let rule = "──────────────────────────────────────────────────────────────────";
+        if color {
+            println!("\x1b[1;36mLocal Models & LoRAs\x1b[0m  \x1b[2m({dir})\x1b[0m");
+            println!("\x1b[2m{rule}\x1b[0m");
+        } else {
+            println!("Local Models & LoRAs  ({dir})");
+            println!("{rule}");
+        }
+        if items.is_empty() {
+            println!("  (no local models or adapters found)");
+        } else {
+            for item in &items {
+                println!(
+                    "  {:<10} {:<10} {:>10}  {}",
+                    item.category.as_str(),
+                    item.format,
+                    fmt_size(item.bytes),
+                    item.name
+                );
+            }
+        }
+        if color {
+            println!("\x1b[2m{rule}\x1b[0m");
+        } else {
+            println!("{rule}");
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    let mut args = vec![OsString::from("list"), OsString::from("--local")];
+    if machine {
+        args.push(OsString::from("--json"));
+    }
+    downloads::run(&args).unwrap_or(ExitCode::from(2))
+}
+
 pub fn run(args: &[OsString]) -> Option<ExitCode> {
     let words: Vec<&str> = args
         .iter()
         .map(|arg| arg.to_str())
         .collect::<Option<Vec<_>>>()?;
-    if words.first().copied() != Some("list") {
-        return None;
+
+    let rest = match words.first().copied() {
+        None => &[][..],
+        Some("-h") | Some("--help") | Some("help") => {
+            print_help();
+            return Some(ExitCode::SUCCESS);
+        }
+        Some("list") => &words[1..],
+        Some(first) if first.starts_with('-') => &words[..],
+        Some(other) => {
+            eprintln!("strust models: unknown subcommand '{other}' — run `strust models --help`");
+            return Some(ExitCode::from(2));
+        }
+    };
+
+    let options = match parse(rest) {
+        Ok(opts) => opts,
+        Err(msg) => {
+            eprintln!("strust models: {msg}");
+            return Some(ExitCode::from(2));
+        }
+    };
+    if options.help {
+        print_help();
+        return Some(ExitCode::SUCCESS);
     }
-    let options = parse(&words[1..])?;
+
     let machine = options.json || options.output == "json";
-    if !options.served || !machine {
-        return None;
+    if !options.served {
+        return Some(run_local(options.install_dir.as_deref(), machine));
     }
+
     if options.install_dir.is_some() {
         return Some(print_failure(
             machine,
@@ -165,42 +420,72 @@ pub fn run(args: &[OsString]) -> Option<ExitCode> {
             2,
         ));
     }
-    let resolved = match resolve_config(
+
+    let (root, prefix, credential, timeout) = match resolve_target(
         options.url.as_deref(),
         options.connection.as_deref(),
         options.credential_env.as_deref(),
         options.timeout,
     ) {
-        Ok(value) => value,
-        Err(ConnError::Fallback) => return None,
-        Err(ConnError::Message(message, code)) => {
-            return Some(print_failure(machine, message, code))
+        Ok(target) => target,
+        Err((message, code)) => return Some(print_failure(machine, message, code)),
+    };
+    let server = format!("{root}{prefix}");
+
+    if machine {
+        let snap = match snapshot(&root, &prefix, credential.as_deref(), timeout) {
+            Ok(value) => value,
+            Err(SnapshotError::Fallback) => {
+                return Some(print_failure(
+                    true,
+                    "telemetry endpoint (/v1/telemetry) is not available on this server"
+                        .to_string(),
+                    5,
+                ))
+            }
+            Err(SnapshotError::Failure { message, code }) => {
+                return Some(print_failure(true, message, code))
+            }
+        };
+        let payload = served_models_payload(&root, &prefix, &snap);
+        println!("{payload}");
+        return Some(ExitCode::SUCCESS);
+    }
+
+    let rows = match fetch_json(&root, &prefix, "/v1/telemetry", credential.as_deref(), timeout) {
+        Ok(data) => {
+            let r = rows_from_telemetry(&data);
+            if r.is_empty() {
+                match fetch_json(&root, &prefix, "/v1/models", credential.as_deref(), timeout) {
+                    Ok(models) => rows_from_v1_models(&models),
+                    Err(_) => r,
+                }
+            } else {
+                r
+            }
         }
-    };
-    let Some(root) = resolved.get("url").and_then(Value::as_str) else {
-        return None;
-    };
-    let Some(prefix) = resolved.get("prefix").and_then(Value::as_str) else {
-        return None;
-    };
-    let Some(credential_env) = resolved.get("credential_env").and_then(Value::as_str) else {
-        return None;
-    };
-    let Some(timeout) = resolved.get("timeout_s").and_then(Value::as_f64) else {
-        return None;
-    };
-    let credential = std::env::var(credential_env)
-        .ok()
-        .filter(|value| !value.is_empty());
-    let snapshot = match snapshot(root, prefix, credential.as_deref(), timeout) {
-        Ok(value) => value,
-        Err(SnapshotError::Fallback) => return None,
+        Err(SnapshotError::Fallback) => {
+            match fetch_json(&root, &prefix, "/v1/models", credential.as_deref(), timeout) {
+                Ok(models) => rows_from_v1_models(&models),
+                Err(SnapshotError::Fallback) => {
+                    return Some(print_failure(
+                        false,
+                        "server does not expose /v1/telemetry or /v1/models".to_string(),
+                        5,
+                    ))
+                }
+                Err(SnapshotError::Failure { message, code }) => {
+                    return Some(print_failure(false, message, code))
+                }
+            }
+        }
         Err(SnapshotError::Failure { message, code }) => {
-            return Some(print_failure(machine, message, code))
+            return Some(print_failure(false, message, code))
         }
     };
-    let payload = served_models_payload(root, prefix, &snapshot);
-    println!("{payload}");
+
+    let color = use_color("auto");
+    println!("{}", render_served_table(&server, &rows, color));
     Some(ExitCode::SUCCESS)
 }
 
@@ -240,5 +525,29 @@ mod tests {
         let empty_payload = served_models_payload("http://127.0.0.1:8080", "", &empty_snap);
         assert_eq!(empty_payload["model_count"], json!(0));
         assert_eq!(empty_payload["models"], json!([]));
+    }
+
+    #[test]
+    fn renders_served_models_table_from_telemetry_and_v1_models() {
+        let tel = json!({
+            "model": {"id": "MiniCPM5-15B-A2.5B", "loaded": true, "context": 4096, "vision": false},
+            "instance": {"id": "inst-1"}
+        });
+        let table = render_served_table("http://127.0.0.1:8080", &rows_from_telemetry(&tel), false);
+        assert!(table.contains("MiniCPM5-15B-A2.5B"));
+        assert!(table.contains("4096"));
+        assert!(table.contains("inst-1"));
+
+        let fallback = json!({
+            "object": "list",
+            "data": [{"id": "MiniCPM5-Q4", "object": "model", "owned_by": "strust"}]
+        });
+        let fb_table = render_served_table(
+            "http://127.0.0.1:8080",
+            &rows_from_v1_models(&fallback),
+            false,
+        );
+        assert!(fb_table.contains("MiniCPM5-Q4"));
+        assert!(fb_table.contains("strust"));
     }
 }

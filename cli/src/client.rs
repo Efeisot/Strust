@@ -7,11 +7,129 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde_json::{json, Map, Value};
 
+use crate::connection::{resolve_config, ConnError};
+
 const MAX_BODY: usize = 2 * 1024 * 1024;
+pub(crate) const DEFAULT_SERVER_URL: &str = "http://127.0.0.1:8080";
+
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn handle_sigint(_sig: libc::c_int) {
+    INTERRUPTED.store(true, Ordering::SeqCst);
+}
+
+pub(crate) fn install_sigint_handler() {
+    INTERRUPTED.store(false, Ordering::SeqCst);
+    #[cfg(unix)]
+    unsafe {
+        libc::signal(libc::SIGINT, handle_sigint as *const () as usize);
+    }
+}
+
+pub(crate) fn is_interrupted() -> bool {
+    INTERRUPTED.load(Ordering::SeqCst)
+}
+
+pub(crate) fn use_color(mode: &str) -> bool {
+    match mode {
+        "always" => true,
+        "never" => false,
+        _ => {
+            if std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()) {
+                return false;
+            }
+            #[cfg(unix)]
+            {
+                unsafe { libc::isatty(libc::STDOUT_FILENO) == 1 }
+            }
+            #[cfg(not(unix))]
+            {
+                false
+            }
+        }
+    }
+}
+
+fn has_env(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|value| !value.is_empty())
+}
+
+/// Resolve server URL, prefix, optional bearer credential and timeout, defaulting to
+/// `http://127.0.0.1:8080` when no flag or environment variable is set.
+pub(crate) fn resolve_target(
+    url: Option<&str>,
+    connection: Option<&str>,
+    credential_env: Option<&str>,
+    timeout: Option<f64>,
+) -> Result<(String, String, Option<String>, f64), (String, u8)> {
+    let explicit_or_default_url = if url.is_none()
+        && connection.is_none()
+        && !has_env("STRATA_URL")
+        && !has_env("STRATA_CONNECTION")
+    {
+        Some(DEFAULT_SERVER_URL)
+    } else {
+        url
+    };
+    let resolved = match resolve_config(explicit_or_default_url, connection, credential_env, timeout)
+    {
+        Ok(value) => value,
+        Err(ConnError::Message(message, code)) => return Err((message, code)),
+        Err(ConnError::Fallback) => {
+            // Allow direct LAN HTTP URLs natively without requiring Python fallback.
+            if let Some(raw_url) = explicit_or_default_url {
+                let trimmed = raw_url.trim().trim_end_matches('/');
+                if let Ok(parsed) = url::Url::parse(trimmed) {
+                    if matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some() {
+                        let key_env = credential_env.unwrap_or("STRATA_API_KEY");
+                        let cred = std::env::var(key_env).ok().filter(|v| !v.is_empty());
+                        let t = timeout.unwrap_or(5.0);
+                        if !(t > 0.0 && t <= 30.0) {
+                            return Err((
+                                "timeout must be greater than zero and at most 30 seconds"
+                                    .to_string(),
+                                2,
+                            ));
+                        }
+                        return Ok((trimmed.to_string(), String::new(), cred, t));
+                    }
+                }
+            }
+            return Err((
+                "could not resolve server connection configuration".to_string(),
+                2,
+            ));
+        }
+    };
+    let root = resolved
+        .get("url")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ("missing resolved server URL".to_string(), 2))?
+        .to_string();
+    let prefix = resolved
+        .get("prefix")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let cred_env = resolved
+        .get("credential_env")
+        .and_then(Value::as_str)
+        .unwrap_or("STRATA_API_KEY");
+    let timeout_s = resolved
+        .get("timeout_s")
+        .and_then(Value::as_f64)
+        .unwrap_or(5.0);
+    let credential = std::env::var(cred_env)
+        .ok()
+        .filter(|value| !value.is_empty());
+    Ok((root, prefix, credential, timeout_s))
+}
 
 /// A snapshot failure that the caller may report, or a request to use the Python path for a server shape this port does
 /// not handle yet (today: an older server without `/v1/telemetry`).
@@ -37,10 +155,11 @@ fn is_local(root: &str, prefix: &str) -> bool {
     )
 }
 
-/// Fetch and sanitize `/v1/telemetry`.  `root` and `prefix` are already normalized by `connection::resolve_config`.
-pub(crate) fn snapshot(
+/// Fetch a bounded JSON document from `{root}{prefix}{path}` without redirects.
+pub(crate) fn fetch_json(
     root: &str,
     prefix: &str,
+    path: &str,
     credential: Option<&str>,
     timeout: f64,
 ) -> Result<Value, SnapshotError> {
@@ -54,7 +173,7 @@ pub(crate) fn snapshot(
         builder = builder.try_proxy_from_env(false);
     }
     let agent = builder.build();
-    let url = format!("{root}{prefix}/v1/telemetry");
+    let url = format!("{root}{prefix}{path}");
     let mut request = agent
         .get(&url)
         .set("Accept", "application/json")
@@ -113,8 +232,18 @@ pub(crate) fn snapshot(
     if body.len() > MAX_BODY {
         return Err(failure("telemetry response exceeds the 2 MiB limit", 3));
     }
-    let data: Value = serde_json::from_slice(&body)
-        .map_err(|_| failure("server returned malformed JSON telemetry", 3))?;
+    serde_json::from_slice(&body)
+        .map_err(|_| failure("server returned malformed JSON telemetry", 3))
+}
+
+/// Fetch and sanitize `/v1/telemetry`.  `root` and `prefix` are already normalized by `connection::resolve_config`.
+pub(crate) fn snapshot(
+    root: &str,
+    prefix: &str,
+    credential: Option<&str>,
+    timeout: f64,
+) -> Result<Value, SnapshotError> {
+    let data = fetch_json(root, prefix, "/v1/telemetry", credential, timeout)?;
     let Value::Object(data) = data else {
         return Err(failure(
             "server returned a non-object telemetry response",

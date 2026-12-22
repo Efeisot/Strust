@@ -150,8 +150,8 @@ pub fn native_status() -> String {
     };
     format!(
         "front end   rust\n\
-         native      --version, --native-status, complete, install, connection list|show|create|set, config show, hub list|files|download|use, downloads list|get|loras, connect (list|qr), qr, families, estimate, serve (--lora, --draft), update --check, --vram-mib/--vram-reserve-mib/--gpu-usage-limit, status --json (v1 telemetry), monitor --once --json, logs --json (one-shot), models list --served --json, topo (explicit --exe, $STRATA_TOPO_EXE or a source checkout), presets list|show|apply|rename|delete|undo|export\n\
-         fallback    python (terminal/strata.py)\n\
+         native      --version, --native-status, --help, launch (TUI & --quick), chat (SSE streaming), status (human & --json), monitor (live, --once, --once --json), logs (human, --follow, --json), models (local, --served human & --json), downloads list|get|loras, hub list|files|download|use, serve (--lora, --draft, --qr), connect (list|qr), qr, families, estimate, update --check, connection list|show|create|set, config show, presets list|show|apply|rename|delete|undo|export, complete, install, topo, --vram-mib/--vram-reserve-mib/--gpu-usage-limit\n\
+         fallback    python (optional; not required for core commands)\n\
          app root    {root_text}\n\
          interpreter {py_text}"
     )
