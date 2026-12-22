@@ -15,6 +15,7 @@ so the feature set does not shrink while the migration is in progress.
 | `strata hub files REPO` | Native: the files of a repository with size and SHA-256. |
 | `strata hub download REPO` | Native: resumable, size- and SHA-256-checked download of model or adapter files; `--merged` leaves LoRA adapter files out so a merged harness-adapter GGUF can be picked with `--file`. |
 | `strata hub use PATH` | Native entry: starts the existing launch path with `--model-path PATH`. |
+| `strata downloads [list\|get\|loras]` | Native in Strust: curated catalog of models, drafters, and harness LoRA adapters (`--category`, `--family`, `--local`, `--json`), local `models/` + `$STRATA_HUB_DIR` inventory (including PEFT `adapter_config.json` metadata), and `get <id-or-repo>` delegating to `hub download` with SHA-256 verification. |
 | `strata complete --shell bash\|zsh\|fish` | Native: generated from the checked-in CLI grammar (`grammar.json`). |
 | `strata install [setup.py options]` | Native in a source checkout: the setup arguments and environment are handed to `setup.py`; bundle layouts, help and Windows use the Python path. |
 | `strata connection list\|show\|create\|set` | Native on POSIX: reads and edits owner-only connection records with the same validation, bytes and revision as Python. |
@@ -27,12 +28,12 @@ so the feature set does not shrink while the migration is in progress.
 | `strata connect` (no harness) | Native: the app/harness table in its human and `--output json` forms. A named harness, `--check`, `--write` and the connection flags keep the Python path. |
 | `strata presets list\|show` | Native: reads the saved tuning presets, filters by model, and prints the same summaries, notices and JSON as Python. |
 | `strata presets apply\|rename\|delete\|undo\|export` | Native on POSIX: the same preset edits, history, atomic files and JSON/human messages as Python; the remaining presets subcommands keep the Python path. |
-| `strata serve --model PATH [--model-path PATH] [--qr]` | Native in Strust: launches `engines/strata-minicpm5` with `--vram-mib` / `--vram-reserve-mib` / `--gpu-usage-limit`, optional `--api-key`, UDP LAN discovery beacon (`45678`/`45679`), and optional terminal `--qr` pairing. |
+| `strata serve --model PATH [--model-path PATH] [--qr]` | Native in Strust: launches `engines/strata-minicpm5` with `--vram-mib` / `--vram-reserve-mib` / `--gpu-usage-limit`, repeatable `--lora PATH[:SCALE]` (or `--lora auto`), drafter flags (`--draft`/`--draft-model`, `--draft-window`, `--draft-conf`), optional `--api-key`, UDP LAN discovery beacon (`45678`/`45679`), and optional terminal `--qr` pairing. |
 | `strata families [NAME] [--json]` | Native in Strust: prints model family metadata (`minicpm5`, `glimmer`, `qwen4`, `nemochonk`). |
 | `strata estimate [--family NAME \| --preset NAME]` | Native in Strust: estimates single- and multi-user decode throughput using hardware or model-family presets. |
 | `strata update --check [--feed URL_OR_PATH]` | Native read-only feed check comparing installed `0.2.38` / `0.1.90` versions against `strata-feed.json`. |
 
-Every other command (launch, connect, monitor, doctor, serve, models, downloads, bench, ...) is
+Every other command (launch, connect, monitor, doctor, bench, background `downloads add|pause|resume|cancel|clear`, ...) is
 handed to `terminal/strata.py` with exactly the same arguments, environment and working directory.
 The new `hub` command has a Python reference implementation in `strata_cli/hub.py` as well, so a
 checkout whose native binary has not been built still lists and downloads from Hugging Face; the
@@ -120,8 +121,8 @@ when a native binary is built, checks that its three scripts are byte-identical 
 
 ## Remaining work
 
-The interactive part (`launch`, the monitor TUI, `connect`) and the large read-only commands
-(`doctor`, `status`, `models`, `scan`, `downloads`) are not ported yet. Their logic is in
+The interactive part (`launch`, the monitor TUI, `connect`) and the remaining queue/admin commands
+(`doctor`, `status`, `models`, `scan`, background `downloads` queue actions) are not fully ported yet. Their logic is in
 `strata_cli` and `strata_control`; porting them is the next milestone and does not need a change
 to the Python server or the engine. The Python source stays in the archive until the last command
 is ported; the launcher prefers the native binary at every step, so a ported command is used even

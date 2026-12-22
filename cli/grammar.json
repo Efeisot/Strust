@@ -40,6 +40,11 @@
           "--vram-mib",
           "--vram-reserve-mib",
           "--gpu-usage-limit",
+          "--lora",
+          "--draft",
+          "--draft-model",
+          "--draft-window",
+          "--draft-conf",
           "--cpu-only",
           "--no-mmap",
           "--no-discovery",
@@ -757,14 +762,27 @@
     },
     {
       "name": "downloads",
-      "help": "the background downloads: list, add the missing files of a scan, pause, resume, cancel",
+      "help": "curated catalog, local models/drafters/LoRAs, and background downloads",
       "node": {
         "options": [
           "-h",
           "--help",
-          "--output"
+          "--category",
+          "--family",
+          "--local",
+          "--output",
+          "--json"
         ],
         "choices": [
+          {
+            "option": "--category",
+            "values": [
+              "models",
+              "drafters",
+              "loras",
+              "all"
+            ]
+          },
           {
             "option": "--output",
             "values": [
@@ -776,12 +794,68 @@
         "subs": [
           {
             "name": "list",
-            "help": "every download with progress, speed and time left",
+            "help": "list curated catalog and locally installed models, drafters, and LoRAs",
             "node": {
               "options": [
                 "-h",
                 "--help",
-                "--output"
+                "--category",
+                "--family",
+                "--local",
+                "--output",
+                "--json"
+              ],
+              "choices": [
+                {
+                  "option": "--category",
+                  "values": [
+                    "models",
+                    "drafters",
+                    "loras",
+                    "all"
+                  ]
+                },
+                {
+                  "option": "--output",
+                  "values": [
+                    "human",
+                    "json"
+                  ]
+                }
+              ],
+              "subs": []
+            }
+          },
+          {
+            "name": "get",
+            "help": "download a curated catalog ID or owner/repo via hub",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--file",
+                "--dest",
+                "--output-dir",
+                "--revision",
+                "--merged",
+                "--dry-run",
+                "--json"
+              ],
+              "choices": [],
+              "subs": []
+            }
+          },
+          {
+            "name": "loras",
+            "help": "list curated harness LoRA adapters and locally installed PEFT/GGUF LoRAs",
+            "node": {
+              "options": [
+                "-h",
+                "--help",
+                "--family",
+                "--local",
+                "--output",
+                "--json"
               ],
               "choices": [
                 {

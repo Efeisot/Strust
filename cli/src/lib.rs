@@ -4,6 +4,7 @@ pub mod client;
 pub mod completion;
 pub mod connect;
 pub mod connection;
+pub mod downloads;
 pub mod estimate;
 pub mod families;
 pub mod gpu_flags;
