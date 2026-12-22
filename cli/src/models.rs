@@ -105,6 +105,46 @@ fn print_failure(machine: bool, message: String, code: u8) -> ExitCode {
     ExitCode::from(code)
 }
 
+pub fn served_models_payload(root: &str, prefix: &str, snapshot: &Value) -> Value {
+    let model = snapshot.get("model").and_then(Value::as_object);
+    let model_id = model
+        .and_then(|model| model.get("id"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let instance_id = snapshot
+        .get("instance")
+        .and_then(Value::as_object)
+        .and_then(|instance| instance.get("id"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let rows: Vec<Value> = if model_id.is_empty() {
+        Vec::new()
+    } else {
+        let mut row = json!({
+            "id": model_id,
+            "loaded": model.and_then(|model| model.get("loaded")).cloned().unwrap_or(Value::Null),
+            "instance_id": instance_id,
+            "execution_compatibility": "unverified",
+        });
+        if let Some(vision) = model.and_then(|m| m.get("vision")).filter(|v| v.is_boolean()) {
+            row.as_object_mut()
+                .expect("row is a JSON object")
+                .insert("vision".to_string(), vision.clone());
+        }
+        vec![row]
+    };
+    let model_count = rows.len();
+    json!({
+        "schema_version": 1,
+        "ok": true,
+        "scope": "served_current_instance",
+        "server": format!("{root}{prefix}"),
+        "models": rows,
+        "model_count": model_count,
+        "note": "current instance only; not an installed-model inventory",
+    })
+}
+
 pub fn run(args: &[OsString]) -> Option<ExitCode> {
     let words: Vec<&str> = args
         .iter()
@@ -159,39 +199,46 @@ pub fn run(args: &[OsString]) -> Option<ExitCode> {
             return Some(print_failure(machine, message, code))
         }
     };
-    let model = snapshot.get("model").and_then(Value::as_object);
-    let model_id = model
-        .and_then(|model| model.get("id"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let instance_id = snapshot
-        .get("instance")
-        .and_then(Value::as_object)
-        .and_then(|instance| instance.get("id"))
-        .cloned()
-        .unwrap_or(Value::Null);
-    let rows: Vec<Value> = if model_id.is_empty() {
-        Vec::new()
-    } else {
-        vec![json!({
-            "id": model_id,
-            "loaded": model.and_then(|model| model.get("loaded")).cloned().unwrap_or(Value::Null),
-            "instance_id": instance_id,
-            "execution_compatibility": "unverified",
-        })]
-    };
-    let model_count = rows.len();
-    println!(
-        "{}",
-        json!({
-            "schema_version": 1,
-            "ok": true,
-            "scope": "served_current_instance",
-            "server": format!("{root}{prefix}"),
-            "models": rows,
-            "model_count": model_count,
-            "note": "current instance only; not an installed-model inventory",
-        })
-    );
+    let payload = served_models_payload(root, prefix, &snapshot);
+    println!("{payload}");
     Some(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::sanitize_telemetry;
+
+    #[test]
+    fn served_models_payload_propagates_vision_metadata_when_present() {
+        let raw = serde_json::from_value::<serde_json::Map<String, Value>>(json!({
+            "schema_version": 1,
+            "instance": {"id": "inst-9060xt", "state": "ready"},
+            "model": {"id": "Muse-Glimmer-1.5-30B", "loaded": true, "context": 131072, "vision": true}
+        }))
+        .unwrap();
+        let snap = sanitize_telemetry(&raw);
+        let payload = served_models_payload("http://127.0.0.1:8080", "", &snap);
+        assert_eq!(payload["ok"], json!(true));
+        assert_eq!(payload["model_count"], json!(1));
+        assert_eq!(payload["models"][0]["id"], json!("Muse-Glimmer-1.5-30B"));
+        assert_eq!(payload["models"][0]["vision"], json!(true));
+        assert_eq!(payload["models"][0]["instance_id"], json!("inst-9060xt"));
+    }
+
+    #[test]
+    fn served_models_payload_omits_vision_when_absent_and_handles_empty_model() {
+        let snap = json!({
+            "instance": {"id": "inst-1"},
+            "model": {"id": "MiniCPM5-15B-A2.5B", "loaded": true}
+        });
+        let payload = served_models_payload("http://127.0.0.1:8080", "/v1", &snap);
+        assert_eq!(payload["server"], json!("http://127.0.0.1:8080/v1"));
+        assert!(payload["models"][0].get("vision").is_none());
+
+        let empty_snap = json!({"instance": {"id": "inst-1"}, "model": {"id": "", "loaded": false}});
+        let empty_payload = served_models_payload("http://127.0.0.1:8080", "", &empty_snap);
+        assert_eq!(empty_payload["model_count"], json!(0));
+        assert_eq!(empty_payload["models"], json!([]));
+    }
 }

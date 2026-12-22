@@ -8,6 +8,8 @@ use std::process::ExitCode;
 
 use serde_json::json;
 
+use crate::families::{self, FamilySpec};
+
 #[derive(Debug, Clone)]
 pub struct EstimateInput {
     pub base_tok_s: Option<f64>,
@@ -19,6 +21,7 @@ pub struct EstimateInput {
     pub gpu_usage_limit: u8,
     pub vram_mib: Option<u64>,
     pub users: Vec<u32>,
+    pub family: Option<&'static FamilySpec>,
 }
 
 impl Default for EstimateInput {
@@ -36,6 +39,7 @@ impl Default for EstimateInput {
             gpu_usage_limit: 100,
             vram_mib: None,
             users: vec![1, 2, 4, 8, 16],
+            family: None,
         }
     }
 }
@@ -117,6 +121,7 @@ pub fn run(args: &[OsString]) -> Option<ExitCode> {
 
     let mut input = EstimateInput::default();
     let mut output = "human";
+    let mut active_override = false;
     let mut i = 0;
     while i < words.len() {
         match words[i] {
@@ -134,6 +139,7 @@ pub fn run(args: &[OsString]) -> Option<ExitCode> {
             }
             "--active-gb" => {
                 input.active_gb = words.get(i + 1)?.parse().ok()?;
+                active_override = true;
                 i += 2;
             }
             "--offload-gb" => {
@@ -166,13 +172,41 @@ pub fn run(args: &[OsString]) -> Option<ExitCode> {
                 }
                 i += 2;
             }
+            "--family" => {
+                let f_name = words.get(i + 1)?;
+                let Some(spec) = families::find_family(f_name) else {
+                    eprintln!(
+                        "strata estimate: unknown family '{f_name}' (try minicpm5, glimmer, qwen4, nemochonk)"
+                    );
+                    return Some(ExitCode::from(2));
+                };
+                input.family = Some(spec);
+                if !active_override {
+                    input.active_gb = spec.default_active_gb;
+                }
+                i += 2;
+            }
             "--preset" => {
                 let p = words.get(i + 1)?;
-                match *p {
+                match p.to_ascii_lowercase().as_str() {
                     "rx9060xt" | "gfx1200" => {
                         input.gpu_bw_gbs = 320.0;
                         input.ram_bw_gbs = 72.0;
                         input.efficiency = 0.65;
+                    }
+                    "r9700" | "gfx1201" => {
+                        input.gpu_bw_gbs = 640.0;
+                        input.ram_bw_gbs = 90.0;
+                        input.efficiency = 0.68;
+                    }
+                    "strix-halo" | "gfx1151" => {
+                        input.gpu_bw_gbs = 256.0;
+                        input.ram_bw_gbs = 256.0;
+                        input.efficiency = 0.72;
+                    }
+                    "rx7900xtx" | "gfx1100" => {
+                        input.gpu_bw_gbs = 960.0;
+                        input.efficiency = 0.68;
                     }
                     "rtx3090" => {
                         input.gpu_bw_gbs = 936.0;
@@ -182,9 +216,22 @@ pub fn run(args: &[OsString]) -> Option<ExitCode> {
                         input.gpu_bw_gbs = 1008.0;
                         input.efficiency = 0.70;
                     }
+                    "rtx5090" => {
+                        input.gpu_bw_gbs = 1792.0;
+                        input.efficiency = 0.72;
+                    }
                     _ => {
-                        eprintln!("strata estimate: unknown preset '{p}' (try rx9060xt, rtx3090, rtx4090)");
-                        return Some(ExitCode::from(2));
+                        if let Some(spec) = families::find_family(p) {
+                            input.family = Some(spec);
+                            if !active_override {
+                                input.active_gb = spec.default_active_gb;
+                            }
+                        } else {
+                            eprintln!(
+                                "strata estimate: unknown preset '{p}' (hardware: rx9060xt, r9700, strix-halo, rx7900xtx, rtx3090, rtx4090, rtx5090; families: minicpm5, glimmer, qwen4, nemochonk)"
+                            );
+                            return Some(ExitCode::from(2));
+                        }
                     }
                 }
                 i += 2;
@@ -193,9 +240,15 @@ pub fn run(args: &[OsString]) -> Option<ExitCode> {
                 output = words.get(i + 1)?;
                 i += 2;
             }
+            "--json" => {
+                output = "json";
+                i += 1;
+            }
             "-h" | "--help" => {
                 println!(
-                    "usage: strata estimate [--base-tok-s N | --preset rx9060xt] [--active-gb GB] [--offload-gb GB] [--vram-mib MIB] [--gpu-usage-limit 1..100] [--users 1,2,4,8,16] [--output human|json]"
+                    "usage: strata estimate [--base-tok-s N | --preset NAME] [--family minicpm5|glimmer|qwen4|nemochonk]\n\
+                     \x20      [--active-gb GB] [--offload-gb GB] [--vram-mib MIB] [--gpu-usage-limit 1..100]\n\
+                     \x20      [--users 1,2,4,8,16] [--output human|json] [--json]"
                 );
                 return Some(ExitCode::SUCCESS);
             }
@@ -211,6 +264,7 @@ pub fn run(args: &[OsString]) -> Option<ExitCode> {
     if output == "json" {
         let j = json!({
             "source": if input.base_tok_s.is_some() { "measured" } else { "hardware-bandwidth" },
+            "family": input.family.map(families::family_json),
             "base_tok_s": (base * 10.0).round() / 10.0,
             "gpu_bw_gbs": input.gpu_bw_gbs,
             "ram_bw_gbs": input.ram_bw_gbs,
@@ -235,6 +289,12 @@ pub fn run(args: &[OsString]) -> Option<ExitCode> {
         "hardware bandwidth heuristic"
     };
     println!("Multi-user decode speed estimate ({src})");
+    if let Some(f) = input.family {
+        println!(
+            "Family: {} ({}, {}B total / {}B active, default {}, active {:.1} GB)",
+            f.title, f.arch, f.total_params_b, f.active_params_b, f.default_quant, input.active_gb
+        );
+    }
     println!(
         "1-user baseline: {:.1} tok/s  |  GPU usage limit: {}%{}",
         base,
@@ -273,5 +333,26 @@ mod tests {
         inp.gpu_usage_limit = 80;
         let (base80, _) = estimate_concurrency(&inp);
         assert!((base80 - 80.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn family_and_preset_flags_run_for_glimmer_qwen4_nemochonk_minicpm5() {
+        for fam in ["glimmer", "qwen4", "nemochonk", "minicpm5"] {
+            let args = vec![
+                OsString::from("--family"),
+                OsString::from(fam),
+                OsString::from("--json"),
+            ];
+            assert_eq!(run(&args), Some(ExitCode::SUCCESS));
+            let preset_args = vec![
+                OsString::from("--preset"),
+                OsString::from(fam),
+                OsString::from("--output"),
+                OsString::from("json"),
+            ];
+            assert_eq!(run(&preset_args), Some(ExitCode::SUCCESS));
+        }
+        let bad = vec![OsString::from("--family"), OsString::from("nonexistent")];
+        assert_eq!(run(&bad), Some(ExitCode::from(2)));
     }
 }

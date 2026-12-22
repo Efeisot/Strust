@@ -717,7 +717,7 @@ fn truthy(value: &Value) -> bool {
 
 /// The Python sanitize_telemetry, field for field: only fixed, bounded, privacy-safe fields of the server's snapshot
 /// reach the monitor.
-fn sanitize_telemetry(raw: &Map<String, Value>) -> Value {
+pub(crate) fn sanitize_telemetry(raw: &Map<String, Value>) -> Value {
     let instance = object_at(raw.get("instance"));
     let model = object_at(raw.get("model"));
     let work = object_at(raw.get("work"));
@@ -1034,4 +1034,44 @@ fn sanitize_telemetry(raw: &Map<String, Value>) -> Value {
         "activity": activity(raw.get("activity")),
         "quality": quality_out,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_telemetry_preserves_v0238_vision_and_drops_non_bool_vision() {
+        let mut raw = serde_json::from_value::<Map<String, Value>>(json!({
+            "schema_version": 1,
+            "source": "engine",
+            "sampled_at": 1734800000.0,
+            "instance": {"id": "inst-1", "boot_time": 1734799900.0, "server": "strata-glimmer", "state": "ready"},
+            "model": {"id": "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_XS\u{001b}[31m", "loaded": true, "context": 131072, "vision": true},
+            "work": {"slots_requested": 4, "slots_effective": 1, "active": 1, "slots": [{"slot": 0, "state": "decoding"}]},
+            "rates": {"answer_tok_s": 42.5, "prefill_tok_s": 512.0},
+            "topology": {"mode": "single", "resolved": true, "stages": []},
+            "devices": [{"index": 0, "name": "RX 9060 XT"}],
+            "ram": {"used": 1024, "total": 65536},
+            "totals": {"requests": 5, "prompt_tokens": 100, "output_tokens": 250}
+        }))
+        .unwrap();
+
+        let sanitized = sanitize_telemetry(&raw);
+        assert_eq!(sanitized["model"]["vision"], json!(true));
+        assert_eq!(sanitized["model"]["context"], json!(131072));
+        assert_eq!(sanitized["model"]["loaded"], json!(true));
+        assert_eq!(
+            sanitized["model"]["id"],
+            json!("Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_XS [31m")
+        );
+
+        raw.get_mut("model")
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .insert("vision".to_string(), json!("yes"));
+        let without_invalid_vision = sanitize_telemetry(&raw);
+        assert!(without_invalid_vision["model"].get("vision").is_none());
+    }
 }

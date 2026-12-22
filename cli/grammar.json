@@ -30,7 +30,23 @@
           "--plan",
           "--output",
           "--json",
-          "--quiet"
+          "--quiet",
+          "--model",
+          "--model-path",
+          "--ctx",
+          "--gen",
+          "--served-model-name",
+          "--api-key",
+          "--vram-mib",
+          "--vram-reserve-mib",
+          "--gpu-usage-limit",
+          "--cpu-only",
+          "--no-mmap",
+          "--no-discovery",
+          "--discovery-port",
+          "--show-plan",
+          "--qr",
+          "--dry-run"
         ],
         "choices": [
           {
@@ -3205,6 +3221,87 @@
       "node": {
         "options": [],
         "choices": [],
+        "subs": []
+      }
+    },
+    {
+      "name": "estimate",
+      "help": "estimate single- and multi-user decode throughput for a hardware or model family preset",
+      "node": {
+        "options": [
+          "-h",
+          "--help",
+          "--base-tok-s",
+          "--gpu-bw-gbs",
+          "--ram-bw-gbs",
+          "--active-gb",
+          "--offload-gb",
+          "--vram-mib",
+          "--gpu-usage-limit",
+          "--users",
+          "--preset",
+          "--family",
+          "--output",
+          "--json"
+        ],
+        "choices": [
+          {
+            "option": "--preset",
+            "values": [
+              "rx9060xt",
+              "gfx1200",
+              "r9700",
+              "strix-halo",
+              "rx7900xtx",
+              "rtx3090",
+              "rtx4090",
+              "rtx5090",
+              "minicpm5",
+              "glimmer",
+              "qwen4",
+              "nemochonk"
+            ]
+          },
+          {
+            "option": "--family",
+            "values": [
+              "minicpm5",
+              "glimmer",
+              "qwen4",
+              "nemochonk"
+            ]
+          },
+          {
+            "option": "--output",
+            "values": [
+              "human",
+              "json"
+            ]
+          }
+        ],
+        "subs": []
+      }
+    },
+    {
+      "name": "families",
+      "help": "list supported model family metadata (minicpm5, glimmer, qwen4, nemochonk)",
+      "node": {
+        "options": [
+          "-h",
+          "--help",
+          "--output",
+          "--json",
+          "--quiet"
+        ],
+        "choices": [
+          {
+            "option": "--output",
+            "values": [
+              "human",
+              "json"
+            ]
+          }
+        ],
         "subs": []
       }
     }

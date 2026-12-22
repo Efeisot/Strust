@@ -18,8 +18,8 @@ use std::env;
 use std::ffi::OsString;
 use std::process::ExitCode;
 use strata_cli::{
-    app, completion, connect, connection, estimate, gpu_flags, hub, install, logs, models, monitor,
-    presets, qr, serve, status, topo,
+    app, completion, connect, connection, estimate, families, gpu_flags, hub, install, logs,
+    models, monitor, presets, qr, serve, status, topo, update,
 };
 
 const PRODUCT_VERSION: &str = env!("STRATA_PRODUCT_VERSION");
@@ -61,7 +61,9 @@ fn main() -> ExitCode {
         }
         Some("qr") => qr::run(&args[1..]).unwrap_or_else(|| app::fallback(&args)),
         Some("estimate") => estimate::run(&args[1..]).unwrap_or_else(|| app::fallback(&args)),
+        Some("families") => families::run(&args[1..]).unwrap_or_else(|| app::fallback(&args)),
         Some("serve") => serve::run(&args[1..]).unwrap_or_else(|| app::fallback(&args)),
+        Some("update") => update::run(&args[1..]).unwrap_or_else(|| app::fallback(&args)),
         Some("hub") => hub::run(&args[1..]),
         Some("complete") => completion::run(&args[1..]).unwrap_or_else(|| app::fallback(&args)),
         Some("install") => install::run(&args[1..]).unwrap_or_else(|| app::fallback(&args)),

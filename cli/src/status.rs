@@ -149,3 +149,28 @@ pub fn run(args: &[OsString]) -> Option<ExitCode> {
     );
     Some(ExitCode::SUCCESS)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::sanitize_telemetry;
+
+    #[test]
+    fn parses_status_json_flags_and_wraps_v0238_vision_snapshot() {
+        let opts = parse(&["--url", "http://127.0.0.1:8080", "--json"]).unwrap();
+        assert_eq!(opts.url.as_deref(), Some("http://127.0.0.1:8080"));
+        assert!(opts.json);
+        assert!(parse(&["--help"]).is_none());
+
+        let raw = serde_json::from_value::<serde_json::Map<String, Value>>(json!({
+            "schema_version": 1,
+            "instance": {"id": "inst-1", "state": "ready"},
+            "model": {"id": "NemoChonk-Nano-95B-A7B", "loaded": true, "vision": false}
+        }))
+        .unwrap();
+        let snap = sanitize_telemetry(&raw);
+        let envelope = json!({"schema_version": 1, "ok": true, "snapshot": snap});
+        assert_eq!(envelope["schema_version"], json!(1));
+        assert_eq!(envelope["snapshot"]["model"]["vision"], json!(false));
+    }
+}

@@ -103,7 +103,7 @@ pub fn parse_args(args: &[OsString]) -> Result<Option<ServeConfig>, String> {
         match arg {
             "-h" | "--help" => {
                 println!(
-                    "usage: strata serve --model PATH [--host HOST] [--port PORT] [--ctx N] [--gen N]\n\
+                    "usage: strata serve --model PATH [--model-path PATH] [--host HOST] [--port PORT] [--ctx N] [--gen N]\n\
                      \x20      [--served-model-name NAME] [--api-key KEY] [--engine PATH]\n\
                      \x20      [--vram-mib N] [--vram-reserve-mib N] [--gpu-usage-limit 1..100]\n\
                      \x20      [--cpu-only] [--no-mmap] [--no-discovery] [--discovery-port PORT]\n\
@@ -111,7 +111,7 @@ pub fn parse_args(args: &[OsString]) -> Result<Option<ServeConfig>, String> {
                 );
                 return Ok(None);
             }
-            "--model" => model = Some(PathBuf::from(next(&mut i, "--model")?)),
+            "--model" | "--model-path" => model = Some(PathBuf::from(next(&mut i, arg)?)),
             "--engine" => engine = Some(PathBuf::from(next(&mut i, "--engine")?)),
             "--host" => host = Some(next(&mut i, "--host")?.to_string()),
             "--port" => {
@@ -173,7 +173,7 @@ pub fn parse_args(args: &[OsString]) -> Result<Option<ServeConfig>, String> {
         i += 1;
     }
 
-    let model = model.ok_or_else(|| "missing required --model PATH".to_string())?;
+    let model = model.ok_or_else(|| "missing required --model PATH (or --model-path PATH)".to_string())?;
     let host = host.unwrap_or_else(|| {
         if print_qr {
             "0.0.0.0".to_string()
@@ -388,5 +388,25 @@ mod tests {
             "150",
         ]))
         .is_err());
+    }
+
+    #[test]
+    fn accepts_model_path_alias_matching_upstream_v0236() {
+        let cfg = parse_args(&os(&[
+            "--model-path",
+            "models/glimmer.gguf",
+            "--dry-run",
+            "--qr",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(cfg.model, PathBuf::from("models/glimmer.gguf"));
+        assert_eq!(cfg.host, "0.0.0.0");
+        assert!(cfg.dry_run);
+        assert!(cfg.print_qr);
+
+        let args = build_engine_args(&cfg);
+        assert_eq!(args[0], OsString::from("--model"));
+        assert_eq!(args[1], OsString::from("models/glimmer.gguf"));
     }
 }
