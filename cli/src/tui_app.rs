@@ -6,6 +6,7 @@
 //! - `tui_settings`: the exact 9 configuration menus and recommend-never-force validation
 //! - `tui_monitor`: seamless handoff from launching a preset to the live 4-tab monitor dashboard
 
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Stdout, Write};
 use std::path::Path;
@@ -28,15 +29,16 @@ use ratatui::widgets::{
 };
 use ratatui::{Frame, Terminal};
 
-use crate::downloads;
+use crate::downloads::{self, Category};
 use crate::tui_catalog::{
-    curated_entries_with_local, detect_hardware_summary, format_size, scan_local_assets,
-    CuratedEntry, HardwareSummary, LocalAssets,
+    curated_entries_with_local, detect_hardware_summary, fit_on, format_size, scan_local_assets,
+    verdict_for, CuratedEntry, FitVerdict, GpuCard, HardwareSummary, LocalAssets,
 };
 use crate::tui_monitor::{run_tui_monitor, MonitorLaunchConfig};
 use crate::tui_settings::{
-    access_label, context_label, host_for, mask_key, NoticeLevel, PresetConfig, SettingKind,
-    SettingSection, MENU_TITLES,
+    access_label, context_label, generate_api_key, harness_connection_snippet, host_for, mask_key,
+    split_setting, NoticeLevel, PresetConfig, SettingKind, SettingSection, KNOWN_EXTRA_FLAGS,
+    MENU_TITLES,
 };
 use crate::tui_store::{Preset, PresetStore};
 
@@ -79,6 +81,145 @@ pub enum NameModalMode {
     Duplicate { source_name: String },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CatalogFilter {
+    All,
+    Models,
+    Drafters,
+    Loras,
+    Installed,
+}
+
+impl CatalogFilter {
+    pub const ALL: &[CatalogFilter] = &[
+        CatalogFilter::All,
+        CatalogFilter::Models,
+        CatalogFilter::Drafters,
+        CatalogFilter::Loras,
+        CatalogFilter::Installed,
+    ];
+
+    pub fn key(self) -> char {
+        match self {
+            CatalogFilter::All => 'a',
+            CatalogFilter::Models => 'm',
+            CatalogFilter::Drafters => 'd',
+            CatalogFilter::Loras => 'l',
+            CatalogFilter::Installed => 'i',
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CatalogFilter::All => "All",
+            CatalogFilter::Models => "Models",
+            CatalogFilter::Drafters => "Drafters",
+            CatalogFilter::Loras => "LoRAs",
+            CatalogFilter::Installed => "Installed",
+        }
+    }
+
+    pub fn matches(self, entry: &CuratedEntry) -> bool {
+        match self {
+            CatalogFilter::All => true,
+            CatalogFilter::Models => entry.category == Category::Models,
+            CatalogFilter::Drafters => entry.category == Category::Drafters,
+            CatalogFilter::Loras => entry.category == Category::Loras,
+            CatalogFilter::Installed => entry.installed,
+        }
+    }
+
+    pub fn cycle(self, dir: i32) -> Self {
+        let idx = Self::ALL.iter().position(|&f| f == self).unwrap_or(0) as isize;
+        let len = Self::ALL.len() as isize;
+        let next = (idx + dir as isize).rem_euclid(len) as usize;
+        Self::ALL[next]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FitBadge {
+    Fits,
+    Tight,
+    Offload,
+    WontFit,
+    Unknown,
+}
+
+impl FitBadge {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FitBadge::Fits => "Fits",
+            FitBadge::Tight => "Tight",
+            FitBadge::Offload => "Offload",
+            FitBadge::WontFit => "Won't fit",
+            FitBadge::Unknown => "—",
+        }
+    }
+
+    pub fn color(self) -> Color {
+        match self {
+            FitBadge::Fits => C_ACCENT,
+            FitBadge::Tight => C_AMBER,
+            FitBadge::Offload => C_CYAN,
+            FitBadge::WontFit => C_RED,
+            FitBadge::Unknown => C_MUTED,
+        }
+    }
+}
+
+/// Compute color-coded VRAM fit badge using `tui_catalog::fit_on` and `verdict_for`.
+pub fn compute_fit_badge(
+    approx_gb: Option<f64>,
+    hw: &HardwareSummary,
+    installed: bool,
+) -> FitBadge {
+    let Some(gb) = approx_gb.filter(|&g| g.is_finite() && g > 0.0) else {
+        return FitBadge::Unknown;
+    };
+    let ram = (hw.ram_mib > 0).then(|| hw.ram_gb());
+    let vram = (hw.vram_mib > 0).then(|| hw.vram_gb());
+    let fit = fit_on(gb, ram, vram);
+    let (verdict, _) = verdict_for(&fit, hw.disk_free_gb, Some(gb), installed);
+    if verdict == FitVerdict::Disk {
+        return FitBadge::WontFit;
+    }
+    if !fit.known {
+        return FitBadge::Tight;
+    }
+    if fit.spill_gb > 0.1 {
+        return FitBadge::WontFit;
+    }
+    let vram_gb = hw.vram_gb();
+    if vram_gb > 0.0 {
+        if gb <= vram_gb - 1.5 {
+            FitBadge::Fits
+        } else if gb <= vram_gb {
+            FitBadge::Tight
+        } else {
+            FitBadge::Offload
+        }
+    } else {
+        FitBadge::Offload
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelPickerRow {
+    pub key: String,
+    pub label: String,
+    pub family: String,
+    pub family_title: String,
+    pub is_group: bool,
+    pub depth: usize,
+    pub size_gb: Option<f64>,
+    pub installed: bool,
+    pub local_path: Option<String>,
+    pub curated_id: Option<String>,
+    pub repo: Option<String>,
+    pub notes: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppModal {
     None,
@@ -89,6 +230,17 @@ pub enum AppModal {
         buffer: String,
         secret: bool,
         error: Option<String>,
+    },
+    AddExtraFlag {
+        buffer: String,
+        error: Option<String>,
+    },
+    FilterFlags {
+        buffer: String,
+    },
+    ModelPicker {
+        selected: usize,
+        collapsed: BTreeSet<String>,
     },
     PresetName {
         mode: NameModalMode,
@@ -105,6 +257,11 @@ pub enum PendingAction {
     None,
     LaunchPreset(Preset),
     DownloadEntry { id: String, repo: String },
+    DownloadAndSelect {
+        id: String,
+        repo: String,
+        family: String,
+    },
     AttachMonitor { url: String, api_key: Option<String> },
     Quit,
 }
@@ -131,9 +288,12 @@ pub struct AppState {
     pub editor_field_idx: usize,
     pub editor_focus: EditorFocus,
     pub editor_dirty: bool,
+    pub adv_only_experimental: bool,
+    pub adv_filter: String,
 
     // Catalog state
     pub catalog_selected: usize,
+    pub catalog_filter: CatalogFilter,
 
     // Shared modal & status banner
     pub modal: AppModal,
@@ -166,7 +326,10 @@ impl AppState {
             editor_field_idx: 0,
             editor_focus: EditorFocus::Fields,
             editor_dirty: false,
+            adv_only_experimental: false,
+            adv_filter: String::new(),
             catalog_selected: 0,
+            catalog_filter: CatalogFilter::All,
             modal: AppModal::None,
             status_msg: None,
         };
@@ -195,9 +358,28 @@ impl AppState {
         if self.presets.is_empty() || self.has_ephemeral_default {
             self.sync_presets_from_store(None);
         }
-        if self.catalog_selected >= self.catalog.len() && !self.catalog.is_empty() {
-            self.catalog_selected = self.catalog.len() - 1;
+        let filtered_len = self.filtered_catalog().len();
+        if self.catalog_selected >= filtered_len && filtered_len > 0 {
+            self.catalog_selected = filtered_len - 1;
+        } else if filtered_len == 0 {
+            self.catalog_selected = 0;
         }
+    }
+
+    pub fn filtered_catalog(&self) -> Vec<&CuratedEntry> {
+        self.catalog
+            .iter()
+            .filter(|e| self.catalog_filter.matches(e))
+            .collect()
+    }
+
+    pub fn set_catalog_filter(&mut self, filter: CatalogFilter) {
+        self.catalog_filter = filter;
+        self.catalog_selected = 0;
+    }
+
+    pub fn model_picker_rows(&self, collapsed: &BTreeSet<String>) -> Vec<ModelPickerRow> {
+        build_model_picker_rows(&self.catalog, &self.local, collapsed)
     }
 
     pub fn sync_presets_from_store(&mut self, select_name: Option<&str>) {
@@ -409,6 +591,129 @@ pub fn build_default_preset(local: &LocalAssets) -> Option<Preset> {
     Some(Preset::new(preset_name, cfg))
 }
 
+fn find_installed_path_for_id(local: &LocalAssets, id: &str) -> Option<String> {
+    let needle = id.to_ascii_lowercase();
+    local
+        .models
+        .iter()
+        .chain(&local.drafters)
+        .chain(&local.loras)
+        .find(|a| {
+            let p = a.path.to_string_lossy().to_ascii_lowercase();
+            let n = a.name.to_ascii_lowercase();
+            p.contains(&needle) || n.contains(&needle)
+        })
+        .map(|a| a.path.to_string_lossy().to_string())
+}
+
+/// Build the grouped tree rows for Menu 1's interactive Model Tree Picker.
+/// Combines curated `Category::Models` entries and discovered local GGUF models.
+pub fn build_model_picker_rows(
+    catalog: &[CuratedEntry],
+    local: &LocalAssets,
+    collapsed: &BTreeSet<String>,
+) -> Vec<ModelPickerRow> {
+    use std::collections::BTreeMap;
+
+    let mut groups: BTreeMap<String, (String, Vec<ModelPickerRow>)> = BTreeMap::new();
+    let mut matched_local_paths: BTreeSet<String> = BTreeSet::new();
+
+    for entry in catalog.iter().filter(|e| e.category == Category::Models) {
+        let local_path = find_installed_path_for_id(local, entry.id);
+        let installed = entry.installed || local_path.is_some();
+        if let Some(ref lp) = local_path {
+            matched_local_paths.insert(lp.clone());
+        }
+        let g = groups
+            .entry(entry.group.clone())
+            .or_insert_with(|| (entry.group_title.clone(), Vec::new()));
+        g.1.push(ModelPickerRow {
+            key: format!("curated:{}", entry.id),
+            label: entry.id.to_string(),
+            family: entry.family.to_string(),
+            family_title: entry.family_title.clone(),
+            is_group: false,
+            depth: 1,
+            size_gb: entry.approx_gb,
+            installed,
+            local_path,
+            curated_id: Some(entry.id.to_string()),
+            repo: Some(entry.repo.to_string()),
+            notes: entry.notes.to_string(),
+        });
+    }
+
+    for asset in &local.models {
+        let path_str = asset.path.to_string_lossy().to_string();
+        if matched_local_paths.contains(&path_str) {
+            continue;
+        }
+        let fam_key = asset
+            .family
+            .clone()
+            .unwrap_or_else(|| "local".to_string());
+        let fam_title = if fam_key == "local" {
+            "Local GGUF Models".to_string()
+        } else {
+            fam_key.clone()
+        };
+        let gb = if asset.bytes > 0 {
+            Some(asset.bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+        } else {
+            None
+        };
+        let g = groups
+            .entry(fam_key.clone())
+            .or_insert_with(|| (fam_title.clone(), Vec::new()));
+        g.1.push(ModelPickerRow {
+            key: format!("local:{path_str}"),
+            label: asset.name.clone(),
+            family: fam_key,
+            family_title: fam_title,
+            is_group: false,
+            depth: 1,
+            size_gb: gb,
+            installed: true,
+            local_path: Some(path_str),
+            curated_id: None,
+            repo: None,
+            notes: format!("local {} file", asset.format),
+        });
+    }
+
+    let mut out = Vec::new();
+    for (gkey, (gtitle, children)) in groups {
+        let group_key = format!("@group:{gkey}");
+        let is_collapsed = collapsed.contains(&group_key);
+        let installed_cnt = children.iter().filter(|c| c.installed).count();
+        out.push(ModelPickerRow {
+            key: group_key.clone(),
+            label: format!(
+                "{} {}  ({} model{}, {} installed)",
+                if is_collapsed { "▸" } else { "▾" },
+                gtitle,
+                children.len(),
+                if children.len() == 1 { "" } else { "s" },
+                installed_cnt
+            ),
+            family: gkey,
+            family_title: gtitle,
+            is_group: true,
+            depth: 0,
+            size_gb: None,
+            installed: installed_cnt > 0,
+            local_path: None,
+            curated_id: None,
+            repo: None,
+            notes: String::new(),
+        });
+        if !is_collapsed {
+            out.extend(children);
+        }
+    }
+    out
+}
+
 fn suggest_unique_name(base: &str, existing: &[Preset]) -> String {
     let candidate = format!("{base} Copy");
     if !existing
@@ -508,6 +813,204 @@ fn handle_modal_key(state: &mut AppState, key: KeyEvent) -> PendingAction {
             }
             _ => PendingAction::None,
         },
+        AppModal::AddExtraFlag { buffer, error } => match key.code {
+            KeyCode::Esc => {
+                state.modal = AppModal::None;
+                PendingAction::None
+            }
+            KeyCode::Backspace => {
+                buffer.pop();
+                *error = None;
+                PendingAction::None
+            }
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                buffer.push(c);
+                *error = None;
+                PendingAction::None
+            }
+            KeyCode::Enter => {
+                let raw = buffer.trim().to_string();
+                if raw.is_empty() {
+                    state.modal = AppModal::None;
+                    return PendingAction::None;
+                }
+                match split_setting(&raw) {
+                    Ok((k, v)) => {
+                        let low = v.to_ascii_lowercase();
+                        if matches!(low.as_str(), "off" | "unset" | "none") {
+                            state.editor_config.extra.remove(&k);
+                            state.set_status(format!("Removed override {k}"), C_AMBER);
+                        } else {
+                            let shown = if v.is_empty() {
+                                "on".to_string()
+                            } else {
+                                v.clone()
+                            };
+                            state.editor_config.extra.insert(k.clone(), v);
+                            state.set_status(format!("Set extra {k} = {shown}"), C_ACCENT);
+                        }
+                        state.editor_dirty = true;
+                        state.modal = AppModal::None;
+                    }
+                    Err(msg) => {
+                        *error = Some(msg);
+                    }
+                }
+                PendingAction::None
+            }
+            _ => PendingAction::None,
+        },
+        AppModal::FilterFlags { buffer } => match key.code {
+            KeyCode::Esc => {
+                state.modal = AppModal::None;
+                PendingAction::None
+            }
+            KeyCode::Backspace => {
+                buffer.pop();
+                PendingAction::None
+            }
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                buffer.push(c);
+                PendingAction::None
+            }
+            KeyCode::Enter => {
+                let q = buffer.trim().to_string();
+                state.adv_filter = q.clone();
+                state.modal = AppModal::None;
+                if q.is_empty() {
+                    state.set_status("Cleared Advanced flag filter.", C_MUTED);
+                } else {
+                    state.set_status(format!("Filtering Advanced flags by '{q}'."), C_CYAN);
+                }
+                PendingAction::None
+            }
+            _ => PendingAction::None,
+        },
+        AppModal::ModelPicker {
+            selected,
+            collapsed,
+        } => {
+            let rows = build_model_picker_rows(&state.catalog, &state.local, collapsed);
+            let len = rows.len();
+            if len > 0 && *selected >= len {
+                *selected = len - 1;
+            }
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('Q') => {
+                    state.modal = AppModal::None;
+                    state.set_status("Closed Model Tree Picker.", C_MUTED);
+                    PendingAction::None
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    if len > 0 {
+                        *selected = if *selected == 0 { len - 1 } else { *selected - 1 };
+                    }
+                    PendingAction::None
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if len > 0 {
+                        *selected = (*selected + 1) % len;
+                    }
+                    PendingAction::None
+                }
+                KeyCode::PageUp => {
+                    *selected = selected.saturating_sub(8);
+                    PendingAction::None
+                }
+                KeyCode::PageDown => {
+                    if len > 0 {
+                        *selected = (*selected + 8).min(len - 1);
+                    }
+                    PendingAction::None
+                }
+                KeyCode::Home => {
+                    *selected = 0;
+                    PendingAction::None
+                }
+                KeyCode::End => {
+                    if len > 0 {
+                        *selected = len - 1;
+                    }
+                    PendingAction::None
+                }
+                KeyCode::Left | KeyCode::Char('h') => {
+                    if let Some(row) = rows.get(*selected) {
+                        if row.is_group {
+                            collapsed.insert(row.key.clone());
+                        } else {
+                            let parent_key = format!("@group:{}", row.family);
+                            if let Some(pidx) = rows.iter().position(|r| r.key == parent_key) {
+                                *selected = pidx;
+                            }
+                        }
+                    }
+                    PendingAction::None
+                }
+                KeyCode::Right | KeyCode::Char('l') => {
+                    if let Some(row) = rows.get(*selected) {
+                        if row.is_group {
+                            collapsed.remove(&row.key);
+                        }
+                    }
+                    PendingAction::None
+                }
+                KeyCode::Char('o') | KeyCode::Char('O') => {
+                    let current = state.editor_config.get_raw("model_path");
+                    state.modal = AppModal::TextEdit {
+                        field_id: "model_path".to_string(),
+                        label: "Model file / folder".to_string(),
+                        help: "Local .gguf or .strata file (or folder) to run directly.".to_string(),
+                        buffer: current,
+                        secret: false,
+                        error: None,
+                    };
+                    PendingAction::None
+                }
+                KeyCode::Char('d') | KeyCode::Char('D') => {
+                    if let Some(row) = rows.get(*selected).cloned() {
+                        if row.is_group {
+                            state.set_status("Select a model entry (not a family header) to download.", C_MUTED);
+                            return PendingAction::None;
+                        }
+                        if row.installed {
+                            apply_model_picker_selection(state, &row);
+                            return PendingAction::None;
+                        }
+                        if let (Some(id), Some(repo)) = (row.curated_id, row.repo) {
+                            state.modal = AppModal::None;
+                            return PendingAction::DownloadAndSelect {
+                                id,
+                                repo,
+                                family: row.family,
+                            };
+                        }
+                    }
+                    PendingAction::None
+                }
+                KeyCode::Enter => {
+                    if let Some(row) = rows.get(*selected).cloned() {
+                        if row.is_group {
+                            if collapsed.contains(&row.key) {
+                                collapsed.remove(&row.key);
+                            } else {
+                                collapsed.insert(row.key);
+                            }
+                        } else if row.installed {
+                            apply_model_picker_selection(state, &row);
+                        } else if let Some(ref id) = row.curated_id {
+                            state.set_status(
+                                format!(
+                                    "'{id}' is not installed — press 'd' to download it, or 'o' to enter a local file path."
+                                ),
+                                C_AMBER,
+                            );
+                        }
+                    }
+                    PendingAction::None
+                }
+                _ => PendingAction::None,
+            }
+        }
         AppModal::PresetName {
             mode,
             buffer,
@@ -642,6 +1145,26 @@ fn handle_home_key(state: &mut AppState, key: KeyEvent) -> PendingAction {
             }
             PendingAction::None
         }
+        KeyCode::PageUp => {
+            state.home_selected = state.home_selected.saturating_sub(5);
+            PendingAction::None
+        }
+        KeyCode::PageDown => {
+            if !state.presets.is_empty() {
+                state.home_selected = (state.home_selected + 5).min(state.presets.len() - 1);
+            }
+            PendingAction::None
+        }
+        KeyCode::Home => {
+            state.home_selected = 0;
+            PendingAction::None
+        }
+        KeyCode::End => {
+            if !state.presets.is_empty() {
+                state.home_selected = state.presets.len() - 1;
+            }
+            PendingAction::None
+        }
         KeyCode::Enter => {
             if let Some(preset) = state.selected_preset().cloned() {
                 if !state.has_ephemeral_default {
@@ -707,7 +1230,7 @@ fn handle_home_key(state: &mut AppState, key: KeyEvent) -> PendingAction {
             }
             PendingAction::None
         }
-        KeyCode::Char('d') | KeyCode::Char('D') => {
+        KeyCode::Char('d') | KeyCode::Char('D') | KeyCode::Delete => {
             if let Some(preset) = state.selected_preset().cloned() {
                 state.modal = AppModal::ConfirmDelete { name: preset.name };
             }
@@ -716,7 +1239,7 @@ fn handle_home_key(state: &mut AppState, key: KeyEvent) -> PendingAction {
         KeyCode::Char('c') | KeyCode::Char('C') => {
             state.screen = AppScreen::Catalog;
             state.set_status(
-                "Catalog & Downloads — Enter downloads selected entry, Esc returns Home",
+                "Catalog & Downloads — a/m/d/l/i filter tabs, Enter downloads, Esc returns Home",
                 C_CYAN,
             );
             PendingAction::None
@@ -738,6 +1261,27 @@ fn handle_home_key(state: &mut AppState, key: KeyEvent) -> PendingAction {
     }
 }
 
+fn apply_model_picker_selection(state: &mut AppState, row: &ModelPickerRow) {
+    if !row.family.is_empty() && row.family != "local" {
+        state.editor_config.family = Some(row.family.clone());
+    }
+    if let Some(ref cid) = row.curated_id {
+        state.editor_config.model = Some(cid.clone());
+    } else {
+        let stem = Path::new(&row.label)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&row.label);
+        state.editor_config.model = Some(stem.to_string());
+    }
+    if let Some(ref lp) = row.local_path {
+        state.editor_config.model_path = Some(lp.clone());
+    }
+    state.editor_dirty = true;
+    state.modal = AppModal::None;
+    state.set_status(format!("Selected model '{}'.", row.label), C_ACCENT);
+}
+
 fn handle_editor_key(state: &mut AppState, key: KeyEvent) -> PendingAction {
     // Ctrl+S saves without leaving the editor.
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('s') {
@@ -745,6 +1289,72 @@ fn handle_editor_key(state: &mut AppState, key: KeyEvent) -> PendingAction {
             state.set_status(format!("Save failed: {err}"), C_RED);
         }
         return PendingAction::None;
+    }
+
+    // Menu 8 (Advanced) extra hotkeys mirroring Strata's AdvancedScreen.
+    if state.editor_menu_idx == 7 {
+        match key.code {
+            KeyCode::Char('a') | KeyCode::Char('A') => {
+                state.modal = AppModal::AddExtraFlag {
+                    buffer: String::new(),
+                    error: None,
+                };
+                return PendingAction::None;
+            }
+            KeyCode::Char('x') | KeyCode::Char('X') => {
+                state.adv_only_experimental = !state.adv_only_experimental;
+                state.set_status(
+                    if state.adv_only_experimental {
+                        "Showing experimental flags only."
+                    } else {
+                        "Showing all known flags."
+                    },
+                    C_CYAN,
+                );
+                return PendingAction::None;
+            }
+            KeyCode::Char('/') => {
+                state.modal = AppModal::FilterFlags {
+                    buffer: state.adv_filter.clone(),
+                };
+                return PendingAction::None;
+            }
+            _ => {}
+        }
+    }
+
+    // Menu 9 (Access) API key hotkeys (`g` generate, `t` toggle on/off).
+    if state.editor_menu_idx == 8 {
+        match key.code {
+            KeyCode::Char('g') | KeyCode::Char('G') => {
+                state.editor_config.api_key = Some(generate_api_key());
+                state.editor_config.no_key = false;
+                state.editor_dirty = true;
+                state.set_status(
+                    format!(
+                        "Generated new API key: {}",
+                        mask_key(state.editor_config.api_key.as_deref())
+                    ),
+                    C_ACCENT,
+                );
+                return PendingAction::None;
+            }
+            KeyCode::Char('t') | KeyCode::Char('T') => {
+                if state.editor_config.api_key.is_some() {
+                    state.editor_config.api_key = None;
+                    state.editor_config.no_key = state.editor_config.access != "local";
+                    state.editor_dirty = true;
+                    state.set_status("API key disabled.", C_AMBER);
+                } else {
+                    state.editor_config.api_key = Some(generate_api_key());
+                    state.editor_config.no_key = false;
+                    state.editor_dirty = true;
+                    state.set_status("API key enabled.", C_ACCENT);
+                }
+                return PendingAction::None;
+            }
+            _ => {}
+        }
     }
 
     match key.code {
@@ -879,7 +1489,48 @@ fn handle_editor_key(state: &mut AppState, key: KeyEvent) -> PendingAction {
             }
             PendingAction::None
         }
-        KeyCode::Backspace => {
+        KeyCode::PageUp => {
+            if state.editor_focus == EditorFocus::Sidebar {
+                let next = state.editor_menu_idx.saturating_sub(3);
+                state.switch_editor_menu(next);
+            } else {
+                state.editor_field_idx = state.editor_field_idx.saturating_sub(5);
+            }
+            PendingAction::None
+        }
+        KeyCode::PageDown => {
+            if state.editor_focus == EditorFocus::Sidebar {
+                let next = (state.editor_menu_idx + 3).min(state.sections.len().saturating_sub(1));
+                state.switch_editor_menu(next);
+            } else {
+                let len = state.active_section().fields.len();
+                if len > 0 {
+                    state.editor_field_idx = (state.editor_field_idx + 5).min(len - 1);
+                }
+            }
+            PendingAction::None
+        }
+        KeyCode::Home => {
+            if state.editor_focus == EditorFocus::Sidebar {
+                state.switch_editor_menu(0);
+            } else {
+                state.editor_field_idx = 0;
+            }
+            PendingAction::None
+        }
+        KeyCode::End => {
+            if state.editor_focus == EditorFocus::Sidebar {
+                let last = state.sections.len().saturating_sub(1);
+                state.switch_editor_menu(last);
+            } else {
+                let len = state.active_section().fields.len();
+                if len > 0 {
+                    state.editor_field_idx = len - 1;
+                }
+            }
+            PendingAction::None
+        }
+        KeyCode::Backspace | KeyCode::Delete => {
             if let Some(field) = state
                 .active_section()
                 .fields
@@ -905,6 +1556,18 @@ fn handle_editor_key(state: &mut AppState, key: KeyEvent) -> PendingAction {
                 .get(state.editor_field_idx)
                 .cloned()
             {
+                // Menu 1 (Model): Enter on `model` or `model_path` opens the interactive Model Tree Picker.
+                if state.editor_menu_idx == 0 && (field.id == "model" || field.id == "model_path") {
+                    state.modal = AppModal::ModelPicker {
+                        selected: 0,
+                        collapsed: BTreeSet::new(),
+                    };
+                    state.set_status(
+                        "Model Tree Picker — ↑/↓ choose, Enter select, d download, o custom path, Esc close",
+                        C_CYAN,
+                    );
+                    return PendingAction::None;
+                }
                 match field.kind {
                     SettingKind::Bool | SettingKind::Choice { .. } => {
                         match state.editor_config.cycle_or_toggle(field.id, 1) {
@@ -938,16 +1601,54 @@ fn handle_editor_key(state: &mut AppState, key: KeyEvent) -> PendingAction {
 }
 
 fn handle_catalog_key(state: &mut AppState, key: KeyEvent) -> PendingAction {
+    let len = state.filtered_catalog().len();
     match key.code {
         KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('Q') => {
             state.screen = AppScreen::Home;
             state.set_status("Returned to Presets.", C_MUTED);
             PendingAction::None
         }
+        KeyCode::Char('a') | KeyCode::Char('A') => {
+            state.set_catalog_filter(CatalogFilter::All);
+            state.set_status("Catalog filter: All", C_CYAN);
+            PendingAction::None
+        }
+        KeyCode::Char('m') | KeyCode::Char('M') => {
+            state.set_catalog_filter(CatalogFilter::Models);
+            state.set_status("Catalog filter: Models", C_CYAN);
+            PendingAction::None
+        }
+        KeyCode::Char('d') | KeyCode::Char('D') => {
+            state.set_catalog_filter(CatalogFilter::Drafters);
+            state.set_status("Catalog filter: Drafters", C_CYAN);
+            PendingAction::None
+        }
+        KeyCode::Char('l') | KeyCode::Char('L') => {
+            state.set_catalog_filter(CatalogFilter::Loras);
+            state.set_status("Catalog filter: LoRAs", C_CYAN);
+            PendingAction::None
+        }
+        KeyCode::Char('i') | KeyCode::Char('I') => {
+            state.set_catalog_filter(CatalogFilter::Installed);
+            state.set_status("Catalog filter: Installed", C_ACCENT);
+            PendingAction::None
+        }
+        KeyCode::Tab | KeyCode::Right => {
+            let next = state.catalog_filter.cycle(1);
+            state.set_catalog_filter(next);
+            state.set_status(format!("Catalog filter: {}", next.label()), C_CYAN);
+            PendingAction::None
+        }
+        KeyCode::BackTab | KeyCode::Left => {
+            let prev = state.catalog_filter.cycle(-1);
+            state.set_catalog_filter(prev);
+            state.set_status(format!("Catalog filter: {}", prev.label()), C_CYAN);
+            PendingAction::None
+        }
         KeyCode::Up | KeyCode::Char('k') => {
-            if !state.catalog.is_empty() {
+            if len > 0 {
                 state.catalog_selected = if state.catalog_selected == 0 {
-                    state.catalog.len() - 1
+                    len - 1
                 } else {
                     state.catalog_selected - 1
                 };
@@ -955,8 +1656,28 @@ fn handle_catalog_key(state: &mut AppState, key: KeyEvent) -> PendingAction {
             PendingAction::None
         }
         KeyCode::Down | KeyCode::Char('j') => {
-            if !state.catalog.is_empty() {
-                state.catalog_selected = (state.catalog_selected + 1) % state.catalog.len();
+            if len > 0 {
+                state.catalog_selected = (state.catalog_selected + 1) % len;
+            }
+            PendingAction::None
+        }
+        KeyCode::PageUp => {
+            state.catalog_selected = state.catalog_selected.saturating_sub(8);
+            PendingAction::None
+        }
+        KeyCode::PageDown => {
+            if len > 0 {
+                state.catalog_selected = (state.catalog_selected + 8).min(len - 1);
+            }
+            PendingAction::None
+        }
+        KeyCode::Home => {
+            state.catalog_selected = 0;
+            PendingAction::None
+        }
+        KeyCode::End => {
+            if len > 0 {
+                state.catalog_selected = len - 1;
             }
             PendingAction::None
         }
@@ -966,11 +1687,12 @@ fn handle_catalog_key(state: &mut AppState, key: KeyEvent) -> PendingAction {
             PendingAction::None
         }
         KeyCode::Enter => {
-            if let Some(entry) = state.catalog.get(state.catalog_selected) {
-                PendingAction::DownloadEntry {
-                    id: entry.id.to_string(),
-                    repo: entry.repo.to_string(),
-                }
+            let entry_opt = state
+                .filtered_catalog()
+                .get(state.catalog_selected)
+                .map(|e| (e.id.to_string(), e.repo.to_string()));
+            if let Some((id, repo)) = entry_opt {
+                PendingAction::DownloadEntry { id, repo }
             } else {
                 PendingAction::None
             }
@@ -1157,6 +1879,28 @@ pub fn run_tui_app() -> ExitCode {
                 state.screen = AppScreen::Catalog;
                 state.set_status(format!("Refreshed catalog after '{id}'."), C_ACCENT);
             }
+            PendingAction::DownloadAndSelect { id, repo, family } => {
+                run_catalog_download(&id, &repo);
+                state.refresh_local_inventory();
+                if let Some(local_path) = find_installed_path_for_id(&state.local, &id) {
+                    state.editor_config.family = Some(family);
+                    state.editor_config.model = Some(id.clone());
+                    state.editor_config.model_path = Some(local_path.clone());
+                    state.editor_dirty = true;
+                    state.set_status(
+                        format!("Downloaded & selected '{id}' ({}).", basename_str(&local_path)),
+                        C_ACCENT,
+                    );
+                } else {
+                    state.set_status(
+                        format!("Download finished for '{id}', but no local file matched automatically."),
+                        C_AMBER,
+                    );
+                }
+                state.modal = AppModal::None;
+                state.screen = AppScreen::PresetEditor;
+                state.editor_menu_idx = 0;
+            }
         }
     }
 }
@@ -1216,7 +1960,7 @@ pub fn render_app_frame(f: &mut Frame, state: &AppState) {
     render_footer(f, outer[2], state);
 
     if !matches!(state.modal, AppModal::None) {
-        render_modal(f, area, &state.modal);
+        render_modal(f, area, state);
     }
 }
 
@@ -1480,6 +2224,245 @@ fn render_home(f: &mut Frame, area: Rect, state: &AppState) {
     f.render_widget(para, cols[1]);
 }
 
+fn format_gpu_card_summary(card: &GpuCard) -> String {
+    let raw_name = card.name.trim();
+    let (base_name, backend_tag) = if let Some(pos) = raw_name.rfind(" (") {
+        if raw_name.ends_with(')') {
+            (&raw_name[..pos], &raw_name[pos + 1..])
+        } else {
+            (raw_name, "")
+        }
+    } else {
+        (raw_name, "")
+    };
+    let mem_str = if card.unified {
+        "shared/unified".to_string()
+    } else if card.vram_mib > 0 {
+        format!("{:.1} GiB", card.vram_mib as f64 / 1024.0)
+    } else {
+        "shared/APU".to_string()
+    };
+    if backend_tag.is_empty() {
+        format!("GPU[{}] {} — {}", card.index, base_name, mem_str)
+    } else {
+        format!(
+            "GPU[{}] {} — {} {}",
+            card.index, base_name, mem_str, backend_tag
+        )
+    }
+}
+
+fn gpu_role_label_for(card_idx: usize, cfg: &PresetConfig) -> (&'static str, Color) {
+    if cfg.cpu_only {
+        return ("off (cpu-only)", C_MUTED);
+    }
+    if let Some(ref roles) = cfg.gpu_roles {
+        if let Some(role) = roles.get(&card_idx.to_string()) {
+            return match role.as_str() {
+                "main" => ("main", C_ACCENT),
+                "helper" => ("helper", C_CYAN),
+                "off" => ("off", C_MUTED),
+                _ => ("auto", C_MUTED),
+            };
+        }
+    }
+    if let Some(ref gpus) = cfg.gpus {
+        return if gpus.contains(&(card_idx as i32)) {
+            ("active", C_ACCENT)
+        } else {
+            ("off", C_MUTED)
+        };
+    }
+    if card_idx == 0 {
+        ("auto/main", C_ACCENT)
+    } else {
+        ("auto", C_MUTED)
+    }
+}
+
+fn render_detected_gpus_box(f: &mut Frame, area: Rect, state: &AppState) {
+    let mut lines: Vec<Line> = Vec::new();
+    if state.hardware.gpus.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  No discrete GPU detected — running in CPU fallback mode.",
+            Style::default().fg(C_AMBER),
+        )));
+    } else {
+        for card in &state.hardware.gpus {
+            let summary = format_gpu_card_summary(card);
+            let (role, role_color) = gpu_role_label_for(card.index, &state.editor_config);
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("  {summary}  "),
+                    Style::default().fg(Color::White),
+                ),
+                Span::styled(
+                    format!("[{role}]"),
+                    Style::default().fg(role_color).add_modifier(Modifier::BOLD),
+                ),
+            ]));
+        }
+    }
+    let block = Block::default()
+        .title(Line::from(vec![
+            Span::styled(
+                " Detected GPUs ",
+                Style::default().fg(C_CYAN).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("({}) ", state.hardware.gpus.len()),
+                Style::default().fg(C_MUTED),
+            ),
+        ]))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(C_CYAN));
+    f.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+fn render_known_flags_box(f: &mut Frame, area: Rect, state: &AppState) {
+    let filter_low = state.adv_filter.to_ascii_lowercase();
+    let rows: Vec<Row> = KNOWN_EXTRA_FLAGS
+        .iter()
+        .filter(|&&(name, desc, exp)| {
+            if state.adv_only_experimental && !exp {
+                return false;
+            }
+            if !filter_low.is_empty() {
+                let n = name.to_ascii_lowercase();
+                let d = desc.to_ascii_lowercase();
+                if !n.contains(&filter_low) && !d.contains(&filter_low) {
+                    return false;
+                }
+            }
+            true
+        })
+        .map(|&(name, desc, exp)| {
+            let val = state
+                .editor_config
+                .extra
+                .get(name)
+                .map(|v| {
+                    if v.is_empty() {
+                        "on".to_string()
+                    } else {
+                        v.clone()
+                    }
+                })
+                .unwrap_or_else(|| "—".to_string());
+            let name_style = if exp {
+                Style::default().fg(C_AMBER)
+            } else {
+                Style::default().fg(Color::White)
+            };
+            let val_style = if val == "—" {
+                Style::default().fg(C_BORDER)
+            } else {
+                Style::default().fg(C_ACCENT).add_modifier(Modifier::BOLD)
+            };
+            let label_desc = if exp {
+                format!("[exp] {desc}")
+            } else {
+                desc.to_string()
+            };
+            Row::new(vec![
+                Cell::from(name).style(name_style),
+                Cell::from(val).style(val_style),
+                Cell::from(label_desc).style(Style::default().fg(C_MUTED)),
+            ])
+        })
+        .collect();
+
+    let title_suffix = match (state.adv_only_experimental, state.adv_filter.is_empty()) {
+        (true, true) => " [experimental] ".to_string(),
+        (false, false) => format!(" [filter: {}] ", state.adv_filter),
+        (true, false) => format!(" [exp · filter: {}] ", state.adv_filter),
+        (false, true) => " (a add · x exp · / filter) ".to_string(),
+    };
+    let block = Block::default()
+        .title(Line::from(vec![
+            Span::styled(
+                " Known Engine Flags & Env ",
+                Style::default().fg(C_BLUE).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(title_suffix, Style::default().fg(C_MUTED)),
+        ]))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(C_BORDER));
+
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Length(31),
+            Constraint::Length(12),
+            Constraint::Min(20),
+        ],
+    )
+    .header(
+        Row::new(vec!["Flag / Env", "Yours", "What it does"])
+            .style(Style::default().fg(C_MUTED).add_modifier(Modifier::BOLD)),
+    )
+    .block(block);
+    f.render_widget(table, area);
+}
+
+fn render_harness_snippet_box(f: &mut Frame, area: Rect, state: &AppState) {
+    let cfg = &state.editor_config;
+    let url_root = monitor_url_for_config(cfg);
+    let model_name = cfg
+        .served_model_name
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or(cfg.model.as_deref())
+        .unwrap_or("strata");
+    let snip = harness_connection_snippet(
+        cfg.harness.as_deref(),
+        &url_root,
+        model_name,
+        cfg.api_key.as_deref(),
+        cfg.no_key,
+        cfg.context,
+    );
+
+    let mut lines = vec![Line::from(vec![
+        Span::styled("base_url: ", Style::default().fg(C_MUTED)),
+        Span::styled(snip.base_url, Style::default().fg(C_CYAN)),
+        Span::styled("   model: ", Style::default().fg(C_MUTED)),
+        Span::styled(snip.model, Style::default().fg(C_ACCENT)),
+        Span::styled("   api_key: ", Style::default().fg(C_MUTED)),
+        Span::styled(
+            snip.api_key_display,
+            Style::default().fg(if cfg.no_key { C_AMBER } else { Color::White }),
+        ),
+    ])];
+    for sline in snip.snippet.lines().take(4) {
+        lines.push(Line::from(Span::styled(
+            sline.to_string(),
+            Style::default().fg(C_BLUE),
+        )));
+    }
+
+    let block = Block::default()
+        .title(Line::from(vec![
+            Span::styled(
+                format!(" {} Connection Snippet ", snip.title),
+                Style::default().fg(C_CYAN).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("({}) ", snip.target_file),
+                Style::default().fg(C_MUTED),
+            ),
+        ]))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(C_CYAN));
+    f.render_widget(
+        Paragraph::new(lines).block(block).wrap(Wrap { trim: false }),
+        area,
+    );
+}
+
 fn render_preset_editor(f: &mut Frame, area: Rect, state: &AppState) {
     let vert = Layout::default()
         .direction(Direction::Vertical)
@@ -1548,23 +2531,85 @@ fn render_preset_editor(f: &mut Frame, area: Rect, state: &AppState) {
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(if fields_active { C_ACCENT } else { C_BORDER }));
 
-    let inner_layout = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Min(4),
-            Constraint::Length(2),
-        ])
-        .split(fields_block.inner(cols[1]));
+    let inner_area = fields_block.inner(cols[1]);
     f.render_widget(fields_block, cols[1]);
 
+    // Menu-specific contextual panels:
+    // - Menu 2 (Cards): compact live Detected GPUs box at top
+    // - Menu 8 (Advanced): Known Engine Flags & Env quick reference box below fields
+    // - Menu 9 (Access): live Harness Connection Snippet Preview box at bottom
+    let (summary_area, gpu_box_area, table_area, help_area, extra_bottom_area) =
+        match state.editor_menu_idx {
+            1 => {
+                let gpu_rows = state.hardware.gpus.len().max(1).min(4) as u16 + 2;
+                let chunks = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([
+                        Constraint::Length(1),
+                        Constraint::Length(gpu_rows),
+                        Constraint::Min(4),
+                        Constraint::Length(2),
+                    ])
+                    .split(inner_area);
+                (chunks[0], Some(chunks[1]), chunks[2], chunks[3], None)
+            }
+            7 => {
+                let chunks = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([
+                        Constraint::Length(1),
+                        Constraint::Length(4),
+                        Constraint::Length(2),
+                        Constraint::Min(5),
+                    ])
+                    .split(inner_area);
+                (chunks[0], None, chunks[1], chunks[2], Some(chunks[3]))
+            }
+            8 => {
+                let snippet_h = 6u16.min(inner_area.height.saturating_sub(6));
+                let chunks = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([
+                        Constraint::Length(1),
+                        Constraint::Min(4),
+                        Constraint::Length(2),
+                        Constraint::Length(snippet_h),
+                    ])
+                    .split(inner_area);
+                (chunks[0], None, chunks[1], chunks[2], Some(chunks[3]))
+            }
+            _ => {
+                let chunks = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([
+                        Constraint::Length(1),
+                        Constraint::Min(4),
+                        Constraint::Length(2),
+                    ])
+                    .split(inner_area);
+                (chunks[0], None, chunks[1], chunks[2], None)
+            }
+        };
+
+    let summary_text = if state.editor_menu_idx == 0 {
+        format!(
+            "{}  (Enter on Model/Model file opens Model Tree Picker)",
+            section.summary
+        )
+    } else {
+        section.summary.to_string()
+    };
     f.render_widget(
         Paragraph::new(Line::from(Span::styled(
-            section.summary,
+            summary_text,
             Style::default().fg(C_MUTED),
         ))),
-        inner_layout[0],
+        summary_area,
     );
+
+    if let Some(garea) = gpu_box_area {
+        render_detected_gpus_box(f, garea, state);
+    }
 
     let rows: Vec<Row> = section
         .fields
@@ -1572,20 +2617,31 @@ fn render_preset_editor(f: &mut Frame, area: Rect, state: &AppState) {
         .enumerate()
         .map(|(idx, field)| {
             let value = state.editor_config.get_display(field.id);
-            let kind_hint = match field.kind {
-                SettingKind::Bool => "[toggle]",
-                SettingKind::Choice { .. } => "[choice]",
-                SettingKind::Int { .. } => "[int]",
-                SettingKind::Float { .. } => "[float]",
-                SettingKind::Text => "[text]",
-                SettingKind::Path => "[path]",
+            let kind_hint = if state.editor_menu_idx == 0
+                && (field.id == "model" || field.id == "model_path")
+            {
+                "[picker]"
+            } else {
+                match field.kind {
+                    SettingKind::Bool => "[toggle]",
+                    SettingKind::Choice { .. } => "[choice]",
+                    SettingKind::Int { .. } => "[int]",
+                    SettingKind::Float { .. } => "[float]",
+                    SettingKind::Text => "[text]",
+                    SettingKind::Path => "[path]",
+                }
             };
             let label_style = if field.experimental {
                 Style::default().fg(C_AMBER)
             } else {
                 Style::default().fg(Color::White)
             };
-            let val_style = if value == "off" || value == "(default)" || value == "(auto)" || value == "(none)" || value == "none" {
+            let val_style = if value == "off"
+                || value == "(default)"
+                || value == "(auto)"
+                || value == "(none)"
+                || value == "none"
+            {
                 Style::default().fg(C_MUTED)
             } else {
                 Style::default().fg(C_CYAN).add_modifier(Modifier::BOLD)
@@ -1619,7 +2675,7 @@ fn render_preset_editor(f: &mut Frame, area: Rect, state: &AppState) {
     if !section.fields.is_empty() {
         tstate.select(Some(state.editor_field_idx.min(section.fields.len() - 1)));
     }
-    f.render_stateful_widget(table, inner_layout[1], &mut tstate);
+    f.render_stateful_widget(table, table_area, &mut tstate);
 
     let active_help = section
         .fields
@@ -1632,8 +2688,16 @@ fn render_preset_editor(f: &mut Frame, area: Rect, state: &AppState) {
             Span::styled(active_help, Style::default().fg(C_MUTED)),
         ]))
         .wrap(Wrap { trim: true }),
-        inner_layout[2],
+        help_area,
     );
+
+    if let Some(barea) = extra_bottom_area {
+        if state.editor_menu_idx == 7 {
+            render_known_flags_box(f, barea, state);
+        } else if state.editor_menu_idx == 8 {
+            render_harness_snippet_box(f, barea, state);
+        }
+    }
 
     // Bottom bar: live validation notices + command preview
     let notices = state.editor_config.validate();
@@ -1685,27 +2749,70 @@ fn render_preset_editor(f: &mut Frame, area: Rect, state: &AppState) {
 }
 
 fn render_catalog(f: &mut Frame, area: Rect, state: &AppState) {
-    let block = Block::default()
+    let layout = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(3), Constraint::Min(6)])
+        .split(area);
+
+    // Filter tabs bar: [a] All  [m] Models  [d] Drafters  [l] LoRAs  [i] Installed
+    let mut tab_spans: Vec<Span> = Vec::new();
+    for (idx, &flt) in CatalogFilter::ALL.iter().enumerate() {
+        if idx > 0 {
+            tab_spans.push(Span::styled("  ", Style::default()));
+        }
+        let count = state.catalog.iter().filter(|e| flt.matches(e)).count();
+        let label = format!(" [{}] {} ({}) ", flt.key(), flt.label(), count);
+        let style = if flt == state.catalog_filter {
+            Style::default()
+                .fg(Color::Black)
+                .bg(C_ACCENT)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(C_MUTED)
+        };
+        tab_spans.push(Span::styled(label, style));
+    }
+
+    let tabs_block = Block::default()
         .title(Line::from(vec![
             Span::styled(
                 " Curated Models, DSpark Drafters & Harness LoRAs ",
                 Style::default().fg(C_CYAN).add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                format!("({} entries · local total {}) ", state.catalog.len(), format_size(state.local.total_bytes())),
+                format!(
+                    "(local total {}) ",
+                    format_size(state.local.total_bytes())
+                ),
                 Style::default().fg(C_MUTED),
             ),
         ]))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(C_CYAN));
+    f.render_widget(Paragraph::new(Line::from(tab_spans)).block(tabs_block), layout[0]);
 
-    let header = Row::new(vec!["ID", "Category", "Family", "Size", "Status", "Notes"])
+    let filtered = state.filtered_catalog();
+    let table_block = Block::default()
+        .title(Line::from(vec![
+            Span::styled(
+                format!(" {} ", state.catalog_filter.label()),
+                Style::default().fg(C_ACCENT).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("({} shown) ", filtered.len()),
+                Style::default().fg(C_MUTED),
+            ),
+        ]))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(C_BORDER));
+
+    let header = Row::new(vec!["ID", "Category", "Family", "Size", "Fit", "Status", "Notes"])
         .style(Style::default().fg(C_MUTED).add_modifier(Modifier::BOLD))
         .bottom_margin(1);
 
-    let rows: Vec<Row> = state
-        .catalog
+    let rows: Vec<Row> = filtered
         .iter()
         .map(|entry| {
             let status_cell = if entry.installed {
@@ -1713,6 +2820,12 @@ fn render_catalog(f: &mut Frame, area: Rect, state: &AppState) {
             } else {
                 Cell::from("Available").style(Style::default().fg(C_AMBER))
             };
+            let fit = compute_fit_badge(entry.approx_gb, &state.hardware, entry.installed);
+            let fit_cell = Cell::from(fit.as_str()).style(
+                Style::default()
+                    .fg(fit.color())
+                    .add_modifier(Modifier::BOLD),
+            );
             let size_str = entry
                 .approx_gb
                 .map(|g| format!("{g:.1} GB"))
@@ -1722,6 +2835,7 @@ fn render_catalog(f: &mut Frame, area: Rect, state: &AppState) {
                 Cell::from(entry.category.as_str()).style(Style::default().fg(C_BLUE)),
                 Cell::from(entry.family).style(Style::default().fg(C_VIOLET)),
                 Cell::from(size_str).style(Style::default().fg(C_MUTED)),
+                fit_cell,
                 status_cell,
                 Cell::from(entry.notes).style(Style::default().fg(C_MUTED)),
             ])
@@ -1733,22 +2847,23 @@ fn render_catalog(f: &mut Frame, area: Rect, state: &AppState) {
         [
             Constraint::Length(22),
             Constraint::Length(10),
-            Constraint::Length(15),
+            Constraint::Length(14),
             Constraint::Length(9),
+            Constraint::Length(10),
             Constraint::Length(11),
-            Constraint::Min(24),
+            Constraint::Min(20),
         ],
     )
     .header(header)
-    .block(block)
+    .block(table_block)
     .row_highlight_style(Style::default().bg(C_SEL_BG).add_modifier(Modifier::BOLD))
     .highlight_symbol("▸ ");
 
     let mut tstate = TableState::default();
-    if !state.catalog.is_empty() {
-        tstate.select(Some(state.catalog_selected.min(state.catalog.len() - 1)));
+    if !filtered.is_empty() {
+        tstate.select(Some(state.catalog_selected.min(filtered.len() - 1)));
     }
-    f.render_stateful_widget(table, area, &mut tstate);
+    f.render_stateful_widget(table, layout[1], &mut tstate);
 }
 
 fn render_footer(f: &mut Frame, area: Rect, state: &AppState) {
@@ -1756,10 +2871,15 @@ fn render_footer(f: &mut Frame, area: Rect, state: &AppState) {
         AppScreen::Home => {
             "Enter Launch · n New · e Edit · u Duplicate · r Rename · d Delete · c Catalog · m Monitor · q Quit"
         }
-        AppScreen::PresetEditor => {
-            "1..9 / Tab Menu · ↑/↓ Field · Enter Edit/Toggle · ←/→ Cycle · Backspace Reset · Ctrl+S Save · s Save & Launch · Esc Back"
+        AppScreen::PresetEditor => match state.editor_menu_idx {
+            0 => "1..9/Tab Menu · ↑/↓ Field · Enter Model Picker/Edit · ←/→ Cycle · Backspace Reset · Ctrl+S Save · s Launch · Esc Back",
+            7 => "1..9/Tab Menu · ↑/↓ Field · Enter Edit · a Add Flag · x Exp Only · / Filter · Ctrl+S Save · s Launch · Esc Back",
+            8 => "1..9/Tab Menu · ↑/↓ Field · Enter Edit · g New Key · t Toggle Key · Ctrl+S Save · s Launch · Esc Back",
+            _ => "1..9/Tab Menu · ↑/↓ Field · Enter Edit/Toggle · ←/→ Cycle · Backspace Reset · Ctrl+S Save · s Launch · Esc Back",
+        },
+        AppScreen::Catalog => {
+            "[a] All · [m] Models · [d] Drafters · [l] LoRAs · [i] Installed · ←/→ Tab · ↑/↓ Select · Enter Download · r Refresh · Esc Back"
         }
-        AppScreen::Catalog => "↑/↓ Select · Enter Download · r Refresh · Esc Back",
     };
 
     let status_line = match &state.status_msg {
@@ -1778,12 +2898,205 @@ fn render_footer(f: &mut Frame, area: Rect, state: &AppState) {
     f.render_widget(Paragraph::new(vec![status_line, keys_line]), area);
 }
 
-fn render_modal(f: &mut Frame, area: Rect, modal: &AppModal) {
+fn render_modal(f: &mut Frame, area: Rect, state: &AppState) {
+    let modal = &state.modal;
     let popup = centered_rect(66, 36, area);
-    f.render_widget(Clear, popup);
+    if !matches!(modal, AppModal::ModelPicker { .. }) {
+        f.render_widget(Clear, popup);
+    }
 
     match modal {
         AppModal::None => {}
+        AppModal::AddExtraFlag { buffer, error } => {
+            let mut lines = vec![
+                Line::from(Span::styled(
+                    "Add or override an engine flag or env var (e.g. prefill=65536 or STRATA_PIN_BY_NEED=1).",
+                    Style::default().fg(C_MUTED),
+                )),
+                Line::from(""),
+                Line::from(vec![
+                    Span::styled("> ", Style::default().fg(C_CYAN).add_modifier(Modifier::BOLD)),
+                    Span::styled(buffer.as_str(), Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
+                    Span::styled("█", Style::default().fg(C_ACCENT)),
+                ]),
+                Line::from(""),
+                Line::from(Span::styled(
+                    "Enter Apply ('key=off' removes override) · Backspace Delete · Esc Cancel",
+                    Style::default().fg(C_BORDER),
+                )),
+            ];
+            if let Some(err) = error {
+                lines.push(Line::from(Span::styled(err.as_str(), Style::default().fg(C_RED))));
+            }
+            let block = Block::default()
+                .title(Span::styled(
+                    " Add Engine Flag / Env ",
+                    Style::default().fg(C_CYAN).add_modifier(Modifier::BOLD),
+                ))
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(C_CYAN))
+                .style(Style::default().bg(C_MODAL_BG));
+            f.render_widget(
+                Paragraph::new(lines).block(block).wrap(Wrap { trim: true }),
+                popup,
+            );
+        }
+        AppModal::FilterFlags { buffer } => {
+            let lines = vec![
+                Line::from(Span::styled(
+                    "Type part of a flag name or description (empty clears filter):",
+                    Style::default().fg(C_MUTED),
+                )),
+                Line::from(""),
+                Line::from(vec![
+                    Span::styled("/ ", Style::default().fg(C_BLUE).add_modifier(Modifier::BOLD)),
+                    Span::styled(buffer.as_str(), Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
+                    Span::styled("█", Style::default().fg(C_ACCENT)),
+                ]),
+                Line::from(""),
+                Line::from(Span::styled(
+                    "Enter Apply · Esc Cancel",
+                    Style::default().fg(C_BORDER),
+                )),
+            ];
+            let block = Block::default()
+                .title(Span::styled(
+                    " Filter Known Engine Flags ",
+                    Style::default().fg(C_BLUE).add_modifier(Modifier::BOLD),
+                ))
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(C_BLUE))
+                .style(Style::default().bg(C_MODAL_BG));
+            f.render_widget(
+                Paragraph::new(lines).block(block).wrap(Wrap { trim: true }),
+                popup,
+            );
+        }
+        AppModal::ModelPicker {
+            selected,
+            collapsed,
+        } => {
+            let mp_area = centered_rect(84, 78, area);
+            f.render_widget(Clear, mp_area);
+
+            let rows_data = build_model_picker_rows(&state.catalog, &state.local, collapsed);
+            let outer_block = Block::default()
+                .title(Line::from(vec![
+                    Span::styled(
+                        " Model Tree Picker ",
+                        Style::default().fg(C_CYAN).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("({} · {}) ", state.hardware.one_line(), rows_data.len()),
+                        Style::default().fg(C_MUTED),
+                    ),
+                ]))
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(C_CYAN))
+                .style(Style::default().bg(C_MODAL_BG));
+
+            let inner = outer_block.inner(mp_area);
+            f.render_widget(outer_block, mp_area);
+
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Min(5), Constraint::Length(2)])
+                .split(inner);
+
+            let table_rows: Vec<Row> = rows_data
+                .iter()
+                .map(|r| {
+                    if r.is_group {
+                        Row::new(vec![
+                            Cell::from(r.label.clone()).style(
+                                Style::default()
+                                    .fg(C_ACCENT)
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                            Cell::from(""),
+                            Cell::from(""),
+                            Cell::from(""),
+                        ])
+                    } else {
+                        let indent = "  ".repeat(r.depth);
+                        let size_s = r
+                            .size_gb
+                            .map(|g| format!("{g:.1} GB"))
+                            .unwrap_or_else(|| "—".to_string());
+                        let fit = compute_fit_badge(r.size_gb, &state.hardware, r.installed);
+                        let (st_text, st_color) = if r.installed {
+                            ("Installed", C_ACCENT)
+                        } else {
+                            ("Download", C_AMBER)
+                        };
+                        Row::new(vec![
+                            Cell::from(format!("{indent}{}", r.label))
+                                .style(Style::default().fg(Color::White)),
+                            Cell::from(size_s).style(Style::default().fg(C_MUTED)),
+                            Cell::from(fit.as_str()).style(
+                                Style::default()
+                                    .fg(fit.color())
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                            Cell::from(st_text).style(
+                                Style::default()
+                                    .fg(st_color)
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                        ])
+                    }
+                })
+                .collect();
+
+            let header = Row::new(vec!["Model / Family", "Size", "VRAM Fit", "Status"])
+                .style(Style::default().fg(C_MUTED).add_modifier(Modifier::BOLD));
+
+            let table = Table::new(
+                table_rows,
+                [
+                    Constraint::Min(28),
+                    Constraint::Length(10),
+                    Constraint::Length(11),
+                    Constraint::Length(11),
+                ],
+            )
+            .header(header)
+            .row_highlight_style(Style::default().bg(C_SEL_BG).add_modifier(Modifier::BOLD))
+            .highlight_symbol("▸ ");
+
+            let mut tstate = TableState::default();
+            if !rows_data.is_empty() {
+                tstate.select(Some((*selected).min(rows_data.len() - 1)));
+            }
+            f.render_stateful_widget(table, chunks[0], &mut tstate);
+
+            let detail = rows_data
+                .get(*selected)
+                .map(|r| {
+                    if r.is_group {
+                        "Group header — Enter/←/→ expands or collapses family".to_string()
+                    } else if let Some(ref lp) = r.local_path {
+                        format!("{}  ·  {}", r.notes, lp)
+                    } else if let Some(ref repo) = r.repo {
+                        format!("{}  ·  {}", r.notes, repo)
+                    } else {
+                        r.notes.clone()
+                    }
+                })
+                .unwrap_or_default();
+
+            let hint = Paragraph::new(vec![
+                Line::from(Span::styled(detail, Style::default().fg(C_MUTED))),
+                Line::from(Span::styled(
+                    "↑/↓ Select · ←/→ Collapse/Expand · Enter Select Installed · d Download · o Custom Path · Esc Cancel",
+                    Style::default().fg(C_CYAN),
+                )),
+            ]);
+            f.render_widget(hint, chunks[1]);
+        }
         AppModal::TextEdit {
             label,
             help,
@@ -1970,7 +3283,22 @@ mod tests {
             disk_free_gb: Some(120.0),
             unified: false,
             avx2: true,
-            gpus: Vec::new(),
+            gpus: vec![
+                GpuCard {
+                    index: 0,
+                    vendor: "amd".to_string(),
+                    name: "AMD Radeon RX 9060 XT (ROCm/HIP)".to_string(),
+                    vram_mib: 16384,
+                    unified: false,
+                },
+                GpuCard {
+                    index: 1,
+                    vendor: "amd".to_string(),
+                    name: "AMD Radeon Graphics (ROCm/HIP)".to_string(),
+                    vram_mib: 0,
+                    unified: false,
+                },
+            ],
         }
     }
 
@@ -2126,5 +3454,134 @@ mod tests {
         assert!(text.contains("Curated Models, DSpark Drafters & Harness LoRAs"));
         assert!(text.contains("minicpm5-q4"));
         assert!(text.contains("Available") || text.contains("Installed"));
+        assert!(text.contains("[a] All"));
+        assert!(text.contains("[m] Models"));
+        assert!(text.contains("[d] Drafters"));
+        assert!(text.contains("[l] LoRAs"));
+        assert!(text.contains("[i] Installed"));
+        assert!(text.contains("Fit"));
+
+        // Switch through category filter tabs.
+        handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+        assert_eq!(state.catalog_filter, CatalogFilter::Models);
+        assert!(state.filtered_catalog().iter().all(|e| e.category == Category::Models));
+
+        handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        assert_eq!(state.catalog_filter, CatalogFilter::Drafters);
+        assert!(state.filtered_catalog().iter().all(|e| e.category == Category::Drafters));
+
+        handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
+        assert_eq!(state.catalog_filter, CatalogFilter::Loras);
+        assert!(state.filtered_catalog().iter().all(|e| e.category == Category::Loras));
+
+        handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+        assert_eq!(state.catalog_filter, CatalogFilter::Installed);
+        assert!(state.filtered_catalog().iter().all(|e| e.installed));
+    }
+
+    #[test]
+    fn menu1_model_tree_picker_and_download_action() {
+        let mut state = make_state();
+        let p = state.selected_preset().unwrap().clone();
+        state.open_editor_for_existing(&p);
+        assert_eq!(state.editor_menu_idx, 0);
+
+        // Field 1 is `model`, field 2 is `model_path` -> Enter opens ModelPicker.
+        state.editor_field_idx = 1;
+        handle_key_event(&mut state, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(state.modal, AppModal::ModelPicker { .. }));
+
+        let backend = TestBackend::new(120, 34);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| render_app_frame(f, &state)).unwrap();
+        let text = buffer_text(&terminal);
+        assert!(text.contains("Model Tree Picker"));
+        assert!(text.contains("VRAM Fit"));
+        assert!(text.contains("Installed") || text.contains("Download"));
+
+        // Find a non-installed curated entry and verify `d` triggers DownloadAndSelect.
+        let rows = build_model_picker_rows(&state.catalog, &state.local, &BTreeSet::new());
+        let non_inst_idx = rows
+            .iter()
+            .position(|r| !r.is_group && !r.installed && r.curated_id.is_some())
+            .expect("expected at least one non-installed curated model");
+        if let AppModal::ModelPicker { selected, .. } = &mut state.modal {
+            *selected = non_inst_idx;
+        }
+        let act = handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        assert!(matches!(act, PendingAction::DownloadAndSelect { .. }));
+    }
+
+    #[test]
+    fn menu2_cards_shows_detected_gpus_and_menu9_shows_harness_snippet() {
+        let mut state = make_state();
+        let p = state.selected_preset().unwrap().clone();
+        state.open_editor_for_existing(&p);
+
+        let backend = TestBackend::new(120, 36);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        // Menu 2: Cards
+        handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+        terminal.draw(|f| render_app_frame(f, &state)).unwrap();
+        let cards_text = buffer_text(&terminal);
+        assert!(cards_text.contains("Detected GPUs"));
+        assert!(cards_text.contains("GPU[0] AMD Radeon RX 9060 XT"));
+        assert!(cards_text.contains("16.0 GiB"));
+        assert!(cards_text.contains("GPU[1] AMD Radeon Graphics"));
+
+        // Menu 9: Access with Claude Code snippet preview
+        handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('9'), KeyModifiers::NONE));
+        state.editor_config.set_value("harness", "claude-code").unwrap();
+        terminal.draw(|f| render_app_frame(f, &state)).unwrap();
+        let access_text = buffer_text(&terminal);
+        assert!(access_text.contains("Claude Code Connection Snippet"));
+        assert!(access_text.contains("ANTHROPIC_BASE_URL=http://127.0.0.1:8080"));
+        assert!(access_text.contains("base_url:"));
+        assert!(access_text.contains("api_key:"));
+
+        // Generate API key hotkey (`g`) and toggle off (`t`).
+        handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
+        assert!(state.editor_config.api_key.as_deref().is_some_and(|k| k.starts_with("sk-strata-")));
+        handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE));
+        assert!(state.editor_config.api_key.is_none());
+    }
+
+    #[test]
+    fn menu8_advanced_add_flag_modal_and_filter() {
+        let mut state = make_state();
+        let p = state.selected_preset().unwrap().clone();
+        state.open_editor_for_existing(&p);
+
+        handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('8'), KeyModifiers::NONE));
+        handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        assert!(matches!(state.modal, AppModal::AddExtraFlag { .. }));
+        for c in "prefill=4096".chars() {
+            handle_key_event(&mut state, KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        handle_key_event(&mut state, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(
+            state.editor_config.extra.get("--prefill").map(String::as_str),
+            Some("4096")
+        );
+
+        let backend = TestBackend::new(120, 36);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| render_app_frame(f, &state)).unwrap();
+        let text = buffer_text(&terminal);
+        assert!(text.contains("Known Engine Flags & Env"));
+        assert!(text.contains("--prefill"));
+        assert!(text.contains("4096"));
+    }
+
+    #[test]
+    fn compute_fit_badge_classifies_all_tiers() {
+        let mut hw = sample_hardware();
+        hw.vram_mib = 16384; // 16 GiB VRAM, 64 GiB RAM, 120 GB free disk
+        assert_eq!(compute_fit_badge(Some(9.12), &hw, false), FitBadge::Fits);
+        assert_eq!(compute_fit_badge(Some(15.97), &hw, false), FitBadge::Tight);
+        assert_eq!(compute_fit_badge(Some(24.0), &hw, false), FitBadge::Offload);
+        assert_eq!(compute_fit_badge(Some(90.0), &hw, true), FitBadge::WontFit);
+        assert_eq!(compute_fit_badge(None, &hw, false), FitBadge::Unknown);
     }
 }

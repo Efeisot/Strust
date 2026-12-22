@@ -7,6 +7,7 @@ pub mod connect;
 pub mod connection;
 pub mod downloads;
 pub mod estimate;
+pub mod extra_cmds;
 pub mod families;
 pub mod gpu_flags;
 pub mod hub;

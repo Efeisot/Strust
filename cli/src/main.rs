@@ -18,8 +18,9 @@ use std::env;
 use std::ffi::OsString;
 use std::process::ExitCode;
 use strata_cli::{
-    app, chat, completion, connect, connection, downloads, estimate, families, gpu_flags, hub,
-    install, launch, logs, models, monitor, presets, qr, serve, status, topo, update,
+    app, chat, completion, connect, connection, downloads, estimate, extra_cmds, families,
+    gpu_flags, hub, install, launch, logs, models, monitor, presets, qr, serve, status, topo,
+    update,
 };
 
 const PRODUCT_VERSION: &str = env!("STRATA_PRODUCT_VERSION");
@@ -45,6 +46,10 @@ fn print_main_help() {
            monitor [--url URL] [--once]   Monitor server GPU/VRAM/throughput\n\
            logs [--url URL] [--json]      Fetch recent server activity logs\n\n\
          TOOLS & CONFIGURATION:\n\
+           scan [--dir PATH] [--json]     Scan local GGUF models, drafters & PEFT LoRAs\n\
+           bench [--model PATH] [OPTIONS] Run prefill/decode benchmark on local model\n\
+           drafting [status|list]         Show DSpark / speculative drafting status & presets\n\
+           split [plan|info] [--model P]  Show multi-GPU / hybrid VRAM+RAM split plan\n\
            families [NAME] [--json]       List supported model families (minicpm5, qwen4, glimmer, nemochonk)\n\
            estimate [OPTIONS]             Estimate VRAM, concurrency & throughput on target GPU\n\
            qr [OPTIONS]                   Print terminal QR code for mobile pairing\n\
@@ -122,6 +127,12 @@ fn main() -> ExitCode {
         Some("monitor") => monitor::run(&args[1..]).unwrap_or_else(|| app::fallback(&args)),
         Some("logs") => logs::run(&args[1..]).unwrap_or_else(|| app::fallback(&args)),
         Some("models") => models::run(&args[1..]).unwrap_or_else(|| app::fallback(&args)),
+        Some("scan") => extra_cmds::run_scan(&args[1..]).unwrap_or_else(|| app::fallback(&args)),
+        Some("bench") => extra_cmds::run_bench(&args[1..]).unwrap_or_else(|| app::fallback(&args)),
+        Some("drafting") => {
+            extra_cmds::run_drafting(&args[1..]).unwrap_or_else(|| app::fallback(&args))
+        }
+        Some("split") => extra_cmds::run_split(&args[1..]).unwrap_or_else(|| app::fallback(&args)),
         Some(other) => {
             eprintln!("strust: unknown command '{other}' — run `strust --help` for usage");
             ExitCode::from(2)

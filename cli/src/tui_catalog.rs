@@ -460,13 +460,80 @@ pub fn curated_entries_with_local(local: &LocalAssets) -> Vec<CuratedEntry> {
         .collect()
 }
 
+/// Compute fit estimate directly against a `HardwareSummary`.
+pub fn fit_on_hardware(memory_gb: f64, hw: &HardwareSummary) -> FitEstimate {
+    let ram = (hw.ram_mib > 0).then(|| hw.ram_gb());
+    let vram = (hw.vram_mib > 0).then(|| hw.vram_gb());
+    fit_on(memory_gb, ram, vram)
+}
+
+/// Evaluate a curated catalog entry's memory placement and `FitVerdict` against `HardwareSummary`.
+pub fn fit_for_entry(entry: &CuratedEntry, hw: &HardwareSummary) -> (FitEstimate, FitVerdict, String) {
+    let Some(gb) = entry.approx_gb else {
+        let unknown = FitEstimate {
+            memory_gb: 0.0,
+            vram_use_gb: 0.0,
+            ram_use_gb: 0.0,
+            spill_gb: 0.0,
+            known: false,
+        };
+        return (unknown, FitVerdict::Tight, "size unknown (check repo)".to_string());
+    };
+    let est = fit_on_hardware(gb, hw);
+    let (verdict, words) = verdict_for(&est, hw.disk_free_gb, Some(gb), entry.installed);
+    (est, verdict, words)
+}
+
+/// Canonical top-level tree group `(key, label)` for `build_model_tree`.
+pub fn tree_group_for_entry(entry: &CuratedEntry) -> (&'static str, &'static str) {
+    match entry.category {
+        Category::Drafters => ("drafters", "Drafters"),
+        Category::Loras => ("loras", "LoRAs"),
+        Category::Models => match entry.family.to_ascii_lowercase().as_str() {
+            "minicpm5" => ("minicpm5", "MiniCPM5"),
+            "qwen4" => ("qwen4", "Qwen4"),
+            "nemochonk" => ("nemochonk", "NemoChonk"),
+            "inkling2" | "inkling" => ("inkling", "Inkling"),
+            "glimmer" | "hy4-flash" | "hy4" => ("glimmer", "Glimmer"),
+            "ling32" | "ling-3.2-air" => ("ling32", "Ling32"),
+            "qwen" | "swift" | "coder" | "unsloth" | "gyro" | "nvfp4" | "qwen38" => {
+                ("qwen3.8", "Qwen3.8")
+            }
+            _ => ("other", "Other"),
+        },
+    }
+}
+
+fn display_family_title(family: &str) -> String {
+    if let Some(spec) = families::find_family(family) {
+        return spec.title.to_string();
+    }
+    match family.to_ascii_lowercase().as_str() {
+        "inkling2" => "Inkling-2-Mini".to_string(),
+        "hy4-flash" => "Tencent Hy4-Flash".to_string(),
+        "ling32" => "inclusionAI Ling-3.2-Air".to_string(),
+        "qwen" => "Qwen3.8-Flash-Next (GSQ-RCO)".to_string(),
+        "swift" => "Swift 1.5 Qwen3.8-Flash-Next".to_string(),
+        "coder" => "Qwen3.8-Flash-Next Coder".to_string(),
+        "unsloth" => "Qwen3.8-Flash-Next (Unsloth)".to_string(),
+        "gyro" => "Qwen3.8-Flash-Next (Gyro)".to_string(),
+        "nvfp4" => "Qwen3.8-Flash-Next (NVFP4)".to_string(),
+        "qwen38" => "Qwen3.8".to_string(),
+        other => other.to_string(),
+    }
+}
+
 fn to_curated_entry(e: &CatalogEntry, local: &LocalAssets) -> CuratedEntry {
     let spec = families::find_family(e.family);
-    let family_title = spec
-        .map(|s| s.title.to_string())
-        .unwrap_or_else(|| e.family.to_string());
+    let family_title = display_family_title(e.family);
     let (group, group_title) = family_group(e.family, &family_title);
-    let vision = spec.is_some_and(|s| s.vision);
+    let vision = spec.is_some_and(|s| s.vision)
+        || matches!(e.family, "inkling2" | "hy4-flash" | "ling32");
+    let literal_file = e
+        .default_file
+        .filter(|f| !f.contains('*') && !f.contains('?') && !f.contains('/'))
+        .map(|f| f.to_ascii_lowercase());
+    let id_low = e.id.to_ascii_lowercase();
     let installed = local
         .models
         .iter()
@@ -474,7 +541,10 @@ fn to_curated_entry(e: &CatalogEntry, local: &LocalAssets) -> CuratedEntry {
         .chain(&local.loras)
         .any(|a| {
             let p = a.path.to_string_lossy().to_ascii_lowercase();
-            p.contains(&e.id.to_ascii_lowercase())
+            p.contains(&id_low)
+                || literal_file
+                    .as_deref()
+                    .is_some_and(|fname| p.ends_with(fname))
         });
     CuratedEntry {
         id: e.id,
@@ -494,19 +564,37 @@ fn to_curated_entry(e: &CatalogEntry, local: &LocalAssets) -> CuratedEntry {
     }
 }
 
-/// Port of `mtree.py:build` for displaying curated catalog entries grouped by family.
+/// Port of `mtree.py:build` for displaying curated catalog entries grouped by canonical Strata
+/// family (`MiniCPM5`, `Qwen4`, `NemoChonk`, `Inkling`, `Glimmer`, `Ling32`, `Qwen3.8`,
+/// `Drafters`, `LoRAs`).
 pub fn build_model_tree(entries: &[CuratedEntry]) -> Vec<ModelTreeNode> {
-    let mut group_order: Vec<String> = Vec::new();
-    let mut groups: BTreeMap<String, (String, Vec<String>, BTreeMap<String, (String, Vec<&CuratedEntry>)>)> =
-        BTreeMap::new();
+    let canonical_order = [
+        ("minicpm5", "MiniCPM5"),
+        ("qwen4", "Qwen4"),
+        ("nemochonk", "NemoChonk"),
+        ("inkling", "Inkling"),
+        ("glimmer", "Glimmer"),
+        ("ling32", "Ling32"),
+        ("qwen3.8", "Qwen3.8"),
+        ("drafters", "Drafters"),
+        ("loras", "LoRAs"),
+        ("other", "Other"),
+    ];
+
+    let mut groups: BTreeMap<
+        String,
+        (
+            String,
+            Vec<String>,
+            BTreeMap<String, (String, Vec<&CuratedEntry>)>,
+        ),
+    > = BTreeMap::new();
 
     for e in entries {
-        if !groups.contains_key(&e.group) {
-            group_order.push(e.group.clone());
-        }
+        let (gkey, gtitle) = tree_group_for_entry(e);
         let g = groups
-            .entry(e.group.clone())
-            .or_insert_with(|| (e.group_title.clone(), Vec::new(), BTreeMap::new()));
+            .entry(gkey.to_string())
+            .or_insert_with(|| (gtitle.to_string(), Vec::new(), BTreeMap::new()));
         if !g.2.contains_key(e.family) {
             g.1.push(e.family.to_string());
         }
@@ -518,14 +606,15 @@ pub fn build_model_tree(entries: &[CuratedEntry]) -> Vec<ModelTreeNode> {
     }
 
     let mut roots = Vec::new();
-    for gkey in group_order {
-        let Some((gtitle, fam_order, mut fam_map)) = groups.remove(&gkey) else {
+    for (gkey, _) in canonical_order {
+        let Some((gtitle, fam_order, mut fam_map)) = groups.remove(gkey) else {
             continue;
         };
-        if fam_order.len() == 1 && (gkey == fam_order[0] || gtitle == fam_map[&fam_order[0]].0) {
+        let total_entries: usize = fam_map.values().map(|(_, rows)| rows.len()).sum();
+        if fam_order.len() == 1 && !matches!(gkey, "drafters" | "loras") {
             let fkey = &fam_order[0];
-            let (ftitle, rows) = fam_map.remove(fkey).unwrap();
-            roots.push(family_node(fkey, &ftitle, rows, 0));
+            let (_, rows) = fam_map.remove(fkey).unwrap();
+            roots.push(family_node(fkey, &gtitle, rows, 0));
             continue;
         }
         let mut children = Vec::new();
@@ -537,7 +626,7 @@ pub fn build_model_tree(entries: &[CuratedEntry]) -> Vec<ModelTreeNode> {
         roots.push(ModelTreeNode {
             kind: TreeNodeKind::Group,
             key: format!("@group:{gkey}"),
-            label: format!("{gtitle}  ({} variants)", fam_order.len()),
+            label: format!("{gtitle}  ({total_entries})"),
             depth: 0,
             entry_id: None,
             children,
@@ -897,11 +986,94 @@ mod tests {
     #[test]
     fn curated_entries_and_tree_bridge_downloads_catalog() {
         let entries = curated_entries_with_local(&LocalAssets::default());
-        assert!(entries.iter().any(|e| e.id == "minicpm5-q4"));
-        assert!(entries.iter().any(|e| e.id == "minicpm5-dspark"));
-        assert!(entries.iter().any(|e| e.id == "qwen4-pi-lora"));
+        assert_eq!(entries.len(), downloads::CATALOG.len());
+        for id in [
+            "minicpm5-q4",
+            "qwen4-compact",
+            "nemochonk",
+            "inkling2-mini",
+            "glimmer",
+            "hy4-sq-64",
+            "ling32-sq-96",
+            "qwen38-q2-0",
+            "qwen38-swift-iq3-s",
+            "qwen38-coder-iq1-m",
+            "qwen38-ud-q4-k-xl",
+            "qwen38-gyro-s",
+            "qwen38-nvfp4-gptq",
+            "minicpm5-dspark",
+            "qwen4-mtp",
+            "nemochonk-dmtp5",
+            "inkling2-dflash2",
+            "ling32-mtp",
+            "qwen4-pi-lora",
+            "inkling2-hermes-lora",
+        ] {
+            assert!(
+                entries.iter().any(|e| e.id == id),
+                "missing bridged entry {id}"
+            );
+        }
+
         let tree = build_model_tree(&entries);
-        assert!(!tree.is_empty());
+        let root_labels: Vec<&str> = tree.iter().map(|n| n.label.as_str()).collect();
+        for expected in [
+            "MiniCPM5",
+            "Qwen4",
+            "NemoChonk",
+            "Inkling",
+            "Glimmer",
+            "Ling32",
+            "Qwen3.8",
+            "Drafters",
+            "LoRAs",
+        ] {
+            assert!(
+                root_labels.iter().any(|l| l.starts_with(expected)),
+                "missing tree root group {expected} in {root_labels:?}"
+            );
+        }
+
+        fn count_leaves(node: &ModelTreeNode) -> usize {
+            if node.kind == TreeNodeKind::Model {
+                1
+            } else {
+                node.children.iter().map(count_leaves).sum()
+            }
+        }
+        let leaf_count: usize = tree.iter().map(count_leaves).sum();
+        assert_eq!(leaf_count, entries.len());
+    }
+
+    #[test]
+    fn fit_for_entry_evaluates_against_hardware_summary() {
+        let entries = curated_entries_with_local(&LocalAssets::default());
+        let small_hw = HardwareSummary {
+            gpu_name: "Test 12GB".to_string(),
+            vendor: "nvidia".to_string(),
+            vram_mib: 12 * 1024,
+            ram_mib: 32 * 1024,
+            disk_free_gb: Some(200.0),
+            unified: false,
+            avx2: true,
+            gpus: Vec::new(),
+        };
+        let minicpm = entries.iter().find(|e| e.id == "minicpm5-q4").unwrap();
+        let (est, verdict, _) = fit_for_entry(minicpm, &small_hw);
+        assert!(est.known);
+        assert_eq!(verdict, FitVerdict::Fits);
+
+        let nemochonk = entries.iter().find(|e| e.id == "nemochonk").unwrap();
+        let (est_big, verdict_big, _) = fit_for_entry(nemochonk, &small_hw);
+        assert!(est_big.spill_gb > 0.0);
+        assert_eq!(verdict_big, FitVerdict::Slower);
+
+        let tiny_disk = HardwareSummary {
+            disk_free_gb: Some(5.0),
+            ..small_hw
+        };
+        let (_, verdict_disk, _) = fit_for_entry(minicpm, &tiny_disk);
+        assert_eq!(verdict_disk, FitVerdict::Disk);
     }
 
     #[test]

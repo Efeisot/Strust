@@ -32,6 +32,12 @@ pub const KV_MODES: &[&str] = &[
     "auto", "int8", "q4_0", "k8v4", "fp16", "fp8", "k8v8", "bf16", "q8_0",
 ];
 pub const EXPERT_SKIP_MODES: &[&str] = &["off", "medium"];
+pub const ANTHROPIC_THINKING_MODES: &[&str] = &["auto", "on_request", "always", "off"];
+pub const TAIL_SKIP_MODES: &[&str] = &["off", "turbo", "turbo-max"];
+pub const PLACEHOLDER_KEY: &str = "strata-local";
+pub const OUTPUT_CAP: u32 = 4096;
+pub const TESTED_CONTEXT: u32 = 32768;
+pub const COMPACT_AT: u32 = 15000;
 
 pub const INKLING_MAX_PARALLEL: u32 = 64;
 pub const PARALLEL_BY_VRAM: &[(f64, u32)] = &[(32.0, 4), (24.0, 3), (20.0, 2), (0.0, 1)];
@@ -140,6 +146,46 @@ pub const HARNESSES: &[HarnessInfo] = &[
         run_cmd: "",
     },
     HarnessInfo {
+        id: "roo-code",
+        title: "Roo Code",
+        speaks: "chat + tools",
+        tested: "OpenAI-compatible",
+        built_in: false,
+        run_cmd: "",
+    },
+    HarnessInfo {
+        id: "continue",
+        title: "Continue",
+        speaks: "chat + autocomplete",
+        tested: "OpenAI-compatible",
+        built_in: false,
+        run_cmd: "",
+    },
+    HarnessInfo {
+        id: "aider",
+        title: "Aider",
+        speaks: "chat + edit",
+        tested: "OpenAI-compatible",
+        built_in: false,
+        run_cmd: "aider --openai-api-base http://127.0.0.1:8080/v1 --model openai/<model>",
+    },
+    HarnessInfo {
+        id: "cursor",
+        title: "Cursor",
+        speaks: "chat + tools",
+        tested: "OpenAI-compatible",
+        built_in: false,
+        run_cmd: "",
+    },
+    HarnessInfo {
+        id: "openai",
+        title: "OpenAI-compatible",
+        speaks: "chat + responses + tools",
+        tested: "OpenAI v1 API",
+        built_in: false,
+        run_cmd: "curl http://127.0.0.1:8080/v1/chat/completions ...",
+    },
+    HarnessInfo {
         id: "omp",
         title: "oh-my-pi (omp)",
         speaks: "chat + tools",
@@ -204,6 +250,37 @@ pub const PLAIN_PARAMS: &[(&str, &str)] = &[
     ("--gpu", "Which graphics card to use."),
     ("--gpu-roles", "A role for each graphics card: main, helper or off."),
     ("--gpus", "Which graphics cards to use together."),
+];
+
+/// Extended quick-reference list of known engine flags and env vars for Menu 8 (`Advanced`).
+/// Tuple: `(flag_or_env, description, experimental)`.
+pub const KNOWN_EXTRA_FLAGS: &[(&str, &str, bool)] = &[
+    ("--prefill", "Prompt tokens read in one batch (auto picks for your card).", false),
+    ("--expert-cache", "How many model experts stay in VRAM (auto = max that fit).", false),
+    ("--kv-resident", "MiB or fraction of conversation KV cache kept in VRAM.", false),
+    ("--spec", "Draft tokens guessed ahead per speculative verify step.", false),
+    ("--spec-min-p", "Minimum draft confidence before accepting a speculated token.", false),
+    ("--mtp", "Multi-token prediction draft layer mode (auto/on/off).", false),
+    ("--suffix-draft", "Guess next tokens from repeated text in the conversation.", false),
+    ("--adapt-every", "How often expert residency cache is rebalanced.", false),
+    ("--pcie-frac", "Fraction of PCIe bandwidth reserved for expert transfers.", false),
+    ("--skip-tau", "Ling-3.2-Air expert-skip threshold (e.g. 0.05 for medium).", true),
+    ("--prefetch", "Lookahead expert prefetching (on/off).", false),
+    ("--expert-host", "Host RAM buffer size for Hy4-Flash experts.", true),
+    ("--temperature", "Sampling temperature override (e.g. 0.7 or 0.0).", false),
+    ("--top-p", "Nucleus sampling threshold override (0.0-1.0).", false),
+    ("--top-k", "Top-K sampling cap override.", false),
+    ("--min-p", "Min-P sampling threshold override (0.0-1.0).", false),
+    ("--repeat-penalty", "Repetition penalty multiplier override.", false),
+    ("--seed", "Deterministic RNG seed for reproducible output.", false),
+    ("--anthropic-thinking", "Anthropic endpoint thinking policy (on_request/always/off).", false),
+    ("--conversation-cache-min-tokens", "Keep small side requests from evicting main cache (e.g. 2048).", false),
+    ("--conversation-cache-slots", "Number of parked conversation cache slots (e.g. 8).", false),
+    ("STRATA_PIN_BY_NEED", "Pin host pages on demand to reduce startup RSS (0/1).", false),
+    ("STRATA_DETERMINISTIC", "Enable deterministic kernels for repeatable outputs (0/1).", true),
+    ("STRATA_INK_FAST_KERNELS", "Enable Inkling-2-Mini fast kernels (0/1).", true),
+    ("STRATA_INK_TAIL_SKIP", "Inkling-2-Mini tail-skip speed mode (turbo / turbo-max).", true),
+    ("STRATA_KQP_PARALLEL", "Wide-window Qwen4 parallel slot override.", true),
 ];
 
 /// Multi-value flags that keep their word value when converting `extra` to argv.
@@ -297,14 +374,19 @@ pub struct PresetConfig {
     pub context: Option<u32>,
     pub gen: Option<u32>,
     pub kv: Option<String>,
+    pub kv_resident: Option<String>,
     pub ple: Option<String>,
     pub thinking: Option<String>,
     pub effort: Option<String>,
     #[serde(rename = "loop")]
     pub loop_mode: Option<String>,
+    pub anthropic_thinking: Option<String>,
+    pub conversation_cache_min_tokens: Option<u32>,
+    pub conversation_cache_slots: Option<u32>,
 
     // --- 5. Pictures (Vision) ---
     pub vision: Option<String>,
+    pub vision_mmproj: Option<String>,
 
     // --- 6. Parallel (Concurrency & Tiering) ---
     pub parallel: Option<u32>,
@@ -313,6 +395,10 @@ pub struct PresetConfig {
     pub expert_skip: Option<String>,
     pub turbo_ssd: bool,
     pub resident_experts: bool,
+    pub prefill: Option<u32>,
+    pub expert_cache: Option<String>,
+    pub adapt_every: Option<u32>,
+    pub pcie_frac: Option<f64>,
 
     // --- 7. Tuning (Auto-tune & Drafting/Speculative) ---
     pub tune: String,
@@ -325,6 +411,12 @@ pub struct PresetConfig {
     pub draft_model: Option<String>,
     pub draft_window: Option<u8>,
     pub draft_conf: Option<f64>,
+    pub spec: Option<u32>,
+    pub spec_min_p: Option<f64>,
+    pub suffix_draft: bool,
+    pub deterministic: bool,
+    pub fast_kernels: bool,
+    pub tail_skip: Option<String>,
 
     // --- 8. Advanced (Extra Flags & Diagnostics) ---
     pub extra: BTreeMap<String, String>,
@@ -370,17 +462,26 @@ impl Default for PresetConfig {
             context: Some(32768),
             gen: None,
             kv: None,
+            kv_resident: None,
             ple: None,
             thinking: None,
             effort: None,
             loop_mode: None,
+            anthropic_thinking: None,
+            conversation_cache_min_tokens: None,
+            conversation_cache_slots: None,
             vision: None,
+            vision_mmproj: None,
             parallel: None,
             tier: None,
             ram_budget: None,
             expert_skip: None,
             turbo_ssd: false,
             resident_experts: false,
+            prefill: None,
+            expert_cache: None,
+            adapt_every: None,
+            pcie_frac: None,
             tune: "skip".to_string(),
             tune_allow_small: false,
             drafting: None,
@@ -391,6 +492,12 @@ impl Default for PresetConfig {
             draft_model: None,
             draft_window: Some(7),
             draft_conf: Some(0.5),
+            spec: None,
+            spec_min_p: None,
+            suffix_draft: false,
+            deterministic: false,
+            fast_kernels: false,
+            tail_skip: None,
             extra: BTreeMap::new(),
             show_plan: false,
             dry_run: false,
@@ -914,28 +1021,80 @@ impl PresetConfig {
                         experimental: false,
                         secret: false,
                     },
+                    SettingField {
+                        id: "kv_resident",
+                        label: "KV resident",
+                        help: "How much conversation KV memory stays pinned in VRAM (e.g. auto, 4096, 1.0).",
+                        kind: SettingKind::Text,
+                        experimental: false,
+                        secret: false,
+                    },
+                    SettingField {
+                        id: "anthropic_thinking",
+                        label: "Anthropic thinking",
+                        help: "Claude Code helper/compaction thinking mode (auto/on_request/always/off).",
+                        kind: SettingKind::Choice {
+                            options: opt_eq(ANTHROPIC_THINKING_MODES),
+                        },
+                        experimental: false,
+                        secret: false,
+                    },
+                    SettingField {
+                        id: "conversation_cache_min_tokens",
+                        label: "Conv cache min tok",
+                        help: "Prevent tiny side requests (titles, summaries) from evicting parked conversations (e.g. 2048).",
+                        kind: SettingKind::Int {
+                            min: Some(0),
+                            max: Some(65536),
+                            step: 512,
+                        },
+                        experimental: false,
+                        secret: false,
+                    },
+                    SettingField {
+                        id: "conversation_cache_slots",
+                        label: "Conv cache slots",
+                        help: "Number of parked conversation cache slots (0/auto = default, e.g. 8).",
+                        kind: SettingKind::Int {
+                            min: Some(0),
+                            max: Some(64),
+                            step: 1,
+                        },
+                        experimental: false,
+                        secret: false,
+                    },
                 ],
             },
             SettingSection {
                 id: "pictures",
                 title: "Pictures",
-                summary: "Image understanding / vision projector placement.",
-                fields: vec![SettingField {
-                    id: "vision",
-                    label: "Read pictures",
-                    help: "Vision reader mode: auto (model default), off, on, gpu (VRAM), or cpu (zero VRAM).",
-                    kind: SettingKind::Choice {
-                        options: vec![
-                            opt("auto", "auto (default)"),
-                            opt("off", "off (text only)"),
-                            opt("on", "on"),
-                            opt("gpu", "on (GPU reader)"),
-                            opt("cpu", "on (CPU reader)"),
-                        ],
+                summary: "Image understanding / vision projector placement and optional mmproj file.",
+                fields: vec![
+                    SettingField {
+                        id: "vision",
+                        label: "Read pictures",
+                        help: "Vision reader mode: auto (model default), off, on, gpu (VRAM), or cpu (zero VRAM).",
+                        kind: SettingKind::Choice {
+                            options: vec![
+                                opt("auto", "auto (default)"),
+                                opt("off", "off (text only)"),
+                                opt("on", "on"),
+                                opt("gpu", "on (GPU reader)"),
+                                opt("cpu", "on (CPU reader)"),
+                            ],
+                        },
+                        experimental: false,
+                        secret: false,
                     },
-                    experimental: false,
-                    secret: false,
-                }],
+                    SettingField {
+                        id: "vision_mmproj",
+                        label: "Vision mmproj file",
+                        help: "Optional explicit path to an mmproj .gguf or vision shard beside the model.",
+                        kind: SettingKind::Path,
+                        experimental: false,
+                        secret: false,
+                    },
+                ],
             },
             SettingSection {
                 id: "parallel",
@@ -999,6 +1158,50 @@ impl PresetConfig {
                         label: "Resident experts",
                         help: "Hy4-Flash: split trunk experts across GPU and RAM.",
                         kind: SettingKind::Bool,
+                        experimental: false,
+                        secret: false,
+                    },
+                    SettingField {
+                        id: "prefill",
+                        label: "Prefill chunk",
+                        help: "Prompt tokens processed in one batch (--prefill; 0/auto picks for your card).",
+                        kind: SettingKind::Int {
+                            min: Some(0),
+                            max: Some(131_072),
+                            step: 256,
+                        },
+                        experimental: false,
+                        secret: false,
+                    },
+                    SettingField {
+                        id: "expert_cache",
+                        label: "Expert cache",
+                        help: "Experts kept in VRAM (--expert-cache; auto picks the max that fit).",
+                        kind: SettingKind::Text,
+                        experimental: false,
+                        secret: false,
+                    },
+                    SettingField {
+                        id: "adapt_every",
+                        label: "Adapt every (tok)",
+                        help: "How often the engine rebalances cached experts (--adapt-every; 0/auto = default).",
+                        kind: SettingKind::Int {
+                            min: Some(0),
+                            max: Some(65536),
+                            step: 64,
+                        },
+                        experimental: false,
+                        secret: false,
+                    },
+                    SettingField {
+                        id: "pcie_frac",
+                        label: "PCIe fraction",
+                        help: "Fraction of PCIe link used to stream experts (--pcie-frac, 0.1-1.0).",
+                        kind: SettingKind::Float {
+                            min: Some(0.05),
+                            max: Some(1.0),
+                            step: 0.05,
+                        },
                         experimental: false,
                         secret: false,
                     },
@@ -1111,6 +1314,64 @@ impl PresetConfig {
                             step: 1,
                         },
                         experimental: false,
+                        secret: false,
+                    },
+                    SettingField {
+                        id: "spec",
+                        label: "Speculate ahead",
+                        help: "Tokens the draft layer proposes per step (--spec; 0/auto = default).",
+                        kind: SettingKind::Int {
+                            min: Some(0),
+                            max: Some(32),
+                            step: 1,
+                        },
+                        experimental: false,
+                        secret: false,
+                    },
+                    SettingField {
+                        id: "spec_min_p",
+                        label: "Spec min prob",
+                        help: "Minimum confidence for speculative draft acceptance (--spec-min-p, 0.0-1.0).",
+                        kind: SettingKind::Float {
+                            min: Some(0.0),
+                            max: Some(1.0),
+                            step: 0.05,
+                        },
+                        experimental: false,
+                        secret: false,
+                    },
+                    SettingField {
+                        id: "suffix_draft",
+                        label: "Suffix drafting",
+                        help: "Guess next words from repeated text already in the conversation (--suffix-draft).",
+                        kind: SettingKind::Bool,
+                        experimental: false,
+                        secret: false,
+                    },
+                    SettingField {
+                        id: "tail_skip",
+                        label: "Tail skip (turbo)",
+                        help: "Inkling-2-Mini tail-skip mode: off, turbo, or turbo-max (faster, may change answers).",
+                        kind: SettingKind::Choice {
+                            options: opt_eq(TAIL_SKIP_MODES),
+                        },
+                        experimental: true,
+                        secret: false,
+                    },
+                    SettingField {
+                        id: "deterministic",
+                        label: "Deterministic",
+                        help: "Enable deterministic kernels for repeatable outputs (--deterministic).",
+                        kind: SettingKind::Bool,
+                        experimental: true,
+                        secret: false,
+                    },
+                    SettingField {
+                        id: "fast_kernels",
+                        label: "Fast kernels",
+                        help: "Enable Inkling-2-Mini fast kernels (--fast-kernels).",
+                        kind: SettingKind::Bool,
+                        experimental: true,
                         secret: false,
                     },
                 ],
@@ -1234,14 +1495,19 @@ impl PresetConfig {
                     SettingField {
                         id: "harness",
                         label: "Connect harness",
-                        help: "Target coding harness for `strata connect` config generation.",
+                        help: "Target coding harness for live connection snippet & `strata connect` config.",
                         kind: SettingKind::Choice {
                             options: vec![
-                                opt("auto", "none"),
-                                opt("opencode", "OpenCode"),
-                                opt("codex", "Codex CLI"),
+                                opt("auto", "OpenAI-compatible"),
                                 opt("claude-code", "Claude Code"),
+                                opt("codex", "Codex"),
+                                opt("opencode", "OpenCode"),
                                 opt("cline", "Cline"),
+                                opt("roo-code", "Roo Code"),
+                                opt("continue", "Continue"),
+                                opt("aider", "Aider"),
+                                opt("cursor", "Cursor"),
+                                opt("openai", "OpenAI-compatible"),
                                 opt("omp", "oh-my-pi (omp)"),
                                 opt("pi", "pi (pi.dev)"),
                                 opt("hermes", "Hermes Agent"),
@@ -1323,13 +1589,31 @@ impl PresetConfig {
             "thinking" => self.thinking.clone().unwrap_or_else(|| "auto".to_string()),
             "effort" => self.effort.clone().unwrap_or_else(|| "auto".to_string()),
             "loop_mode" => self.loop_mode.clone().unwrap_or_else(|| "auto".to_string()),
+            "kv_resident" => self.kv_resident.clone().unwrap_or_default(),
+            "anthropic_thinking" => self
+                .anthropic_thinking
+                .clone()
+                .unwrap_or_else(|| "auto".to_string()),
+            "conversation_cache_min_tokens" => self
+                .conversation_cache_min_tokens
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+            "conversation_cache_slots" => self
+                .conversation_cache_slots
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
             "vision" => self.vision.clone().unwrap_or_else(|| "auto".to_string()),
+            "vision_mmproj" => self.vision_mmproj.clone().unwrap_or_default(),
             "parallel" => self.parallel.map(|v| v.to_string()).unwrap_or_default(),
             "tier" => self.tier.clone().unwrap_or_else(|| "auto".to_string()),
             "ram_budget" => self.ram_budget.map(|v| format!("{v}")).unwrap_or_default(),
             "expert_skip" => self.expert_skip.clone().unwrap_or_else(|| "auto".to_string()),
             "turbo_ssd" => bool_word(self.turbo_ssd).to_string(),
             "resident_experts" => bool_word(self.resident_experts).to_string(),
+            "prefill" => self.prefill.map(|v| v.to_string()).unwrap_or_default(),
+            "expert_cache" => self.expert_cache.clone().unwrap_or_default(),
+            "adapt_every" => self.adapt_every.map(|v| v.to_string()).unwrap_or_default(),
+            "pcie_frac" => self.pcie_frac.map(|v| format!("{v:.2}")).unwrap_or_default(),
             "tune" => self.tune.clone(),
             "tune_allow_small" => bool_word(self.tune_allow_small).to_string(),
             "drafting" => self.drafting.clone().unwrap_or_else(|| "auto".to_string()),
@@ -1340,6 +1624,12 @@ impl PresetConfig {
             "draft_conf" => self.draft_conf.map(|v| format!("{v:.2}")).unwrap_or_default(),
             "dfly_model" => self.dfly_model.clone().unwrap_or_default(),
             "draft_tokens" => self.draft_tokens.map(|v| v.to_string()).unwrap_or_default(),
+            "spec" => self.spec.map(|v| v.to_string()).unwrap_or_default(),
+            "spec_min_p" => self.spec_min_p.map(|v| format!("{v:.2}")).unwrap_or_default(),
+            "suffix_draft" => bool_word(self.suffix_draft).to_string(),
+            "tail_skip" => self.tail_skip.clone().unwrap_or_else(|| "off".to_string()),
+            "deterministic" => bool_word(self.deterministic).to_string(),
+            "fast_kernels" => bool_word(self.fast_kernels).to_string(),
             "extra" => self
                 .extra
                 .iter()
@@ -1452,7 +1742,27 @@ impl PresetConfig {
             "thinking" => self.thinking.clone().unwrap_or_else(|| "auto".to_string()),
             "effort" => self.effort.clone().unwrap_or_else(|| "auto".to_string()),
             "loop_mode" => self.loop_mode.clone().unwrap_or_else(|| "auto".to_string()),
+            "kv_resident" => self
+                .kv_resident
+                .clone()
+                .unwrap_or_else(|| "auto".to_string()),
+            "anthropic_thinking" => self
+                .anthropic_thinking
+                .clone()
+                .unwrap_or_else(|| "auto".to_string()),
+            "conversation_cache_min_tokens" => self
+                .conversation_cache_min_tokens
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "auto".to_string()),
+            "conversation_cache_slots" => self
+                .conversation_cache_slots
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "auto".to_string()),
             "vision" => self.vision.clone().unwrap_or_else(|| "auto".to_string()),
+            "vision_mmproj" => self
+                .vision_mmproj
+                .clone()
+                .unwrap_or_else(|| "(auto)".to_string()),
             "parallel" => self
                 .parallel
                 .map(|v| format!("{v} req"))
@@ -1465,6 +1775,22 @@ impl PresetConfig {
             "expert_skip" => self.expert_skip.clone().unwrap_or_else(|| "auto".to_string()),
             "turbo_ssd" => bool_word(self.turbo_ssd).to_string(),
             "resident_experts" => bool_word(self.resident_experts).to_string(),
+            "prefill" => self
+                .prefill
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "auto".to_string()),
+            "expert_cache" => self
+                .expert_cache
+                .clone()
+                .unwrap_or_else(|| "auto".to_string()),
+            "adapt_every" => self
+                .adapt_every
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "auto".to_string()),
+            "pcie_frac" => self
+                .pcie_frac
+                .map(|v| format!("{v:.2}"))
+                .unwrap_or_else(|| "auto".to_string()),
             "tune" => self.tune.clone(),
             "tune_allow_small" => bool_word(self.tune_allow_small).to_string(),
             "drafting" => self.drafting.clone().unwrap_or_else(|| "auto".to_string()),
@@ -1490,6 +1816,18 @@ impl PresetConfig {
                 .draft_tokens
                 .map(|v| v.to_string())
                 .unwrap_or_else(|| "auto".to_string()),
+            "spec" => self
+                .spec
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "auto".to_string()),
+            "spec_min_p" => self
+                .spec_min_p
+                .map(|v| format!("{v:.2}"))
+                .unwrap_or_else(|| "auto".to_string()),
+            "suffix_draft" => bool_word(self.suffix_draft).to_string(),
+            "tail_skip" => self.tail_skip.clone().unwrap_or_else(|| "off".to_string()),
+            "deterministic" => bool_word(self.deterministic).to_string(),
+            "fast_kernels" => bool_word(self.fast_kernels).to_string(),
             "extra" => fmt_extra(&self.extra),
             "show_plan" => bool_word(self.show_plan).to_string(),
             "dry_run" => bool_word(self.dry_run).to_string(),
@@ -1507,7 +1845,14 @@ impl PresetConfig {
                 .discovery_port
                 .map(|v| v.to_string())
                 .unwrap_or_else(|| "default".to_string()),
-            "harness" => self.harness.clone().unwrap_or_else(|| "none".to_string()),
+            "harness" => match self.harness.as_deref() {
+                None | Some("auto") => "OpenAI-compatible".to_string(),
+                Some(id) => HARNESSES
+                    .iter()
+                    .find(|h| h.id.eq_ignore_ascii_case(id))
+                    .map(|h| h.title.to_string())
+                    .unwrap_or_else(|| id.to_string()),
+            },
             _ => "(unknown)".to_string(),
         }
     }
@@ -1705,6 +2050,36 @@ impl PresetConfig {
                 }
                 self.loop_mode = v;
             }
+            "kv_resident" => self.kv_resident = parse_opt_choice(trimmed),
+            "anthropic_thinking" => {
+                let v = parse_opt_choice(trimmed);
+                if let Some(ref s) = v {
+                    if !ANTHROPIC_THINKING_MODES.contains(&s.as_str()) {
+                        return Err(format!("invalid anthropic_thinking '{s}'"));
+                    }
+                }
+                self.anthropic_thinking = v;
+            }
+            "conversation_cache_min_tokens" => {
+                self.conversation_cache_min_tokens = parse_opt_i64(
+                    trimmed,
+                    Some(0),
+                    Some(65536),
+                    "conversation_cache_min_tokens",
+                )?
+                .filter(|&n| n > 0)
+                .map(|n| n as u32);
+            }
+            "conversation_cache_slots" => {
+                self.conversation_cache_slots = parse_opt_i64(
+                    trimmed,
+                    Some(0),
+                    Some(64),
+                    "conversation_cache_slots",
+                )?
+                .filter(|&n| n > 0)
+                .map(|n| n as u32);
+            }
             "vision" => {
                 let v = parse_opt_choice(trimmed);
                 if let Some(ref s) = v {
@@ -1714,6 +2089,7 @@ impl PresetConfig {
                 }
                 self.vision = v;
             }
+            "vision_mmproj" => self.vision_mmproj = parse_opt_text(trimmed),
             "parallel" => {
                 self.parallel = parse_opt_i64(trimmed, Some(0), Some(64), "parallel")?
                     .filter(|&n| n > 0)
@@ -1743,6 +2119,20 @@ impl PresetConfig {
             }
             "turbo_ssd" => self.turbo_ssd = parse_bool(trimmed)?,
             "resident_experts" => self.resident_experts = parse_bool(trimmed)?,
+            "prefill" => {
+                self.prefill = parse_opt_i64(trimmed, Some(0), Some(131_072), "prefill")?
+                    .filter(|&n| n > 0)
+                    .map(|n| n as u32);
+            }
+            "expert_cache" => self.expert_cache = parse_opt_choice(trimmed),
+            "adapt_every" => {
+                self.adapt_every = parse_opt_i64(trimmed, Some(0), Some(65536), "adapt_every")?
+                    .filter(|&n| n > 0)
+                    .map(|n| n as u32);
+            }
+            "pcie_frac" => {
+                self.pcie_frac = parse_opt_f64(trimmed, Some(0.05), Some(1.0), "pcie_frac")?;
+            }
             "tune" => {
                 let low = trimmed.to_ascii_lowercase();
                 if !TUNE_MODES.contains(&low.as_str()) {
@@ -1799,6 +2189,27 @@ impl PresetConfig {
                     .filter(|&n| n > 0)
                     .map(|n| n as u32);
             }
+            "spec" => {
+                self.spec = parse_opt_i64(trimmed, Some(0), Some(32), "spec")?
+                    .filter(|&n| n > 0)
+                    .map(|n| n as u32);
+            }
+            "spec_min_p" => {
+                self.spec_min_p = parse_opt_f64(trimmed, Some(0.0), Some(1.0), "spec_min_p")?;
+            }
+            "suffix_draft" => self.suffix_draft = parse_bool(trimmed)?,
+            "tail_skip" => {
+                let low = trimmed.to_ascii_lowercase();
+                if low.is_empty() || low == "off" || low == "none" {
+                    self.tail_skip = None;
+                } else if TAIL_SKIP_MODES.contains(&low.as_str()) {
+                    self.tail_skip = Some(low);
+                } else {
+                    return Err(format!("invalid tail_skip '{trimmed}' (expected off, turbo, or turbo-max)"));
+                }
+            }
+            "deterministic" => self.deterministic = parse_bool(trimmed)?,
+            "fast_kernels" => self.fast_kernels = parse_bool(trimmed)?,
             "extra" => self.extra = parse_extra_csv(trimmed)?,
             "show_plan" => self.show_plan = parse_bool(trimmed)?,
             "dry_run" => self.dry_run = parse_bool(trimmed)?,
@@ -1876,13 +2287,26 @@ impl PresetConfig {
             "thinking" => self.thinking = def.thinking,
             "effort" => self.effort = def.effort,
             "loop_mode" => self.loop_mode = def.loop_mode,
+            "kv_resident" => self.kv_resident = def.kv_resident,
+            "anthropic_thinking" => self.anthropic_thinking = def.anthropic_thinking,
+            "conversation_cache_min_tokens" => {
+                self.conversation_cache_min_tokens = def.conversation_cache_min_tokens
+            }
+            "conversation_cache_slots" => {
+                self.conversation_cache_slots = def.conversation_cache_slots
+            }
             "vision" => self.vision = def.vision,
+            "vision_mmproj" => self.vision_mmproj = def.vision_mmproj,
             "parallel" => self.parallel = def.parallel,
             "tier" => self.tier = def.tier,
             "ram_budget" => self.ram_budget = def.ram_budget,
             "expert_skip" => self.expert_skip = def.expert_skip,
             "turbo_ssd" => self.turbo_ssd = def.turbo_ssd,
             "resident_experts" => self.resident_experts = def.resident_experts,
+            "prefill" => self.prefill = def.prefill,
+            "expert_cache" => self.expert_cache = def.expert_cache,
+            "adapt_every" => self.adapt_every = def.adapt_every,
+            "pcie_frac" => self.pcie_frac = def.pcie_frac,
             "tune" => self.tune = def.tune,
             "tune_allow_small" => self.tune_allow_small = def.tune_allow_small,
             "drafting" => self.drafting = def.drafting,
@@ -1893,6 +2317,12 @@ impl PresetConfig {
             "draft_conf" => self.draft_conf = def.draft_conf,
             "dfly_model" => self.dfly_model = def.dfly_model,
             "draft_tokens" => self.draft_tokens = def.draft_tokens,
+            "spec" => self.spec = def.spec,
+            "spec_min_p" => self.spec_min_p = def.spec_min_p,
+            "suffix_draft" => self.suffix_draft = def.suffix_draft,
+            "tail_skip" => self.tail_skip = def.tail_skip,
+            "deterministic" => self.deterministic = def.deterministic,
+            "fast_kernels" => self.fast_kernels = def.fast_kernels,
             "extra" => self.extra = def.extra,
             "show_plan" => self.show_plan = def.show_plan,
             "dry_run" => self.dry_run = def.dry_run,
@@ -2038,6 +2468,31 @@ impl PresetConfig {
                     parts.push(m);
                 }
             }
+            if let Some(ref sn) = self.served_model_name {
+                parts.push(format!("--served-model-name \"{sn}\""));
+            }
+            if let Some(ref lora) = self.lora {
+                let spec = match self.lora_scale {
+                    Some(sc) if (sc - 1.0).abs() > 1e-6 => format!("{lora}:{sc:.2}"),
+                    _ => lora.clone(),
+                };
+                parts.push(format!("--lora \"{spec}\""));
+            }
+            if let Some(v) = self.vram_mib {
+                parts.push(format!("--vram-mib {v}"));
+            }
+            if let Some(v) = self.vram_reserve_mib {
+                parts.push(format!("--vram-reserve-mib {v}"));
+            }
+            if let Some(v) = self.gpu_usage_limit {
+                parts.push(format!("--gpu-usage-limit {v}"));
+            }
+            if self.cpu_only {
+                parts.push("--cpu-only".to_string());
+            }
+            if self.no_mmap {
+                parts.push("--no-mmap".to_string());
+            }
             if let Some(d) = &self.data_dir {
                 parts.push(format!("--data-dir \"{d}\""));
             }
@@ -2056,20 +2511,50 @@ impl PresetConfig {
             if let Some(df) = &self.dfly_model {
                 parts.push(format!("--dfly-model \"{df}\""));
             }
+            if let Some(ref dm) = self.draft_model {
+                parts.push(format!("--draft \"{dm}\""));
+                if let Some(w) = self.draft_window {
+                    parts.push(format!("--draft-window {w}"));
+                }
+                if let Some(c) = self.draft_conf {
+                    parts.push(format!("--draft-conf {c:.2}"));
+                }
+            }
             if self.resident_experts {
                 parts.push("--resident-experts".to_string());
             }
             if let Some(ctx) = self.context {
                 parts.push(format!("--context {}", context_label(Some(ctx)).to_ascii_lowercase()));
             }
+            if let Some(g) = self.gen {
+                parts.push(format!("--gen {g}"));
+            }
             if let Some(kv) = &self.kv {
                 parts.push(format!("--kv {kv}"));
+            }
+            if let Some(ref kvr) = self.kv_resident {
+                parts.push(format!("--kv-resident {kvr}"));
             }
             if let Some(v) = &self.vision {
                 parts.push(format!("--vision {v}"));
             }
+            if let Some(ref mp) = self.vision_mmproj {
+                parts.push(format!("--mmproj \"{mp}\""));
+            }
             if let Some(p) = self.parallel {
                 parts.push(format!("--parallel {p}"));
+            }
+            if let Some(pf) = self.prefill {
+                parts.push(format!("--prefill {pf}"));
+            }
+            if let Some(ref ec) = self.expert_cache {
+                parts.push(format!("--expert-cache {ec}"));
+            }
+            if let Some(ae) = self.adapt_every {
+                parts.push(format!("--adapt-every {ae}"));
+            }
+            if let Some(fr) = self.pcie_frac {
+                parts.push(format!("--pcie-frac {fr:.2}"));
             }
             if let Some(m) = &self.mtp {
                 parts.push(format!("--mtp {m}"));
@@ -2079,6 +2564,24 @@ impl PresetConfig {
             }
             if let Some(dv) = &self.draft_vocab {
                 parts.push(format!("--draft-vocab {dv}"));
+            }
+            if let Some(sp) = self.spec {
+                parts.push(format!("--spec {sp}"));
+            }
+            if let Some(smp) = self.spec_min_p {
+                parts.push(format!("--spec-min-p {smp:.2}"));
+            }
+            if self.suffix_draft {
+                parts.push("--suffix-draft".to_string());
+            }
+            if let Some(ref ts) = self.tail_skip {
+                parts.push(format!("--{ts}"));
+            }
+            if self.deterministic {
+                parts.push("--deterministic".to_string());
+            }
+            if self.fast_kernels {
+                parts.push("--fast-kernels".to_string());
             }
             if let Some(se) = &self.split_engine {
                 parts.push(format!("--split-engine {se}"));
@@ -2091,6 +2594,15 @@ impl PresetConfig {
             }
             if let Some(lp) = &self.loop_mode {
                 parts.push(format!("--loop {lp}"));
+            }
+            if let Some(ref at) = self.anthropic_thinking {
+                parts.push(format!("--set anthropic-thinking={at}"));
+            }
+            if let Some(mt) = self.conversation_cache_min_tokens {
+                parts.push(format!("--conversation-cache-min-tokens {mt}"));
+            }
+            if let Some(cs) = self.conversation_cache_slots {
+                parts.push(format!("--conversation-cache-slots {cs}"));
             }
             if let Some(ple) = &self.ple {
                 parts.push(format!("--ple {ple}"));
@@ -2126,6 +2638,25 @@ impl PresetConfig {
                 parts.push(format!("--access {}", self.access));
             }
             parts.push(format!("--port {}", self.port));
+            if self.no_key {
+                parts.push("--no-api-key".to_string());
+            } else if self.api_key.as_deref().is_some_and(|k| !k.is_empty()) {
+                parts.push("--api-key <set>".to_string());
+            }
+            if self.qr {
+                parts.push("--qr".to_string());
+            }
+            if self.no_discovery {
+                parts.push("--no-discovery".to_string());
+            } else if let Some(dp) = self.discovery_port {
+                parts.push(format!("--discovery-port {dp}"));
+            }
+            if self.show_plan {
+                parts.push("--show-plan".to_string());
+            }
+            if self.dry_run {
+                parts.push("--dry-run".to_string());
+            }
             if let Some(ref roles) = self.gpu_roles {
                 let mut pairs: Vec<(i64, &str)> = roles
                     .iter()
@@ -2573,6 +3104,241 @@ pub fn parse_engine_help(text: &str) -> Vec<EngineParam> {
         .collect()
 }
 
+/// Generate a local bearer API key (`sk-strata-...`) matching Strata's `access.py:new_key` format.
+pub fn generate_api_key() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let pid = std::process::id() as u64;
+    let c = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut x = nanos ^ pid.rotate_left(17) ^ c.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 31;
+    let y = x.rotate_left(29) ^ nanos.wrapping_mul(0x517c_c1b7_2722_0a95);
+    format!("sk-strata-{x:016x}{:08x}", y & 0xffff_ffff)
+}
+
+/// Live copy-ready coding harness connection snippet (ported from `harness.py`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HarnessSnippet {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub target_file: &'static str,
+    pub base_url: String,
+    pub model: String,
+    pub api_key_display: String,
+    pub snippet: String,
+}
+
+fn compact_at(ctx: u32) -> u32 {
+    let input_limit = ctx.saturating_sub(OUTPUT_CAP).max(1024);
+    let tested_limit = TESTED_CONTEXT - OUTPUT_CAP;
+    COMPACT_AT.max(((input_limit as u64 * COMPACT_AT as u64) / tested_limit as u64) as u32)
+}
+
+fn output_cap(ctx: u32) -> u32 {
+    OUTPUT_CAP.max(ctx / 8)
+}
+
+/// Build a copy-ready connection snippet for Menu 9 (`Access`) matching `strata_cli/launch/harness.py`.
+pub fn harness_connection_snippet(
+    harness_id: Option<&str>,
+    url_root: &str,
+    model: &str,
+    api_key: Option<&str>,
+    no_key: bool,
+    context: Option<u32>,
+) -> HarnessSnippet {
+    let root = url_root.trim().trim_end_matches('/');
+    let root = root
+        .strip_suffix("/v1")
+        .or_else(|| root.strip_suffix("/V1"))
+        .unwrap_or(root)
+        .trim_end_matches('/');
+    let base_v1 = format!("{root}/v1");
+    let model_name = if model.trim().is_empty() {
+        "strata"
+    } else {
+        model.trim()
+    };
+    let key_display = if no_key || api_key.as_deref().is_none_or(str::is_empty) {
+        PLACEHOLDER_KEY.to_string()
+    } else {
+        mask_key(api_key)
+    };
+    let ctx = context.unwrap_or(TESTED_CONTEXT);
+    let out_cap = output_cap(ctx);
+    let compact = compact_at(ctx);
+    let id_norm = harness_id
+        .unwrap_or("openai")
+        .trim()
+        .to_ascii_lowercase();
+
+    match id_norm.as_str() {
+        "claude-code" | "claude" => HarnessSnippet {
+            id: "claude-code",
+            title: "Claude Code",
+            target_file: "~/.claude/settings.json",
+            base_url: root.to_string(),
+            model: model_name.to_string(),
+            api_key_display: key_display.clone(),
+            snippet: format!(
+                "ANTHROPIC_BASE_URL={root} \\\nANTHROPIC_AUTH_TOKEN={key_display} \\\nANTHROPIC_MODEL={model_name} \\\nCLAUDE_CODE_MAX_CONTEXT_TOKENS={ctx} CLAUDE_CODE_MAX_OUTPUT_TOKENS={out_cap} claude"
+            ),
+        },
+        "codex" => HarnessSnippet {
+            id: "codex",
+            title: "Codex",
+            target_file: "~/.codex/config.toml",
+            base_url: base_v1.clone(),
+            model: model_name.to_string(),
+            api_key_display: key_display.clone(),
+            snippet: format!(
+                "model = \"{model_name}\"  model_provider = \"strata\"  model_auto_compact_token_limit = {compact}\n[model_providers.strata]  base_url = \"{base_v1}\"  wire_api = \"responses\"  env_key = \"STRATA_API_KEY\"\nexport STRATA_API_KEY={key_display}"
+            ),
+        },
+        "opencode" => HarnessSnippet {
+            id: "opencode",
+            title: "OpenCode",
+            target_file: "~/.config/opencode/opencode.json",
+            base_url: base_v1.clone(),
+            model: model_name.to_string(),
+            api_key_display: key_display.clone(),
+            snippet: format!(
+                "{{\"model\":\"strata/{model_name}\",\"providers\":{{\"strata\":{{\"settings\":{{\"baseURL\":\"{base_v1}\",\"apiKey\":\"{key_display}\"}}}}}}}}"
+            ),
+        },
+        "cline" => HarnessSnippet {
+            id: "cline",
+            title: "Cline",
+            target_file: "~/.cline/strata-provider.json",
+            base_url: base_v1.clone(),
+            model: model_name.to_string(),
+            api_key_display: key_display.clone(),
+            snippet: format!(
+                "{{\"apiProvider\":\"openai\",\"openAiBaseUrl\":\"{base_v1}\",\"openAiApiKey\":\"{key_display}\",\"openAiModelId\":\"{model_name}\",\"contextWindow\":{ctx},\"maxTokens\":{out_cap}}}"
+            ),
+        },
+        "roo-code" => HarnessSnippet {
+            id: "roo-code",
+            title: "Roo Code",
+            target_file: "VS Code Roo Code settings",
+            base_url: base_v1.clone(),
+            model: model_name.to_string(),
+            api_key_display: key_display.clone(),
+            snippet: format!(
+                "Provider: OpenAI Compatible  Base URL: {base_v1}\nModel ID: {model_name}  API Key: {key_display}  Context: {ctx}"
+            ),
+        },
+        "continue" => HarnessSnippet {
+            id: "continue",
+            title: "Continue",
+            target_file: "~/.continue/config.yaml",
+            base_url: base_v1.clone(),
+            model: model_name.to_string(),
+            api_key_display: key_display.clone(),
+            snippet: format!(
+                "models:\n  - name: {model_name}\n    provider: openai\n    apiBase: {base_v1}\n    apiKey: {key_display}"
+            ),
+        },
+        "aider" => HarnessSnippet {
+            id: "aider",
+            title: "Aider",
+            target_file: "CLI / ~/.aider.conf.yml",
+            base_url: base_v1.clone(),
+            model: model_name.to_string(),
+            api_key_display: key_display.clone(),
+            snippet: format!(
+                "OPENAI_API_BASE={base_v1} OPENAI_API_KEY={key_display} \\\naider --model openai/{model_name}"
+            ),
+        },
+        "cursor" => HarnessSnippet {
+            id: "cursor",
+            title: "Cursor",
+            target_file: "Cursor Settings → Models",
+            base_url: base_v1.clone(),
+            model: model_name.to_string(),
+            api_key_display: key_display.clone(),
+            snippet: format!(
+                "Override OpenAI Base URL: {base_v1}\nModel Name: {model_name}  API Key: {key_display}"
+            ),
+        },
+        "omp" | "oh-my-pi" => HarnessSnippet {
+            id: "omp",
+            title: "oh-my-pi (omp)",
+            target_file: "~/.omp/agent/models.yml",
+            base_url: base_v1.clone(),
+            model: model_name.to_string(),
+            api_key_display: key_display.clone(),
+            snippet: format!(
+                "providers:\n  strata: {{ baseUrl: {base_v1}, api: openai-completions, model: {model_name} }}"
+            ),
+        },
+        "pi" => HarnessSnippet {
+            id: "pi",
+            title: "pi (pi.dev)",
+            target_file: "~/.pi/agent/models.json",
+            base_url: base_v1.clone(),
+            model: model_name.to_string(),
+            api_key_display: key_display.clone(),
+            snippet: format!(
+                "{{\"defaultProvider\":\"strata\",\"baseUrl\":\"{base_v1}\",\"apiKey\":\"{key_display}\",\"defaultModel\":\"{model_name}\"}}"
+            ),
+        },
+        "hermes" | "hermes-agent" => HarnessSnippet {
+            id: "hermes",
+            title: "Hermes Agent",
+            target_file: "~/.hermes/config.yaml",
+            base_url: base_v1.clone(),
+            model: model_name.to_string(),
+            api_key_display: key_display.clone(),
+            snippet: format!(
+                "model: {{ default: {model_name}, provider: lmstudio, base_url: {base_v1}, context_length: {ctx} }}"
+            ),
+        },
+        "openclaw" => HarnessSnippet {
+            id: "openclaw",
+            title: "OpenClaw",
+            target_file: "~/.openclaw/openclaw.json",
+            base_url: base_v1.clone(),
+            model: model_name.to_string(),
+            api_key_display: key_display.clone(),
+            snippet: format!(
+                "{{\"baseUrl\":\"{base_v1}\",\"apiKey\":\"{key_display}\",\"primary\":\"strata/{model_name}\"}}"
+            ),
+        },
+        "deepseek-harness" | "dsh" => HarnessSnippet {
+            id: "deepseek-harness",
+            title: "DeepSeek Harness",
+            target_file: "Built into Strata app",
+            base_url: base_v1.clone(),
+            model: model_name.to_string(),
+            api_key_display: key_display.clone(),
+            snippet: format!(
+                "Built-in bridge -> base_url={base_v1}  model={model_name}  api_key={key_display}"
+            ),
+        },
+        _ => HarnessSnippet {
+            id: "openai",
+            title: "OpenAI-compatible",
+            target_file: "Any OpenAI v1 client",
+            base_url: base_v1.clone(),
+            model: model_name.to_string(),
+            api_key_display: key_display.clone(),
+            snippet: format!(
+                "base_url = \"{base_v1}\"   model = \"{model_name}\"   api_key = \"{key_display}\"\ncurl {base_v1}/chat/completions -H \"Authorization: Bearer {key_display}\" -d '{{\"model\":\"{model_name}\",\"messages\":[{{\"role\":\"user\",\"content\":\"hi\"}}]}}'"
+            ),
+        },
+    }
+}
+
 /// Port of `params.py:check_name`.
 pub fn check_param_name(name: &str, known_flags: &[String]) -> Option<String> {
     if !name.starts_with("--") || known_flags.is_empty() {
@@ -2698,5 +3464,64 @@ mod tests {
         assert_eq!(params[0].help_default.as_deref(), Some("int8"));
         assert!(params[1].experimental);
         assert!(params[1].description.contains("continued description"));
+    }
+
+    #[test]
+    fn exposes_extended_inner_options_and_flags_text() {
+        let mut cfg = PresetConfig::default();
+        cfg.set_value("kv_resident", "4096").unwrap();
+        cfg.set_value("anthropic_thinking", "on_request").unwrap();
+        cfg.set_value("conversation_cache_min_tokens", "2048").unwrap();
+        cfg.set_value("conversation_cache_slots", "8").unwrap();
+        cfg.set_value("prefill", "4096").unwrap();
+        cfg.set_value("spec", "6").unwrap();
+        cfg.set_value("spec_min_p", "0.4").unwrap();
+        cfg.set_value("suffix_draft", "on").unwrap();
+        cfg.set_value("deterministic", "on").unwrap();
+        cfg.set_value("tail_skip", "turbo").unwrap();
+        cfg.set_value("vision_mmproj", "models/mmproj.gguf").unwrap();
+        cfg.set_value("harness", "claude-code").unwrap();
+
+        let txt = cfg.flags_text(None);
+        assert!(txt.contains("--kv-resident 4096"));
+        assert!(txt.contains("--conversation-cache-min-tokens 2048"));
+        assert!(txt.contains("--conversation-cache-slots 8"));
+        assert!(txt.contains("--prefill 4096"));
+        assert!(txt.contains("--spec 6"));
+        assert!(txt.contains("--spec-min-p 0.40"));
+        assert!(txt.contains("--suffix-draft"));
+        assert!(txt.contains("--deterministic"));
+        assert!(txt.contains("--turbo"));
+        assert!(txt.contains("--mmproj \"models/mmproj.gguf\""));
+        assert_eq!(cfg.get_display("harness"), "Claude Code");
+
+        let snip = harness_connection_snippet(
+            Some("claude-code"),
+            "http://127.0.0.1:8080/v1",
+            "minicpm5-q4",
+            None,
+            false,
+            Some(32768),
+        );
+        // Claude Code expects root URL without trailing /v1.
+        assert_eq!(snip.base_url, "http://127.0.0.1:8080");
+        assert!(snip.snippet.contains("ANTHROPIC_BASE_URL=http://127.0.0.1:8080"));
+        assert!(snip.snippet.contains("ANTHROPIC_AUTH_TOKEN=strata-local"));
+
+        let oai = harness_connection_snippet(
+            Some("openai"),
+            "http://127.0.0.1:8080",
+            "minicpm5-q4",
+            Some("sk-strata-1234567890abcdef"),
+            false,
+            Some(32768),
+        );
+        assert_eq!(oai.base_url, "http://127.0.0.1:8080/v1");
+        assert!(oai.api_key_display.starts_with("sk-strata-"));
+        assert!(oai.api_key_display.contains("••••••••"));
+
+        let key = generate_api_key();
+        assert!(key.starts_with("sk-strata-"));
+        assert!(key.len() > 24);
     }
 }
