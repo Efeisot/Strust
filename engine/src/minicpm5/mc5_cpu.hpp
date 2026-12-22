@@ -3,6 +3,7 @@
 #pragma once
 
 #include "mc5_model.hpp"
+#include "strata/core/lora_adapter.hpp"
 #include "strata/core/minicpm5_router.hpp"
 
 #include <algorithm>
@@ -96,18 +97,63 @@ inline void run_swiglu_cpu(
     matvec(down_w, down_t, n_embd, n_ff, gate_buf, out_buf);
 }
 
+inline void apply_lora_cpu(
+    const std::vector<strata::core::LoraAdapter>* loras,
+    const std::string& canon_name,
+    const float* x, float* y,
+    int in_dim, int out_dim) noexcept {
+    if (!loras || loras->empty()) return;
+    for (const auto& adapter : *loras) {
+        const auto* lp = adapter.find(canon_name);
+        if (!lp || lp->in_features != in_dim || lp->out_features != out_dim || lp->rank <= 0) continue;
+        const int r = lp->rank;
+        const float sc = lp->scale;
+        float stack_h[256];
+        std::vector<float> heap_h;
+        float* h = (r <= 256) ? stack_h : (heap_h.resize(r), heap_h.data());
+        for (int k = 0; k < r; ++k) {
+            const float* ar = lp->a.data() + (size_t)k * in_dim;
+            float s = 0.0f;
+            for (int i = 0; i < in_dim; ++i) s += ar[i] * x[i];
+            h[k] = s * sc;
+        }
+        for (int o = 0; o < out_dim; ++o) {
+            const float* br = lp->b.data() + (size_t)o * r;
+            float s = 0.0f;
+            for (int k = 0; k < r; ++k) s += br[k] * h[k];
+            y[o] += s;
+        }
+    }
+}
+
 inline void run_single_expert_cpu(
-    const LayerWeights& lw, const ModelConfig& cfg, int expert_id,
-    const float* x_norm, float* gate_buf, float* up_buf, float* out_buf) noexcept {
-    run_swiglu_cpu(
-        lw.ffn_gate_exps.expert_ptr(expert_id), lw.ffn_gate_exps.type,
-        lw.ffn_up_exps.expert_ptr(expert_id), lw.ffn_up_exps.type,
-        lw.ffn_down_exps.expert_ptr(expert_id), lw.ffn_down_exps.type,
-        cfg.n_embd, cfg.n_ff, x_norm, gate_buf, up_buf, out_buf);
+    const LayerWeights& lw, const ModelConfig& cfg, int layer_idx, int expert_id,
+    const float* x_norm, float* gate_buf, float* up_buf, float* out_buf,
+    const std::vector<strata::core::LoraAdapter>* loras = nullptr) noexcept {
+    const uint8_t* gw = lw.ffn_gate_exps.expert_ptr(expert_id);
+    const uint8_t* uw = lw.ffn_up_exps.expert_ptr(expert_id);
+    const uint8_t* dw = lw.ffn_down_exps.expert_ptr(expert_id);
+    matvec(gw, lw.ffn_gate_exps.type, cfg.n_ff, cfg.n_embd, x_norm, gate_buf);
+    matvec(uw, lw.ffn_up_exps.type, cfg.n_ff, cfg.n_embd, x_norm, up_buf);
+    if (loras && !loras->empty()) {
+        const std::string epfx = "blk." + std::to_string(layer_idx) + ".exp." + std::to_string(expert_id) + ".";
+        apply_lora_cpu(loras, epfx + "ffn_gate", x_norm, gate_buf, cfg.n_embd, cfg.n_ff);
+        apply_lora_cpu(loras, epfx + "ffn_up", x_norm, up_buf, cfg.n_embd, cfg.n_ff);
+    }
+    for (int i = 0; i < cfg.n_ff; ++i) gate_buf[i] = silu(gate_buf[i]) * up_buf[i];
+    matvec(dw, lw.ffn_down_exps.type, cfg.n_embd, cfg.n_ff, gate_buf, out_buf);
+    if (loras && !loras->empty()) {
+        const std::string epfx = "blk." + std::to_string(layer_idx) + ".exp." + std::to_string(expert_id) + ".";
+        apply_lora_cpu(loras, epfx + "ffn_down", gate_buf, out_buf, cfg.n_ff, cfg.n_embd);
+    }
 }
 
 /// Forward one token at position `pos`, updating `kv`. Writes logits[n_vocab].
-inline void forward_token_cpu(const Mc5Model& model, int32_t token_id, int pos, KvCache& kv, std::vector<float>& logits) {
+inline void forward_token_cpu(
+    const Mc5Model& model, int32_t token_id, int pos, KvCache& kv, std::vector<float>& logits,
+    const std::vector<strata::core::LoraAdapter>* loras = nullptr,
+    const std::vector<int>* tap_layers = nullptr,
+    std::vector<float>* taps_out = nullptr) {
     const auto& cfg = model.cfg;
     const int N = cfg.n_embd;
     const int H = cfg.n_head;
@@ -117,6 +163,8 @@ inline void forward_token_cpu(const Mc5Model& model, int32_t token_id, int pos, 
     const int KVDIM = HKV * HD;
     const int group = H / HKV;
     const float attn_scale = 1.0f / std::sqrt((float)HD);
+
+    if (taps_out) taps_out->clear();
 
     std::vector<float> x(N, 0.0f);
     std::vector<float> xn(N, 0.0f);
@@ -143,6 +191,7 @@ inline void forward_token_cpu(const Mc5Model& model, int32_t token_id, int pos, 
     // 2. Transformer layers
     for (int l = 0; l < cfg.n_layers; ++l) {
         const auto& lw = model.layers[l];
+        const std::string pfx = "blk." + std::to_string(l) + ".";
 
         // Pre-attention RMSNorm
         rms_norm(x.data(), lw.attn_norm.data(), N, cfg.rms_eps, xn.data());
@@ -154,6 +203,11 @@ inline void forward_token_cpu(const Mc5Model& model, int32_t token_id, int pos, 
         matvec(lw.attn_k.data, lw.attn_k.type, KVDIM, N, xn.data(), k_cur);
         matvec(lw.attn_v.data, lw.attn_v.type, KVDIM, N, xn.data(), v_cur);
         matvec(lw.attn_gate.data, lw.attn_gate.type, QDIM, N, xn.data(), gate.data());
+
+        apply_lora_cpu(loras, pfx + "attn_q", xn.data(), q.data(), N, QDIM);
+        apply_lora_cpu(loras, pfx + "attn_k", xn.data(), k_cur, N, KVDIM);
+        apply_lora_cpu(loras, pfx + "attn_v", xn.data(), v_cur, N, KVDIM);
+        apply_lora_cpu(loras, pfx + "attn_gate", xn.data(), gate.data(), N, QDIM);
 
         // RoPE
         apply_rope(q.data(), H, HD, cfg.n_rot, pos, cfg.rope_theta);
@@ -192,17 +246,20 @@ inline void forward_token_cpu(const Mc5Model& model, int32_t token_id, int pos, 
 
         // Output projection + residual
         matvec(lw.attn_output.data, lw.attn_output.type, N, QDIM, attn_out.data(), proj.data());
+        apply_lora_cpu(loras, pfx + "attn_output", attn_out.data(), proj.data(), QDIM, N);
         for (int i = 0; i < N; ++i) x[i] += proj[i];
 
         // Pre-FFN RMSNorm
         rms_norm(x.data(), lw.ffn_norm.data(), N, cfg.rms_eps, xn.data());
 
         if (lw.is_dense) {
-            run_swiglu_cpu(
-                lw.ffn_gate.data, lw.ffn_gate.type,
-                lw.ffn_up.data, lw.ffn_up.type,
-                lw.ffn_down.data, lw.ffn_down.type,
-                N, cfg.n_ff_dense, xn.data(), ffn_g.data(), ffn_u.data(), ffn_acc.data());
+            matvec(lw.ffn_gate.data, lw.ffn_gate.type, cfg.n_ff_dense, N, xn.data(), ffn_g.data());
+            matvec(lw.ffn_up.data, lw.ffn_up.type, cfg.n_ff_dense, N, xn.data(), ffn_u.data());
+            apply_lora_cpu(loras, pfx + "ffn_gate", xn.data(), ffn_g.data(), N, cfg.n_ff_dense);
+            apply_lora_cpu(loras, pfx + "ffn_up", xn.data(), ffn_u.data(), N, cfg.n_ff_dense);
+            for (int i = 0; i < cfg.n_ff_dense; ++i) ffn_g[i] = silu(ffn_g[i]) * ffn_u[i];
+            matvec(lw.ffn_down.data, lw.ffn_down.type, N, cfg.n_ff_dense, ffn_g.data(), ffn_acc.data());
+            apply_lora_cpu(loras, pfx + "ffn_down", ffn_g.data(), ffn_acc.data(), cfg.n_ff_dense, N);
             for (int i = 0; i < N; ++i) x[i] += ffn_acc[i];
         } else {
             // Router logits [n_expert]
@@ -221,18 +278,29 @@ inline void forward_token_cpu(const Mc5Model& model, int32_t token_id, int pos, 
 
             std::fill(ffn_acc.begin(), ffn_acc.end(), 0.0f);
             for (int r = 0; r < cfg.top_k; ++r) {
-                run_single_expert_cpu(lw, cfg, top_ids[r], xn.data(), ffn_g.data(), ffn_u.data(), ffn_tmp.data());
+                run_single_expert_cpu(lw, cfg, l, top_ids[r], xn.data(), ffn_g.data(), ffn_u.data(), ffn_tmp.data(), loras);
                 const float w = top_w[r];
                 for (int i = 0; i < N; ++i) ffn_acc[i] += w * ffn_tmp[i];
             }
 
             // Ungated shared expert
-            run_swiglu_cpu(
-                lw.ffn_gate_shexp.data, lw.ffn_gate_shexp.type,
-                lw.ffn_up_shexp.data, lw.ffn_up_shexp.type,
-                lw.ffn_down_shexp.data, lw.ffn_down_shexp.type,
-                N, cfg.n_ff_shexp, xn.data(), ffn_g.data(), ffn_u.data(), ffn_tmp.data());
+            matvec(lw.ffn_gate_shexp.data, lw.ffn_gate_shexp.type, cfg.n_ff_shexp, N, xn.data(), ffn_g.data());
+            matvec(lw.ffn_up_shexp.data, lw.ffn_up_shexp.type, cfg.n_ff_shexp, N, xn.data(), ffn_u.data());
+            apply_lora_cpu(loras, pfx + "ffn_gate_shexp", xn.data(), ffn_g.data(), N, cfg.n_ff_shexp);
+            apply_lora_cpu(loras, pfx + "ffn_up_shexp", xn.data(), ffn_u.data(), N, cfg.n_ff_shexp);
+            for (int i = 0; i < cfg.n_ff_shexp; ++i) ffn_g[i] = silu(ffn_g[i]) * ffn_u[i];
+            matvec(lw.ffn_down_shexp.data, lw.ffn_down_shexp.type, N, cfg.n_ff_shexp, ffn_g.data(), ffn_tmp.data());
+            apply_lora_cpu(loras, pfx + "ffn_down_shexp", ffn_g.data(), ffn_tmp.data(), cfg.n_ff_shexp, N);
             for (int i = 0; i < N; ++i) x[i] += ffn_acc[i] + ffn_tmp[i];
+        }
+
+        if (tap_layers && taps_out) {
+            for (int tidx : *tap_layers) {
+                if (tidx == l) {
+                    taps_out->insert(taps_out->end(), x.begin(), x.end());
+                    break;
+                }
+            }
         }
     }
 
@@ -240,6 +308,7 @@ inline void forward_token_cpu(const Mc5Model& model, int32_t token_id, int pos, 
     rms_norm(x.data(), model.output_norm.data(), N, cfg.rms_eps, xn.data());
     logits.resize(cfg.n_vocab);
     matvec(model.output_weight.data, model.output_weight.type, cfg.n_vocab, N, xn.data(), logits.data());
+    apply_lora_cpu(loras, "output", xn.data(), logits.data(), N, cfg.n_vocab);
 }
 
 inline int32_t sample_token(

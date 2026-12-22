@@ -20,6 +20,10 @@
 #ifdef MC5_ENABLE_HIP
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
+#include <hipblas/hipblas.h>
+#include <hipblaslt/hipblaslt.h>
+#include <unordered_map>
+#include "mc5_hip_kernels.cuh"
 #endif
 
 namespace strata::mc5 {
@@ -135,6 +139,15 @@ namespace {
             err = std::string("HIP error at ") + #expr + ": " + hipGetErrorString(_e); \
             return false;                                                               \
         }                                                                               \
+    } while (0)
+
+#define HIPBLAS_CHECK(expr)                                                                       \
+    do {                                                                                          \
+        hipblasStatus_t _bs = (expr);                                                             \
+        if (_bs != HIPBLAS_STATUS_SUCCESS) {                                                      \
+            err = std::string("hipBLAS error at ") + #expr + ": code " + std::to_string((int)_bs);\
+            return false;                                                                         \
+        }                                                                                         \
     } while (0)
 
 __device__ __forceinline__ float wsum32(float v) {
@@ -1193,14 +1206,28 @@ struct DevTensor {
     size_t bytes = 0;
 };
 
+struct DevLoraPair {
+    float* a = nullptr;  // [rank, in_features]
+    float* b = nullptr;  // [out_features, rank]
+    int rank = 0;
+    int in_features = 0;
+    int out_features = 0;
+    float scale = 1.0f;
+};
+
 struct DevLayer {
     bool is_dense = false;
     bool all_experts_on_gpu = false;
+    int tap_slot = -1;  // >= 0 when this layer is exported to DSpark taps
     float* attn_norm = nullptr;
     float* ffn_norm = nullptr;
     DevTensor attn_q, attn_k, attn_v, attn_output, attn_gate;
     DevTensor ffn_gate, ffn_up, ffn_down;
     DevTensor ffn_gate_shexp, ffn_up_shexp, ffn_down_shexp;
+    // Optional LoRAs bound to this layer's projections
+    std::vector<DevLoraPair> lora_q, lora_k, lora_v, lora_gate, lora_output;
+    std::vector<DevLoraPair> lora_ffn_gate, lora_ffn_up, lora_ffn_down;
+    std::vector<DevLoraPair> lora_shexp_gate, lora_shexp_up, lora_shexp_down;
     // GPU router weights (uploaded for all MoE layers)
     float* router_weight = nullptr;
     float* router_bias = nullptr;
@@ -1213,18 +1240,281 @@ struct DevLayer {
     const uint8_t** d_exp_down_ptrs = nullptr;
 };
 
+struct DevDsparkLayer {
+    float* attn_norm = nullptr;
+    float* ffn_norm = nullptr;
+    float* attn_q_norm = nullptr;
+    float* attn_k_norm = nullptr;
+    DevTensor attn_q, attn_k, attn_v, attn_output;
+    DevTensor ffn_gate, ffn_up, ffn_down;
+};
+
+struct DevDspark {
+    bool active = false;
+    DevTensor fc;
+    float* enc_norm = nullptr;
+    float* output_norm = nullptr;
+    DevTensor markov_w1;
+    DevTensor markov_w2;
+    float* conf_w = nullptr;
+    float conf_b = 0.0f;
+    float* d_rope_inv_freq = nullptr;
+    std::vector<DevDsparkLayer> layers;
+    std::vector<__half*> k_cache;
+    std::vector<__half*> v_cache;
+    // Scratch for DSpark context update & block drafting
+    float* d_target_taps = nullptr;  // [tap_cap, n_taps * N]
+    float* d_x = nullptr;            // [block_size, N]
+    float* d_xn = nullptr;           // [max(chunk_cap, block_size), N]
+    float* d_h = nullptr;            // [chunk_cap, N]
+    float* d_q = nullptr;            // [block_size, QDIM]
+    float* d_k = nullptr;            // [max(chunk_cap, block_size), KVDIM]
+    float* d_v = nullptr;            // [max(chunk_cap, block_size), KVDIM]
+    float* d_attn_out = nullptr;     // [block_size, QDIM]
+    float* d_proj = nullptr;         // [block_size, N]
+    float* d_g = nullptr;            // [block_size, dspark_n_ff]
+    float* d_u = nullptr;            // [block_size, dspark_n_ff]
+    float* d_markov_emb = nullptr;   // [markov_rank]
+    float* d_markov_bias = nullptr;  // [n_vocab]
+    float* d_scalar_f = nullptr;     // [1]
+    int32_t* d_scalar_i = nullptr;   // [1]
+    float* h_conf_pinned = nullptr;
+    int32_t* h_tok_pinned = nullptr;
+    std::vector<float> h_block_x;
+};
+
+struct LtGemmEngine {
+    struct PlanKey {
+        uint8_t dtA = 0, dtB = 0, dtC = 0;
+        int32_t N = 0, M = 0, K = 0, ldc = 0;
+        bool operator==(const PlanKey& o) const noexcept {
+            return dtA == o.dtA && dtB == o.dtB && dtC == o.dtC &&
+                   N == o.N && M == o.M && K == o.K && ldc == o.ldc;
+        }
+    };
+    struct PlanHash {
+        size_t operator()(const PlanKey& k) const noexcept {
+            uint64_t h = 14695981039346656037ull;
+            auto mix = [&](uint64_t v) { h ^= v; h *= 1099511628211ull; };
+            mix(k.dtA); mix(k.dtB); mix(k.dtC);
+            mix(static_cast<uint32_t>(k.N)); mix(static_cast<uint32_t>(k.M));
+            mix(static_cast<uint32_t>(k.K)); mix(static_cast<uint32_t>(k.ldc));
+            return static_cast<size_t>(h);
+        }
+    };
+    struct Plan {
+        bool valid = false;
+        hipblasLtMatmulDesc_t opDesc = nullptr;
+        hipblasLtMatrixLayout_t aDesc = nullptr;
+        hipblasLtMatrixLayout_t bDesc = nullptr;
+        hipblasLtMatrixLayout_t cDesc = nullptr;
+        hipblasLtMatmulAlgo_t algo{};
+    };
+
+    hipblasLtHandle_t handle = nullptr;
+    void* ws = nullptr;
+    size_t ws_bytes = 32ull * 1024 * 1024;
+    std::unordered_map<PlanKey, Plan, PlanHash> cache;
+
+    bool init(std::string& err) {
+        if (hipblasLtCreate(&handle) != HIPBLAS_STATUS_SUCCESS) {
+            err = "hipblasLtCreate failed";
+            return false;
+        }
+        if (hipMalloc(&ws, ws_bytes) != hipSuccess) {
+            err = "hipMalloc failed for hipblasLt workspace";
+            return false;
+        }
+        return true;
+    }
+
+    void destroy() {
+        for (auto& kv : cache) {
+            if (kv.second.aDesc) (void)hipblasLtMatrixLayoutDestroy(kv.second.aDesc);
+            if (kv.second.bDesc) (void)hipblasLtMatrixLayoutDestroy(kv.second.bDesc);
+            if (kv.second.cDesc) (void)hipblasLtMatrixLayoutDestroy(kv.second.cDesc);
+            if (kv.second.opDesc) (void)hipblasLtMatmulDescDestroy(kv.second.opDesc);
+        }
+        cache.clear();
+        if (ws) { (void)hipFree(ws); ws = nullptr; }
+        if (handle) { (void)hipblasLtDestroy(handle); handle = nullptr; }
+    }
+
+    const Plan& get_or_create(hipDataType dtA, hipDataType dtB, hipDataType dtC,
+                              int N, int M, int K, int ldc) {
+        const PlanKey key{
+            static_cast<uint8_t>(dtA), static_cast<uint8_t>(dtB), static_cast<uint8_t>(dtC),
+            N, M, K, ldc};
+        auto it = cache.find(key);
+        if (it != cache.end()) return it->second;
+        Plan p;
+        hipblasLtMatmulPreference_t pref = nullptr;
+        if (hipblasLtMatmulDescCreate(&p.opDesc, HIPBLAS_COMPUTE_32F, HIP_R_32F) == HIPBLAS_STATUS_SUCCESS) {
+            hipblasOperation_t tA = HIPBLAS_OP_T, tB = HIPBLAS_OP_N;
+            (void)hipblasLtMatmulDescSetAttribute(p.opDesc, HIPBLASLT_MATMUL_DESC_TRANSA, &tA, sizeof(tA));
+            (void)hipblasLtMatmulDescSetAttribute(p.opDesc, HIPBLASLT_MATMUL_DESC_TRANSB, &tB, sizeof(tB));
+            if (hipblasLtMatrixLayoutCreate(&p.aDesc, dtA, K, N, K) == HIPBLAS_STATUS_SUCCESS &&
+                hipblasLtMatrixLayoutCreate(&p.bDesc, dtB, K, M, K) == HIPBLAS_STATUS_SUCCESS &&
+                hipblasLtMatrixLayoutCreate(&p.cDesc, dtC, N, M, ldc) == HIPBLAS_STATUS_SUCCESS &&
+                hipblasLtMatmulPreferenceCreate(&pref) == HIPBLAS_STATUS_SUCCESS) {
+                (void)hipblasLtMatmulPreferenceSetAttribute(pref, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes, sizeof(ws_bytes));
+                hipblasLtMatmulHeuristicResult_t heur{};
+                int returned = 0;
+                if (hipblasLtMatmulAlgoGetHeuristic(handle, p.opDesc, p.aDesc, p.bDesc, p.cDesc, p.cDesc, pref, 1, &heur, &returned) == HIPBLAS_STATUS_SUCCESS && returned > 0) {
+                    p.algo = heur.algo;
+                    p.valid = true;
+                }
+            }
+        }
+        if (pref) (void)hipblasLtMatmulPreferenceDestroy(pref);
+        if (!p.valid) {
+            if (p.aDesc) { (void)hipblasLtMatrixLayoutDestroy(p.aDesc); p.aDesc = nullptr; }
+            if (p.bDesc) { (void)hipblasLtMatrixLayoutDestroy(p.bDesc); p.bDesc = nullptr; }
+            if (p.cDesc) { (void)hipblasLtMatrixLayoutDestroy(p.cDesc); p.cDesc = nullptr; }
+            if (p.opDesc) { (void)hipblasLtMatmulDescDestroy(p.opDesc); p.opDesc = nullptr; }
+        }
+        return cache.emplace(key, p).first->second;
+    }
+
+    bool matmul(hipblasHandle_t fallback_blas,
+                hipDataType dtA, hipDataType dtB, hipDataType dtC,
+                int N, int M, int K,
+                const void* A, const void* B, float* C, int ldc,
+                hipStream_t s, std::string& err) {
+        const Plan& plan = get_or_create(dtA, dtB, dtC, N, M, K, ldc);
+        const float alpha = 1.0f, beta = 0.0f;
+        if (plan.valid) {
+            if (hipblasLtMatmul(handle, plan.opDesc, &alpha,
+                                A, plan.aDesc, B, plan.bDesc,
+                                &beta, C, plan.cDesc, C, plan.cDesc,
+                                &plan.algo, ws, ws_bytes, s) != HIPBLAS_STATUS_SUCCESS) {
+                err = "hipblasLtMatmul failed";
+                return false;
+            }
+            return true;
+        }
+        HIPBLAS_CHECK(hipblasGemmEx(
+            fallback_blas, HIPBLAS_OP_T, HIPBLAS_OP_N,
+            N, M, K, &alpha, A, dtA, K, B, dtB, K, &beta, C, dtC, ldc,
+            HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT));
+        return true;
+    }
+};
+
+template <uint32_t QT>
+void launch_matvec_m_typed(const uint8_t* w, int n_rows, int n_cols, const float* X, int M, float* Y, hipStream_t s) {
+    hip_k::matvec_m8_kernel<QT, 4><<<static_cast<unsigned>((n_rows + 3) / 4), 128, 0, s>>>(w, n_rows, n_cols, X, M, Y);
+}
+
+void launch_matvec_m(const uint8_t* w, uint32_t type, int n_rows, int n_cols, const float* X, int M, float* Y,
+                     LtGemmEngine* lt, hipblasHandle_t blas, __half* d_x_scratch, hipStream_t s) {
+    if (M >= 2 && lt && lt->handle && d_x_scratch && (type == GGML_BF16 || type == GGML_F16)) {
+        const size_t x_elems = static_cast<size_t>(M) * static_cast<size_t>(n_cols);
+        std::string ignored;
+        if (type == GGML_BF16) {
+            hip_k::f32_to_bf16_kernel<<<static_cast<unsigned>((x_elems + 1023) / 1024), 256, 0, s>>>(
+                X, reinterpret_cast<uint16_t*>(d_x_scratch), x_elems);
+            if (lt->matmul(blas, HIP_R_16BF, HIP_R_16BF, HIP_R_32F, n_rows, M, n_cols, w, d_x_scratch, Y, n_rows, s, ignored)) return;
+        } else {
+            hip_k::f32_to_f16_kernel<<<static_cast<unsigned>((x_elems + 1023) / 1024), 256, 0, s>>>(
+                X, d_x_scratch, x_elems);
+            if (lt->matmul(blas, HIP_R_16F, HIP_R_16F, HIP_R_32F, n_rows, M, n_cols, w, d_x_scratch, Y, n_rows, s, ignored)) return;
+        }
+    }
+#define MC5_MVM(QT) launch_matvec_m_typed<QT>(w, n_rows, n_cols, X, M, Y, s)
+    MC5_SWITCH_QT(type, MC5_MVM);
+#undef MC5_MVM
+}
+
+void launch_gqa_attn(
+    const float* q, const __half* k_cache, const __half* v_cache, const float* gate,
+    int H, int HKV, int HD, int M, int start_pos, int kv_total_len, bool causal, float scale,
+    float* out, float* split_ml, float* split_o, int max_split, hipStream_t s) {
+    if (kv_total_len >= 64 && split_ml && split_o && max_split > 1) {
+        const int n_split = std::min(max_split, std::max(2, (kv_total_len + 63) / 64));
+        hip_k::gqa_attn_split_k_kernel<<<dim3(static_cast<unsigned>(H), static_cast<unsigned>(M), static_cast<unsigned>(n_split)), 32, 0, s>>>(
+            q, k_cache, v_cache, H, HKV, HD, start_pos, kv_total_len, causal, n_split, scale, split_ml, split_o);
+        hip_k::gqa_attn_split_reduce_kernel<<<dim3(static_cast<unsigned>(H), static_cast<unsigned>(M)), 32, 0, s>>>(
+            split_ml, split_o, gate, H, HD, n_split, out);
+    } else {
+        hip_k::gqa_attn_fp16_warp_batch_kernel<<<dim3(static_cast<unsigned>(H), static_cast<unsigned>(M)), 32, 0, s>>>(
+            q, k_cache, v_cache, gate, H, HKV, HD, start_pos, kv_total_len, causal, scale, out);
+    }
+}
+
+const __half* dequant_to_f16(const uint8_t* w, uint32_t type, int n_rows, int n_cols, __half* scratch, hipStream_t s) {
+    if (type == GGML_F16) return reinterpret_cast<const __half*>(w);
+    const size_t n_elems = static_cast<size_t>(n_rows) * static_cast<size_t>(n_cols);
+    if (type == GGML_F32) {
+        hip_k::dequant_f32_to_f16_kernel<<<static_cast<unsigned>((n_elems + 255) / 256), 256, 0, s>>>(
+            reinterpret_cast<const float*>(w), scratch, n_elems);
+    } else if (type == GGML_BF16) {
+        hip_k::dequant_bf16_to_f16_kernel<<<static_cast<unsigned>((n_elems + 1023) / 1024), 256, 0, s>>>(
+            reinterpret_cast<const uint16_t*>(w), scratch, n_elems);
+    } else if (type == GGML_Q8_0) {
+        const size_t nb = n_elems / 32;
+        hip_k::dequant_q8_0_to_f16_kernel<<<static_cast<unsigned>((nb * 4 + 255) / 256), 256, 0, s>>>(w, scratch, nb);
+    } else if (type == GGML_Q4_K) {
+        const size_t nsb = n_elems / 256;
+        hip_k::dequant_q4_k_to_f16_kernel<<<static_cast<unsigned>((nsb * 32 + 255) / 256), 256, 0, s>>>(w, scratch, nsb);
+    } else if (type == GGML_Q6_K) {
+        const size_t nsb = n_elems / 256;
+        hip_k::dequant_q6_k_to_f16_kernel<<<static_cast<unsigned>((nsb * 32 + 255) / 256), 256, 0, s>>>(w, scratch, nsb);
+    }
+    return scratch;
+}
+
+bool gemm_quant_batch(
+    LtGemmEngine& lt, hipblasHandle_t blas, const uint8_t* w, uint32_t w_type, int n_rows, int n_cols,
+    const __half* X_f16, int M, float* Y_f32, int ldy,
+    __half* w_f16_scratch, size_t w_scratch_elems, hipStream_t s, std::string& err) {
+    const size_t needed = static_cast<size_t>(n_rows) * static_cast<size_t>(n_cols);
+    if (w_type == GGML_F16 || needed <= w_scratch_elems) {
+        const __half* wf16 = dequant_to_f16(w, w_type, n_rows, n_cols, w_f16_scratch, s);
+        return lt.matmul(blas, HIP_R_16F, HIP_R_16F, HIP_R_32F, n_rows, M, n_cols, wf16, X_f16, Y_f32, ldy, s, err);
+    }
+    const int tile_rows = std::max(1, static_cast<int>(w_scratch_elems / static_cast<size_t>(n_cols)));
+    const size_t rb = row_bytes(w_type, static_cast<size_t>(n_cols));
+    for (int r0 = 0; r0 < n_rows; r0 += tile_rows) {
+        const int cur_rows = std::min(tile_rows, n_rows - r0);
+        const __half* wf16 = dequant_to_f16(w + static_cast<size_t>(r0) * rb, w_type, cur_rows, n_cols, w_f16_scratch, s);
+        if (!lt.matmul(blas, HIP_R_16F, HIP_R_16F, HIP_R_32F, cur_rows, M, n_cols, wf16, X_f16, Y_f32 + r0, ldy, s, err)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void apply_lora_gpu(
+    const std::vector<DevLoraPair>& pairs,
+    const float* X, float* Y, int M,
+    float* d_lora_h, int max_rank_elems, hipStream_t s) {
+    if (pairs.empty()) return;
+    for (const auto& lp : pairs) {
+        if (M * lp.rank <= max_rank_elems) {
+            hip_k::lora_a_proj_kernel<<<dim3(static_cast<unsigned>(lp.rank), static_cast<unsigned>(M)), 256, 0, s>>>(
+                lp.a, X, lp.rank, lp.in_features, lp.scale, d_lora_h);
+            hip_k::lora_b_add_kernel<<<dim3(static_cast<unsigned>((lp.out_features + 255) / 256), static_cast<unsigned>(M)), 256, 0, s>>>(
+                lp.b, d_lora_h, lp.out_features, lp.rank, Y);
+        }
+    }
+}
+
 }  // namespace
 
 struct Mc5Runner::HipState {
     hipStream_t stream = nullptr;
+    hipblasHandle_t hipblas = nullptr;
+    LtGemmEngine lt;
     hipEvent_t ev_router_done = nullptr;
     DevTensor output_weight;
     float* output_norm = nullptr;
     float* d_rope_inv_freq = nullptr;
     std::vector<DevLayer> layers;
+    std::vector<DevLoraPair> lora_output;
     std::vector<__half*> k_cache;
     std::vector<__half*> v_cache;
-    // Scratch buffers on GPU
+    // Single-token scratch buffers on GPU
     float* d_x = nullptr;
     float* d_xn = nullptr;
     float* d_q = nullptr;
@@ -1243,13 +1533,68 @@ struct Mc5Runner::HipState {
     float* d_moe_mid = nullptr;
     float* d_moe_parts = nullptr;
     float* d_logits = nullptr;
+    // Batched prefill & M=1..8 verify scratch buffers on GPU
+    int chunk_cap = 256;
+    int max_lora_rank = 256;
+    size_t w_f16_scratch_elems = 0;
+    __half* d_w_f16 = nullptr;
+    __half* d_x_f16 = nullptr;
+    __half* d_attn_out_f16 = nullptr;
+    __half* d_ffn_g_f16 = nullptr;
+    float* d_x_batch = nullptr;
+    float* d_xn_batch = nullptr;
+    float* d_q_batch = nullptr;
+    float* d_k_batch = nullptr;
+    float* d_v_batch = nullptr;
+    float* d_gate_batch = nullptr;
+    float* d_attn_out_batch = nullptr;
+    float* d_proj_batch = nullptr;
+    float* d_ffn_g_batch = nullptr;
+    float* d_ffn_u_batch = nullptr;
+    float* d_ffn_tmp_batch = nullptr;
+    float* d_cold_tmp_batch = nullptr;
+    float* d_router_logits_batch = nullptr;
+    int32_t* d_top_ids_batch = nullptr;
+    float* d_top_w_batch = nullptr;
+    float* d_moe_mid_batch = nullptr;
+    __half* d_moe_mid_f16_batch = nullptr;
+    float* d_moe_parts_batch = nullptr;
+    __half* d_moe_x_f16 = nullptr;
+    float* d_moe_out_grouped = nullptr;
+    float* d_logits_batch = nullptr;  // [8, n_vocab]
+    float* d_lora_h = nullptr;        // [chunk_cap * max_lora_rank]
+    int attn_max_split = 32;
+    float* d_attn_split_ml = nullptr;
+    float* d_attn_split_o = nullptr;
+    // M=1..8 and prefill MoE grouping buffers
+    int32_t* d_m8_uniq_exp = nullptr;
+    int32_t* d_m8_uniq_cnt = nullptr;
+    int32_t* d_m8_uniq_toks = nullptr;
+    int32_t* d_m8_uniq_slots = nullptr;
+    int32_t* d_m8_n_uniq = nullptr;
+    int32_t* d_exp_count = nullptr;
+    int32_t* d_exp_offset = nullptr;
+    int32_t* d_sorted_tok = nullptr;
+    int32_t* d_sorted_slot = nullptr;
+    hip_k::MoeWorkTile* d_work_tiles = nullptr;
+    int32_t* d_n_work_tiles = nullptr;
+    int max_work_tiles = 0;
+    // DSpark state
+    DevDspark dspark;
+    int last_forward_ntok = 0;
     // Pinned host buffers
     float* h_xn_pinned = nullptr;
     int32_t* h_top_ids_pinned = nullptr;
     float* h_top_w_pinned = nullptr;
     float* h_cold_acc_pinned = nullptr;
     float* h_logits_pinned = nullptr;
+    float* h_xn_batch_pinned = nullptr;
+    int32_t* h_top_ids_batch_pinned = nullptr;
+    float* h_top_w_batch_pinned = nullptr;
+    float* h_cold_acc_batch_pinned = nullptr;
+    float* h_logits_batch_pinned = nullptr;
     std::vector<float> h_x;
+    std::vector<float> h_x_batch;
     std::vector<std::vector<float>> h_cold_mid;
     std::vector<std::vector<float>> h_cold_out;
     std::unique_ptr<CpuWorkerPool> pool;
@@ -1260,7 +1605,7 @@ struct Mc5Runner::HipState {
         if (bytes == 0) return nullptr;
         void* p = nullptr;
         if (hipMalloc(&p, bytes) != hipSuccess) {
-            err = "hipMalloc failed";
+            err = "hipMalloc failed (" + std::to_string(bytes / (1024 * 1024)) + " MiB)";
             return nullptr;
         }
         owned_allocs.push_back(p);
@@ -1287,6 +1632,15 @@ struct Mc5Runner::HipState {
         if (h_top_w_pinned) (void)hipHostFree(h_top_w_pinned);
         if (h_cold_acc_pinned) (void)hipHostFree(h_cold_acc_pinned);
         if (h_logits_pinned) (void)hipHostFree(h_logits_pinned);
+        if (h_xn_batch_pinned) (void)hipHostFree(h_xn_batch_pinned);
+        if (h_top_ids_batch_pinned) (void)hipHostFree(h_top_ids_batch_pinned);
+        if (h_top_w_batch_pinned) (void)hipHostFree(h_top_w_batch_pinned);
+        if (h_cold_acc_batch_pinned) (void)hipHostFree(h_cold_acc_batch_pinned);
+        if (h_logits_batch_pinned) (void)hipHostFree(h_logits_batch_pinned);
+        if (dspark.h_conf_pinned) (void)hipHostFree(dspark.h_conf_pinned);
+        if (dspark.h_tok_pinned) (void)hipHostFree(dspark.h_tok_pinned);
+        lt.destroy();
+        if (hipblas) (void)hipblasDestroy(hipblas);
         for (void* p : owned_allocs) (void)hipFree(p);
         if (stream) (void)hipStreamDestroy(stream);
     }
@@ -1335,6 +1689,9 @@ Mc5Runner::~Mc5Runner() {
 bool Mc5Runner::init(const Mc5Model& model, const RunnerOptions& opts, std::string& err) {
     delete hip_;
     hip_ = nullptr;
+    loras_.clear();
+    dspark_.reset();
+    cpu_last_taps_.clear();
     model_ = &model;
     opts_ = opts;
     stats_ = RuntimeStats{};
@@ -1342,6 +1699,31 @@ bool Mc5Runner::init(const Mc5Model& model, const RunnerOptions& opts, std::stri
     stats_.gpu_usage_limit = opts.gpu_usage_limit > 0 ? std::clamp(opts.gpu_usage_limit, 1, 100) : 100;
     stats_.mmapped = model.is_mmapped;
     stats_.load_ms = model.load_ms;
+
+    // Load optional LoRA adapters
+    for (const auto& lp : opts.lora_paths) {
+        if (lp.empty()) continue;
+        strata::core::LoraAdapter adapter;
+        if (!adapter.load(lp, err)) return false;
+        loras_.push_back(std::move(adapter));
+    }
+    stats_.lora_count = static_cast<int>(loras_.size());
+
+    // Load optional DSpark block drafter
+    if (!opts.draft_path.empty()) {
+        auto ds = std::make_unique<Mc5DsparkModel>();
+        if (!ds->load(opts.draft_path, model.cfg, err, model.is_mmapped)) return false;
+        dspark_ = std::move(ds);
+        ModelConfig ds_kv_cfg = model.cfg;
+        ds_kv_cfg.n_layers = dspark_->cfg.n_layers;
+        ds_kv_cfg.n_head_kv = dspark_->cfg.n_head_kv;
+        ds_kv_cfg.head_dim = dspark_->cfg.head_dim;
+        dspark_cpu_kv_.init(ds_kv_cfg, opts.max_ctx);
+        stats_.has_drafter = true;
+        stats_.draft_window = opts.draft_window > 0 ? std::min(opts.draft_window, dspark_->cfg.block_size)
+                                                    : dspark_->cfg.block_size;
+        stats_.draft_conf = opts.draft_conf;
+    }
 
     const auto& cfg = model.cfg;
     const int moe_layers = std::max(0, cfg.n_layers - cfg.n_dense_layers);
@@ -1381,6 +1763,9 @@ bool Mc5Runner::init(const Mc5Model& model, const RunnerOptions& opts, std::stri
             hip_ = new HipState();
             HIP_CHECK(hipStreamCreate(&hip_->stream));
             HIP_CHECK(hipEventCreateWithFlags(&hip_->ev_router_done, hipEventDisableTiming));
+            HIPBLAS_CHECK(hipblasCreate(&hip_->hipblas));
+            HIPBLAS_CHECK(hipblasSetStream(hip_->hipblas, hip_->stream));
+            if (!hip_->lt.init(err)) return false;
 
             // Upload global LM head + final norm + precomputed RoPE inverse frequencies
             hip_->output_norm = reinterpret_cast<float*>(hip_->alloc(cfg.n_embd * sizeof(float), err));
@@ -1409,7 +1794,7 @@ bool Mc5Runner::init(const Mc5Model& model, const RunnerOptions& opts, std::stri
                 HIP_CHECK(hipMemset(hip_->v_cache[l], 0, kv_bytes));
             }
 
-            // Allocate GPU scratch buffers
+            // Allocate single-token GPU scratch buffers
             const int N = cfg.n_embd;
             const int QDIM = cfg.n_head * cfg.head_dim;
             const int KVDIM = cfg.n_head_kv * cfg.head_dim;
@@ -1437,15 +1822,119 @@ bool Mc5Runner::init(const Mc5Model& model, const RunnerOptions& opts, std::stri
             hip_->d_logits = reinterpret_cast<float*>(hip_->alloc(cfg.n_vocab * sizeof(float), err));
             if (!hip_->d_logits) return false;
 
+            // Allocate batched prefill & M=1..8 verify GPU scratch buffers
+            const uint64_t budget_bytes = plan_.engine_vram_budget_mib * 1024ull * 1024ull;
+            int chunk_cap = (budget_bytes >= 11ull * 1024 * 1024 * 1024 && model.total_tensor_bytes <= 12ull * 1024 * 1024 * 1024) ? 512 : 256;
+            chunk_cap = std::max(16, std::min(chunk_cap, std::max(16, opts.max_ctx)));
+            hip_->chunk_cap = chunk_cap;
+
+            const size_t max_w_elems = std::max<size_t>({
+                static_cast<size_t>(QDIM) * N,
+                static_cast<size_t>(max_ff) * N,
+                static_cast<size_t>(std::min(cfg.n_vocab, 16384)) * N,
+                16384u});
+            hip_->w_f16_scratch_elems = max_w_elems;
+            size_t max_x_f16_elems = static_cast<size_t>(chunk_cap) * std::max({N, QDIM, max_ff});
+            if (dspark_) {
+                const auto& dc = dspark_->cfg;
+                const size_t ds_taps = dc.target_layer_ids.size() * static_cast<size_t>(dc.n_embd);
+                max_x_f16_elems = std::max(max_x_f16_elems, static_cast<size_t>(std::max(chunk_cap, dc.block_size)) * std::max<size_t>({static_cast<size_t>(dc.n_embd), static_cast<size_t>(dc.n_ff), ds_taps}));
+            }
+            const int P_max = chunk_cap * tk;
+            hip_->max_work_tiles = (P_max / 32) + ne + 16;
+
+            hip_->d_w_f16 = reinterpret_cast<__half*>(hip_->alloc(max_w_elems * sizeof(__half), err));
+            hip_->d_x_f16 = reinterpret_cast<__half*>(hip_->alloc(max_x_f16_elems * sizeof(__half), err));
+            hip_->d_attn_out_f16 = reinterpret_cast<__half*>(hip_->alloc(static_cast<size_t>(chunk_cap) * QDIM * sizeof(__half), err));
+            hip_->d_ffn_g_f16 = reinterpret_cast<__half*>(hip_->alloc(static_cast<size_t>(chunk_cap) * max_ff * sizeof(__half), err));
+            hip_->d_x_batch = reinterpret_cast<float*>(hip_->alloc(static_cast<size_t>(chunk_cap) * N * sizeof(float), err));
+            hip_->d_xn_batch = reinterpret_cast<float*>(hip_->alloc(static_cast<size_t>(chunk_cap) * N * sizeof(float), err));
+            hip_->d_q_batch = reinterpret_cast<float*>(hip_->alloc(static_cast<size_t>(chunk_cap) * QDIM * sizeof(float), err));
+            hip_->d_k_batch = reinterpret_cast<float*>(hip_->alloc(static_cast<size_t>(chunk_cap) * KVDIM * sizeof(float), err));
+            hip_->d_v_batch = reinterpret_cast<float*>(hip_->alloc(static_cast<size_t>(chunk_cap) * KVDIM * sizeof(float), err));
+            hip_->d_gate_batch = reinterpret_cast<float*>(hip_->alloc(static_cast<size_t>(chunk_cap) * QDIM * sizeof(float), err));
+            hip_->d_attn_out_batch = reinterpret_cast<float*>(hip_->alloc(static_cast<size_t>(chunk_cap) * QDIM * sizeof(float), err));
+            hip_->d_proj_batch = reinterpret_cast<float*>(hip_->alloc(static_cast<size_t>(chunk_cap) * N * sizeof(float), err));
+            hip_->d_ffn_g_batch = reinterpret_cast<float*>(hip_->alloc(static_cast<size_t>(chunk_cap) * max_ff * sizeof(float), err));
+            hip_->d_ffn_u_batch = reinterpret_cast<float*>(hip_->alloc(static_cast<size_t>(chunk_cap) * max_ff * sizeof(float), err));
+            hip_->d_ffn_tmp_batch = reinterpret_cast<float*>(hip_->alloc(static_cast<size_t>(chunk_cap) * N * sizeof(float), err));
+            hip_->d_cold_tmp_batch = reinterpret_cast<float*>(hip_->alloc(static_cast<size_t>(chunk_cap) * N * sizeof(float), err));
+            hip_->d_router_logits_batch = reinterpret_cast<float*>(hip_->alloc(static_cast<size_t>(chunk_cap) * ne * sizeof(float), err));
+            hip_->d_top_ids_batch = reinterpret_cast<int32_t*>(hip_->alloc(static_cast<size_t>(P_max) * sizeof(int32_t), err));
+            hip_->d_top_w_batch = reinterpret_cast<float*>(hip_->alloc(static_cast<size_t>(P_max) * sizeof(float), err));
+            hip_->d_moe_mid_batch = reinterpret_cast<float*>(hip_->alloc(static_cast<size_t>(8 * tk) * std::max(cfg.n_ff, 1) * sizeof(float), err));
+            hip_->d_moe_mid_f16_batch = reinterpret_cast<__half*>(hip_->alloc(static_cast<size_t>(P_max) * std::max(cfg.n_ff, 1) * sizeof(__half), err));
+            hip_->d_moe_parts_batch = reinterpret_cast<float*>(hip_->alloc(static_cast<size_t>(P_max) * N * sizeof(float), err));
+            hip_->d_moe_x_f16 = reinterpret_cast<__half*>(hip_->alloc(static_cast<size_t>(P_max) * N * sizeof(__half), err));
+            hip_->d_moe_out_grouped = reinterpret_cast<float*>(hip_->alloc(static_cast<size_t>(P_max) * N * sizeof(float), err));
+            hip_->d_logits_batch = reinterpret_cast<float*>(hip_->alloc(static_cast<size_t>(8) * cfg.n_vocab * sizeof(float), err));
+            if (!hip_->d_logits_batch) return false;
+            {
+                const int max_h = std::max(cfg.n_head, dspark_ ? dspark_->cfg.n_head : 0);
+                const int max_hd = std::max(cfg.head_dim, dspark_ ? dspark_->cfg.head_dim : 0);
+                const int split_slots = 8 * max_h * hip_->attn_max_split;
+                hip_->d_attn_split_ml = reinterpret_cast<float*>(hip_->alloc(static_cast<size_t>(split_slots) * 2 * sizeof(float), err));
+                hip_->d_attn_split_o = reinterpret_cast<float*>(hip_->alloc(static_cast<size_t>(split_slots) * max_hd * sizeof(float), err));
+                if (!hip_->d_attn_split_o) return false;
+            }
+
+            int max_r = 64;
+            for (const auto& ad : loras_) {
+                for (const auto& p : ad.pairs()) max_r = std::max(max_r, p.rank);
+            }
+            hip_->max_lora_rank = max_r;
+            hip_->d_lora_h = reinterpret_cast<float*>(hip_->alloc(static_cast<size_t>(chunk_cap) * max_r * sizeof(float), err));
+
+            hip_->d_m8_uniq_exp = reinterpret_cast<int32_t*>(hip_->alloc(static_cast<size_t>(8 * tk) * sizeof(int32_t), err));
+            hip_->d_m8_uniq_cnt = reinterpret_cast<int32_t*>(hip_->alloc(static_cast<size_t>(8 * tk) * sizeof(int32_t), err));
+            hip_->d_m8_uniq_toks = reinterpret_cast<int32_t*>(hip_->alloc(static_cast<size_t>(8 * tk * 8) * sizeof(int32_t), err));
+            hip_->d_m8_uniq_slots = reinterpret_cast<int32_t*>(hip_->alloc(static_cast<size_t>(8 * tk * 8) * sizeof(int32_t), err));
+            hip_->d_m8_n_uniq = reinterpret_cast<int32_t*>(hip_->alloc(sizeof(int32_t), err));
+            hip_->d_exp_count = reinterpret_cast<int32_t*>(hip_->alloc(ne * sizeof(int32_t), err));
+            hip_->d_exp_offset = reinterpret_cast<int32_t*>(hip_->alloc((ne + 1) * sizeof(int32_t), err));
+            hip_->d_sorted_tok = reinterpret_cast<int32_t*>(hip_->alloc(P_max * sizeof(int32_t), err));
+            hip_->d_sorted_slot = reinterpret_cast<int32_t*>(hip_->alloc(P_max * sizeof(int32_t), err));
+            hip_->d_work_tiles = reinterpret_cast<hip_k::MoeWorkTile*>(hip_->alloc(hip_->max_work_tiles * sizeof(hip_k::MoeWorkTile), err));
+            hip_->d_n_work_tiles = reinterpret_cast<int32_t*>(hip_->alloc(sizeof(int32_t), err));
+            if (!hip_->d_n_work_tiles) return false;
+
             // Pinned host DMA & scratch buffers
             HIP_CHECK(hipHostMalloc(&hip_->h_xn_pinned, N * sizeof(float), hipHostMallocDefault));
             HIP_CHECK(hipHostMalloc(&hip_->h_top_ids_pinned, tk * sizeof(int32_t), hipHostMallocDefault));
             HIP_CHECK(hipHostMalloc(&hip_->h_top_w_pinned, tk * sizeof(float), hipHostMallocDefault));
             HIP_CHECK(hipHostMalloc(&hip_->h_cold_acc_pinned, N * sizeof(float), hipHostMallocDefault));
             HIP_CHECK(hipHostMalloc(&hip_->h_logits_pinned, cfg.n_vocab * sizeof(float), hipHostMallocDefault));
+            HIP_CHECK(hipHostMalloc(&hip_->h_xn_batch_pinned, static_cast<size_t>(chunk_cap) * N * sizeof(float), hipHostMallocDefault));
+            HIP_CHECK(hipHostMalloc(&hip_->h_top_ids_batch_pinned, static_cast<size_t>(P_max) * sizeof(int32_t), hipHostMallocDefault));
+            HIP_CHECK(hipHostMalloc(&hip_->h_top_w_batch_pinned, static_cast<size_t>(P_max) * sizeof(float), hipHostMallocDefault));
+            HIP_CHECK(hipHostMalloc(&hip_->h_cold_acc_batch_pinned, static_cast<size_t>(chunk_cap) * N * sizeof(float), hipHostMallocDefault));
+            HIP_CHECK(hipHostMalloc(&hip_->h_logits_batch_pinned, static_cast<size_t>(8) * cfg.n_vocab * sizeof(float), hipHostMallocDefault));
             hip_->h_x.assign(N, 0.0f);
+            hip_->h_x_batch.assign(static_cast<size_t>(chunk_cap) * N, 0.0f);
             hip_->h_cold_mid.assign(tk, std::vector<float>(std::max(cfg.n_ff, 1), 0.0f));
             hip_->h_cold_out.assign(tk, std::vector<float>(N, 0.0f));
+
+            // Upload LoRA pairs matching a canonical name
+            auto upload_lora = [&](const std::string& canon, int in_f, int out_f, std::vector<DevLoraPair>& dst) -> bool {
+                for (const auto& ad : loras_) {
+                    const auto* p = ad.find(canon);
+                    if (!p || p->in_features != in_f || p->out_features != out_f || p->rank <= 0) continue;
+                    DevLoraPair dlp;
+                    dlp.rank = p->rank;
+                    dlp.in_features = p->in_features;
+                    dlp.out_features = p->out_features;
+                    dlp.scale = p->scale;
+                    dlp.a = reinterpret_cast<float*>(hip_->alloc(p->a.size() * sizeof(float), err));
+                    dlp.b = reinterpret_cast<float*>(hip_->alloc(p->b.size() * sizeof(float), err));
+                    if (!dlp.a || !dlp.b) return false;
+                    HIP_CHECK(hipMemcpy(dlp.a, p->a.data(), p->a.size() * sizeof(float), hipMemcpyHostToDevice));
+                    HIP_CHECK(hipMemcpy(dlp.b, p->b.data(), p->b.size() * sizeof(float), hipMemcpyHostToDevice));
+                    dst.push_back(dlp);
+                    ++stats_.lora_tensors_bound;
+                }
+                return true;
+            };
+            if (!upload_lora("output", N, cfg.n_vocab, hip_->lora_output)) return false;
 
             // Upload dense trunk + shared experts + router weights + pointer tables per layer
             hip_->layers.resize(cfg.n_layers);
@@ -1453,6 +1942,14 @@ bool Mc5Runner::init(const Mc5Model& model, const RunnerOptions& opts, std::stri
                 const auto& lw = model.layers[l];
                 auto& dl = hip_->layers[l];
                 dl.is_dense = lw.is_dense;
+                if (dspark_) {
+                    for (size_t t = 0; t < dspark_->cfg.target_layer_ids.size(); ++t) {
+                        if (dspark_->cfg.target_layer_ids[t] == l) {
+                            dl.tap_slot = static_cast<int>(t);
+                            break;
+                        }
+                    }
+                }
                 dl.attn_norm = reinterpret_cast<float*>(hip_->alloc(N * sizeof(float), err));
                 dl.ffn_norm = reinterpret_cast<float*>(hip_->alloc(N * sizeof(float), err));
                 if (!dl.attn_norm || !dl.ffn_norm) return false;
@@ -1463,14 +1960,28 @@ bool Mc5Runner::init(const Mc5Model& model, const RunnerOptions& opts, std::stri
                 if (!hip_->upload_tensor(lw.attn_v, dl.attn_v, err)) return false;
                 if (!hip_->upload_tensor(lw.attn_output, dl.attn_output, err)) return false;
                 if (!hip_->upload_tensor(lw.attn_gate, dl.attn_gate, err)) return false;
+
+                const std::string pfx = "blk." + std::to_string(l) + ".";
+                if (!upload_lora(pfx + "attn_q", N, QDIM, dl.lora_q)) return false;
+                if (!upload_lora(pfx + "attn_k", N, KVDIM, dl.lora_k)) return false;
+                if (!upload_lora(pfx + "attn_v", N, KVDIM, dl.lora_v)) return false;
+                if (!upload_lora(pfx + "attn_gate", N, QDIM, dl.lora_gate)) return false;
+                if (!upload_lora(pfx + "attn_output", QDIM, N, dl.lora_output)) return false;
+
                 if (lw.is_dense) {
                     if (!hip_->upload_tensor(lw.ffn_gate, dl.ffn_gate, err)) return false;
                     if (!hip_->upload_tensor(lw.ffn_up, dl.ffn_up, err)) return false;
                     if (!hip_->upload_tensor(lw.ffn_down, dl.ffn_down, err)) return false;
+                    if (!upload_lora(pfx + "ffn_gate", N, cfg.n_ff_dense, dl.lora_ffn_gate)) return false;
+                    if (!upload_lora(pfx + "ffn_up", N, cfg.n_ff_dense, dl.lora_ffn_up)) return false;
+                    if (!upload_lora(pfx + "ffn_down", cfg.n_ff_dense, N, dl.lora_ffn_down)) return false;
                 } else {
                     if (!hip_->upload_tensor(lw.ffn_gate_shexp, dl.ffn_gate_shexp, err)) return false;
                     if (!hip_->upload_tensor(lw.ffn_up_shexp, dl.ffn_up_shexp, err)) return false;
                     if (!hip_->upload_tensor(lw.ffn_down_shexp, dl.ffn_down_shexp, err)) return false;
+                    if (!upload_lora(pfx + "ffn_gate_shexp", N, cfg.n_ff_shexp, dl.lora_shexp_gate)) return false;
+                    if (!upload_lora(pfx + "ffn_up_shexp", N, cfg.n_ff_shexp, dl.lora_shexp_up)) return false;
+                    if (!upload_lora(pfx + "ffn_down_shexp", cfg.n_ff_shexp, N, dl.lora_shexp_down)) return false;
 
                     const size_t rw_bytes = static_cast<size_t>(cfg.n_expert) * N * sizeof(float);
                     dl.router_weight = reinterpret_cast<float*>(hip_->alloc(rw_bytes, err));
@@ -1494,9 +2005,96 @@ bool Mc5Runner::init(const Mc5Model& model, const RunnerOptions& opts, std::stri
                 }
             }
 
+            // Upload DSpark drafter BEFORE MoE expert placement so VRAM budget accounts for it cleanly
+            if (dspark_) {
+                auto& ds = hip_->dspark;
+                const auto& dc = dspark_->cfg;
+                ds.active = true;
+                if (!hip_->upload_tensor(dspark_->fc, ds.fc, err)) return false;
+                ds.enc_norm = reinterpret_cast<float*>(hip_->alloc(dc.n_embd * sizeof(float), err));
+                ds.output_norm = reinterpret_cast<float*>(hip_->alloc(dc.n_embd * sizeof(float), err));
+                if (!ds.enc_norm || !ds.output_norm) return false;
+                HIP_CHECK(hipMemcpy(ds.enc_norm, dspark_->enc_norm.data(), dc.n_embd * sizeof(float), hipMemcpyHostToDevice));
+                HIP_CHECK(hipMemcpy(ds.output_norm, dspark_->output_norm.data(), dc.n_embd * sizeof(float), hipMemcpyHostToDevice));
+
+                if (dspark_->markov_w1.data && dspark_->markov_w2.data) {
+                    if (!hip_->upload_tensor(dspark_->markov_w1, ds.markov_w1, err)) return false;
+                    if (!hip_->upload_tensor(dspark_->markov_w2, ds.markov_w2, err)) return false;
+                }
+                if (dc.has_confidence_head && !dspark_->conf_w.empty()) {
+                    ds.conf_w = reinterpret_cast<float*>(hip_->alloc(dspark_->conf_w.size() * sizeof(float), err));
+                    if (!ds.conf_w) return false;
+                    HIP_CHECK(hipMemcpy(ds.conf_w, dspark_->conf_w.data(), dspark_->conf_w.size() * sizeof(float), hipMemcpyHostToDevice));
+                    ds.conf_b = dspark_->conf_b;
+                }
+
+                const int ds_half_rot = std::max(1, dc.n_rot / 2);
+                std::vector<float> ds_inv_freq(ds_half_rot);
+                for (int i = 0; i < ds_half_rot; ++i) {
+                    ds_inv_freq[i] = 1.0f / std::pow(dc.rope_theta, static_cast<float>(2 * i) / static_cast<float>(dc.n_rot));
+                }
+                ds.d_rope_inv_freq = reinterpret_cast<float*>(hip_->alloc(ds_half_rot * sizeof(float), err));
+                if (!ds.d_rope_inv_freq) return false;
+                HIP_CHECK(hipMemcpy(ds.d_rope_inv_freq, ds_inv_freq.data(), ds_half_rot * sizeof(float), hipMemcpyHostToDevice));
+
+                const size_t ds_kv_bytes = static_cast<size_t>(opts.max_ctx) * dc.n_head_kv * dc.head_dim * sizeof(__half);
+                ds.k_cache.resize(dc.n_layers, nullptr);
+                ds.v_cache.resize(dc.n_layers, nullptr);
+                ds.layers.resize(dc.n_layers);
+                for (int l = 0; l < dc.n_layers; ++l) {
+                    ds.k_cache[l] = reinterpret_cast<__half*>(hip_->alloc(ds_kv_bytes, err));
+                    ds.v_cache[l] = reinterpret_cast<__half*>(hip_->alloc(ds_kv_bytes, err));
+                    if (!ds.k_cache[l] || !ds.v_cache[l]) return false;
+                    HIP_CHECK(hipMemset(ds.k_cache[l], 0, ds_kv_bytes));
+                    HIP_CHECK(hipMemset(ds.v_cache[l], 0, ds_kv_bytes));
+
+                    const auto& sl = dspark_->layers[l];
+                    auto& dl = ds.layers[l];
+                    dl.attn_norm = reinterpret_cast<float*>(hip_->alloc(dc.n_embd * sizeof(float), err));
+                    dl.ffn_norm = reinterpret_cast<float*>(hip_->alloc(dc.n_embd * sizeof(float), err));
+                    dl.attn_q_norm = reinterpret_cast<float*>(hip_->alloc(dc.head_dim * sizeof(float), err));
+                    dl.attn_k_norm = reinterpret_cast<float*>(hip_->alloc(dc.head_dim * sizeof(float), err));
+                    if (!dl.attn_norm || !dl.ffn_norm || !dl.attn_q_norm || !dl.attn_k_norm) return false;
+                    HIP_CHECK(hipMemcpy(dl.attn_norm, sl.attn_norm.data(), dc.n_embd * sizeof(float), hipMemcpyHostToDevice));
+                    HIP_CHECK(hipMemcpy(dl.ffn_norm, sl.ffn_norm.data(), dc.n_embd * sizeof(float), hipMemcpyHostToDevice));
+                    HIP_CHECK(hipMemcpy(dl.attn_q_norm, sl.attn_q_norm.data(), dc.head_dim * sizeof(float), hipMemcpyHostToDevice));
+                    HIP_CHECK(hipMemcpy(dl.attn_k_norm, sl.attn_k_norm.data(), dc.head_dim * sizeof(float), hipMemcpyHostToDevice));
+                    if (!hip_->upload_tensor(sl.attn_q, dl.attn_q, err)) return false;
+                    if (!hip_->upload_tensor(sl.attn_k, dl.attn_k, err)) return false;
+                    if (!hip_->upload_tensor(sl.attn_v, dl.attn_v, err)) return false;
+                    if (!hip_->upload_tensor(sl.attn_output, dl.attn_output, err)) return false;
+                    if (!hip_->upload_tensor(sl.ffn_gate, dl.ffn_gate, err)) return false;
+                    if (!hip_->upload_tensor(sl.ffn_up, dl.ffn_up, err)) return false;
+                    if (!hip_->upload_tensor(sl.ffn_down, dl.ffn_down, err)) return false;
+                }
+
+                const int ds_qdim = dc.n_head * dc.head_dim;
+                const int ds_kvdim = dc.n_head_kv * dc.head_dim;
+                const int ds_rows_max = std::max(chunk_cap, dc.block_size);
+                const size_t taps_dim = dc.target_layer_ids.size() * static_cast<size_t>(dc.n_embd);
+                ds.d_target_taps = reinterpret_cast<float*>(hip_->alloc(static_cast<size_t>(ds_rows_max) * taps_dim * sizeof(float), err));
+                ds.d_x = reinterpret_cast<float*>(hip_->alloc(static_cast<size_t>(dc.block_size) * dc.n_embd * sizeof(float), err));
+                ds.d_xn = reinterpret_cast<float*>(hip_->alloc(static_cast<size_t>(ds_rows_max) * dc.n_embd * sizeof(float), err));
+                ds.d_h = reinterpret_cast<float*>(hip_->alloc(static_cast<size_t>(ds_rows_max) * dc.n_embd * sizeof(float), err));
+                ds.d_q = reinterpret_cast<float*>(hip_->alloc(static_cast<size_t>(dc.block_size) * ds_qdim * sizeof(float), err));
+                ds.d_k = reinterpret_cast<float*>(hip_->alloc(static_cast<size_t>(ds_rows_max) * ds_kvdim * sizeof(float), err));
+                ds.d_v = reinterpret_cast<float*>(hip_->alloc(static_cast<size_t>(ds_rows_max) * ds_kvdim * sizeof(float), err));
+                ds.d_attn_out = reinterpret_cast<float*>(hip_->alloc(static_cast<size_t>(dc.block_size) * ds_qdim * sizeof(float), err));
+                ds.d_proj = reinterpret_cast<float*>(hip_->alloc(static_cast<size_t>(dc.block_size) * dc.n_embd * sizeof(float), err));
+                ds.d_g = reinterpret_cast<float*>(hip_->alloc(static_cast<size_t>(dc.block_size) * dc.n_ff * sizeof(float), err));
+                ds.d_u = reinterpret_cast<float*>(hip_->alloc(static_cast<size_t>(dc.block_size) * dc.n_ff * sizeof(float), err));
+                ds.d_markov_emb = reinterpret_cast<float*>(hip_->alloc(static_cast<size_t>(dc.markov_rank) * sizeof(float), err));
+                ds.d_markov_bias = reinterpret_cast<float*>(hip_->alloc(static_cast<size_t>(cfg.n_vocab) * sizeof(float), err));
+                ds.d_scalar_f = reinterpret_cast<float*>(hip_->alloc(sizeof(float), err));
+                ds.d_scalar_i = reinterpret_cast<int32_t*>(hip_->alloc(sizeof(int32_t), err));
+                if (!ds.d_scalar_i) return false;
+                HIP_CHECK(hipHostMalloc(&ds.h_conf_pinned, sizeof(float), hipHostMallocDefault));
+                HIP_CHECK(hipHostMalloc(&ds.h_tok_pinned, sizeof(int32_t), hipHostMallocDefault));
+                ds.h_block_x.assign(static_cast<size_t>(dc.block_size) * dc.n_embd, 0.0f);
+            }
+
             // Place MoE experts in VRAM using ONE contiguous 16B-aligned slab per layer.
             auto align16 = [](size_t v) -> size_t { return (v + 15u) & ~size_t(15u); };
-            const uint64_t budget_bytes = plan_.engine_vram_budget_mib * 1024ull * 1024ull;
             int on_gpu = 0;
             for (int l = 0; l < cfg.n_layers; ++l) {
                 const auto& lw = model.layers[l];
@@ -1565,12 +2163,73 @@ bool Mc5Runner::init(const Mc5Model& model, const RunnerOptions& opts, std::stri
             if (stats_.cpu_expert_offload) {
                 hip_->pool = std::make_unique<CpuWorkerPool>(16);
             }
+            // Pre-warm hipblasLt heuristics & load .co kernels so first forward_batch runs at full speed
+            {
+                const int cc = hip_->chunk_cap;
+                std::string werr;
+                (void)hip_->lt.matmul(hip_->hipblas, HIP_R_16F, HIP_R_16F, HIP_R_32F, QDIM, cc, N,
+                                      hip_->d_w_f16, hip_->d_x_f16, hip_->d_q_batch, QDIM, hip_->stream, werr);
+                (void)hip_->lt.matmul(hip_->hipblas, HIP_R_16F, HIP_R_16F, HIP_R_32F, KVDIM, cc, N,
+                                      hip_->d_w_f16, hip_->d_x_f16, hip_->d_k_batch, KVDIM, hip_->stream, werr);
+                (void)hip_->lt.matmul(hip_->hipblas, HIP_R_16F, HIP_R_16F, HIP_R_32F, N, cc, QDIM,
+                                      hip_->d_w_f16, hip_->d_attn_out_f16, hip_->d_proj_batch, N, hip_->stream, werr);
+                if (cfg.n_ff_dense > 0) {
+                    (void)hip_->lt.matmul(hip_->hipblas, HIP_R_16F, HIP_R_16F, HIP_R_32F, cfg.n_ff_dense, cc, N,
+                                          hip_->d_w_f16, hip_->d_x_f16, hip_->d_ffn_g_batch, cfg.n_ff_dense, hip_->stream, werr);
+                    (void)hip_->lt.matmul(hip_->hipblas, HIP_R_16F, HIP_R_16F, HIP_R_32F, N, cc, cfg.n_ff_dense,
+                                          hip_->d_w_f16, hip_->d_ffn_g_f16, hip_->d_ffn_tmp_batch, N, hip_->stream, werr);
+                }
+                if (cfg.n_ff_shexp > 0) {
+                    (void)hip_->lt.matmul(hip_->hipblas, HIP_R_16F, HIP_R_16F, HIP_R_32F, cfg.n_ff_shexp, cc, N,
+                                          hip_->d_w_f16, hip_->d_x_f16, hip_->d_ffn_g_batch, cfg.n_ff_shexp, hip_->stream, werr);
+                    (void)hip_->lt.matmul(hip_->hipblas, HIP_R_16F, HIP_R_16F, HIP_R_32F, N, cc, cfg.n_ff_shexp,
+                                          hip_->d_w_f16, hip_->d_ffn_g_f16, hip_->d_ffn_tmp_batch, N, hip_->stream, werr);
+                }
+                if (cfg.n_expert > 0 && cfg.n_dense_layers < cfg.n_layers && hip_->layers[cfg.n_dense_layers].router_weight) {
+                    (void)hip_->lt.matmul(hip_->hipblas, HIP_R_32F, HIP_R_32F, HIP_R_32F, cfg.n_expert, cc, N,
+                                          hip_->layers[cfg.n_dense_layers].router_weight, hip_->d_xn_batch,
+                                          hip_->d_router_logits_batch, cfg.n_expert, hip_->stream, werr);
+                }
+                if (dspark_ && hip_->dspark.active) {
+                    const auto& dc = dspark_->cfg;
+                    const auto& ds = hip_->dspark;
+                    const auto& dl0 = ds.layers[0];
+                    const int B = dc.block_size;
+                    const int taps_cols = static_cast<int>(dc.target_layer_ids.size()) * dc.n_embd;
+                    if (dl0.attn_q.type == GGML_BF16) {
+                        (void)hip_->lt.matmul(hip_->hipblas, HIP_R_16BF, HIP_R_16BF, HIP_R_32F, dc.n_head * dc.head_dim, B, dc.n_embd,
+                                              dl0.attn_q.ptr, hip_->d_x_f16, ds.d_q, dc.n_head * dc.head_dim, hip_->stream, werr);
+                        (void)hip_->lt.matmul(hip_->hipblas, HIP_R_16BF, HIP_R_16BF, HIP_R_32F, dc.n_head_kv * dc.head_dim, B, dc.n_embd,
+                                              dl0.attn_k.ptr, hip_->d_x_f16, ds.d_k, dc.n_head_kv * dc.head_dim, hip_->stream, werr);
+                        (void)hip_->lt.matmul(hip_->hipblas, HIP_R_16BF, HIP_R_16BF, HIP_R_32F, dc.n_embd, B, dc.n_head * dc.head_dim,
+                                              dl0.attn_output.ptr, hip_->d_x_f16, ds.d_proj, dc.n_embd, hip_->stream, werr);
+                        (void)hip_->lt.matmul(hip_->hipblas, HIP_R_16BF, HIP_R_16BF, HIP_R_32F, dc.n_ff, B, dc.n_embd,
+                                              dl0.ffn_gate.ptr, hip_->d_x_f16, ds.d_g, dc.n_ff, hip_->stream, werr);
+                        (void)hip_->lt.matmul(hip_->hipblas, HIP_R_16BF, HIP_R_16BF, HIP_R_32F, dc.n_embd, B, dc.n_ff,
+                                              dl0.ffn_down.ptr, hip_->d_x_f16, ds.d_proj, dc.n_embd, hip_->stream, werr);
+                    }
+                    if (ds.fc.type == GGML_BF16) {
+                        for (int m = 2; m <= B + 1; ++m) {
+                            (void)hip_->lt.matmul(hip_->hipblas, HIP_R_16BF, HIP_R_16BF, HIP_R_32F, dc.n_embd, m, taps_cols,
+                                                  ds.fc.ptr, hip_->d_x_f16, ds.d_h, dc.n_embd, hip_->stream, werr);
+                            (void)hip_->lt.matmul(hip_->hipblas, HIP_R_16BF, HIP_R_16BF, HIP_R_32F, dc.n_head_kv * dc.head_dim, m, dc.n_embd,
+                                                  dl0.attn_k.ptr, hip_->d_x_f16, ds.d_k, dc.n_head_kv * dc.head_dim, hip_->stream, werr);
+                        }
+                    }
+                }
+                (void)hipStreamSynchronize(hip_->stream);
+            }
             return true;
         }
     }
 #endif
 
     // CPU fallback
+    for (const auto& ad : loras_) {
+        for (const auto& p : ad.pairs()) {
+            if (p.rank > 0) ++stats_.lora_tensors_bound;
+        }
+    }
     plan_ = strata::core::plan_minicpm5_runtime(
         0, stats_.ram_total_mib, footprint_mib,
         opts.vram_cap_mib, opts.vram_reserve_mib, opts.gpu_usage_limit);
@@ -1585,12 +2244,28 @@ bool Mc5Runner::init(const Mc5Model& model, const RunnerOptions& opts, std::stri
 
 void Mc5Runner::reset_kv() {
     cpu_kv_.init(model_->cfg, opts_.max_ctx);
+    cpu_last_taps_.clear();
+    if (dspark_) {
+        ModelConfig ds_kv_cfg = model_->cfg;
+        ds_kv_cfg.n_layers = dspark_->cfg.n_layers;
+        ds_kv_cfg.n_head_kv = dspark_->cfg.n_head_kv;
+        ds_kv_cfg.head_dim = dspark_->cfg.head_dim;
+        dspark_cpu_kv_.init(ds_kv_cfg, opts_.max_ctx);
+    }
 #ifdef MC5_ENABLE_HIP
     if (hip_) {
         const size_t kv_bytes = static_cast<size_t>(opts_.max_ctx) * model_->cfg.n_head_kv * model_->cfg.head_dim * sizeof(__half);
         for (int l = 0; l < model_->cfg.n_layers; ++l) {
             (void)hipMemset(hip_->k_cache[l], 0, kv_bytes);
             (void)hipMemset(hip_->v_cache[l], 0, kv_bytes);
+        }
+        if (hip_->dspark.active) {
+            const size_t ds_kv_bytes = static_cast<size_t>(opts_.max_ctx) * dspark_->cfg.n_head_kv * dspark_->cfg.head_dim * sizeof(__half);
+            for (int l = 0; l < dspark_->cfg.n_layers; ++l) {
+                (void)hipMemset(hip_->dspark.k_cache[l], 0, ds_kv_bytes);
+                (void)hipMemset(hip_->dspark.v_cache[l], 0, ds_kv_bytes);
+            }
+            hip_->last_forward_ntok = 0;
         }
     }
 #endif
@@ -1617,6 +2292,8 @@ bool Mc5Runner::forward_token(int32_t token_id, int pos, std::vector<float>& log
         const int KVDIM = HKV * HD;
         const float attn_scale = 1.0f / std::sqrt(static_cast<float>(HD));
         hipStream_t s = hip_->stream;
+        const bool has_loras = !loras_.empty();
+        const int max_lr = hip_->max_lora_rank;
 
         auto& h_x = hip_->h_x;
         float* h_xn = hip_->h_xn_pinned;
@@ -1640,8 +2317,7 @@ bool Mc5Runner::forward_token(int32_t token_id, int pos, std::vector<float>& log
             const auto& lw = model_->layers[l];
             auto& dl = hip_->layers[l];
 
-            // 1. Pre-attention RMSNorm (layer 0 or after hybrid MoE; layers > 0 after dense/GPU-MoE already ran norm if fused,
-            //    or run rms_norm_kernel cleanly here — 1 tiny 2048-elem vec4 kernel).
+            // 1. Pre-attention RMSNorm
             rms_norm_kernel<<<1, 256, 0, s>>>(hip_->d_x, dl.attn_norm, N, cfg.rms_eps, hip_->d_xn);
 
             // 2. Q, K, V, Gate projections (fused 1-launch or 2-launch path)
@@ -1669,6 +2345,13 @@ bool Mc5Runner::forward_token(int32_t token_id, int pos, std::vector<float>& log
                 launch_matvec(dl.attn_gate.ptr, dl.attn_gate.type, QDIM, N, hip_->d_xn, hip_->d_gate, s);
             }
 
+            if (has_loras) {
+                apply_lora_gpu(dl.lora_q, hip_->d_xn, hip_->d_q, 1, hip_->d_lora_h, max_lr, s);
+                apply_lora_gpu(dl.lora_k, hip_->d_xn, hip_->d_k_tmp, 1, hip_->d_lora_h, max_lr, s);
+                apply_lora_gpu(dl.lora_v, hip_->d_xn, hip_->d_v_tmp, 1, hip_->d_lora_h, max_lr, s);
+                apply_lora_gpu(dl.lora_gate, hip_->d_xn, hip_->d_gate, 1, hip_->d_lora_h, max_lr, s);
+            }
+
             // 3. Fused RoPE (Q + K) & FP16 KV cache store
             __half* d_kpos = hip_->k_cache[l] + static_cast<size_t>(pos) * KVDIM;
             __half* d_vpos = hip_->v_cache[l] + static_cast<size_t>(pos) * KVDIM;
@@ -1676,30 +2359,41 @@ bool Mc5Runner::forward_token(int32_t token_id, int pos, std::vector<float>& log
                 hip_->d_q, hip_->d_k_tmp, hip_->d_v_tmp, d_kpos, d_vpos,
                 hip_->d_rope_inv_freq, H, HKV, HD, cfg.n_rot, pos);
 
-            // 4. Online-softmax GQA + attention gate
-            gqa_gated_attn_fp16_kernel<<<H, 32, 0, s>>>(
+            // 4. Online-softmax GQA (Split-K FlashDecoding for long ctx) + attention gate
+            launch_gqa_attn(
                 hip_->d_q, hip_->k_cache[l], hip_->v_cache[l], hip_->d_gate,
-                H, HKV, HD, pos, attn_scale, hip_->d_attn_out);
+                H, HKV, HD, 1, pos, pos + 1, true, attn_scale, hip_->d_attn_out,
+                hip_->d_attn_split_ml, hip_->d_attn_split_o, hip_->attn_max_split, s);
 
             // 5. Attention output projection + fused residual add & pre-FFN RMSNorm
             launch_matvec(dl.attn_output.ptr, dl.attn_output.type, N, QDIM, hip_->d_attn_out, hip_->d_proj, s);
+            if (has_loras) {
+                apply_lora_gpu(dl.lora_output, hip_->d_attn_out, hip_->d_proj, 1, hip_->d_lora_h, max_lr, s);
+            }
             residual_rmsnorm_kernel<<<1, 256, 0, s>>>(hip_->d_x, hip_->d_proj, dl.ffn_norm, N, cfg.rms_eps, hip_->d_xn);
 
             if (dl.is_dense) {
                 const int FF = cfg.n_ff_dense;
-                if (dl.ffn_gate.type == dl.ffn_up.type) {
+                if (dl.ffn_gate.type == dl.ffn_up.type && dl.lora_ffn_gate.empty() && dl.lora_ffn_up.empty()) {
 #define MC5_SWIGLU_D(QT) launch_matvec_swiglu_typed<QT>(dl.ffn_gate.ptr, dl.ffn_up.ptr, FF, N, hip_->d_xn, hip_->d_ffn_g, s)
                     MC5_SWITCH_QT(dl.ffn_gate.type, MC5_SWIGLU_D);
 #undef MC5_SWIGLU_D
                 } else {
                     launch_matvec(dl.ffn_gate.ptr, dl.ffn_gate.type, FF, N, hip_->d_xn, hip_->d_ffn_g, s);
                     launch_matvec(dl.ffn_up.ptr, dl.ffn_up.type, FF, N, hip_->d_xn, hip_->d_ffn_u, s);
+                    if (has_loras) {
+                        apply_lora_gpu(dl.lora_ffn_gate, hip_->d_xn, hip_->d_ffn_g, 1, hip_->d_lora_h, max_lr, s);
+                        apply_lora_gpu(dl.lora_ffn_up, hip_->d_xn, hip_->d_ffn_u, 1, hip_->d_lora_h, max_lr, s);
+                    }
                     swiglu_mul_kernel<<<(FF + 255) / 256, 256, 0, s>>>(hip_->d_ffn_g, hip_->d_ffn_u, FF);
                 }
                 launch_matvec(dl.ffn_down.ptr, dl.ffn_down.type, N, FF, hip_->d_ffn_g, hip_->d_ffn_tmp, s);
+                if (has_loras) {
+                    apply_lora_gpu(dl.lora_ffn_down, hip_->d_ffn_g, hip_->d_ffn_tmp, 1, hip_->d_lora_h, max_lr, s);
+                }
                 add_scaled_kernel<<<blocks_n, 256, 0, s>>>(hip_->d_x, hip_->d_ffn_tmp, 1.0f, N);
             } else {
-                // 6. GPU-side router (0 host syncs for full-VRAM layers!)
+                // 6. GPU-side router
                 router_gemv_kernel<<<(cfg.n_expert + 3) / 4, 128, 0, s>>>(
                     dl.router_weight, hip_->d_xn, cfg.n_expert, N, hip_->d_router_logits);
                 minicpm5_router_topk_kernel<<<1, 32, 0, s>>>(
@@ -1708,15 +2402,13 @@ bool Mc5Runner::forward_token(int32_t token_id, int pos, std::vector<float>& log
                     hip_->d_top_ids, hip_->d_top_w);
 
                 if (!dl.all_experts_on_gpu) {
-                    // Kick off async D2H of xn + router decisions, then record event BEFORE launching GPU experts
-                    // so CPU cold experts run in parallel with GPU hot experts + shared expert!
                     HIP_CHECK(hipMemcpyAsync(h_xn, hip_->d_xn, N * sizeof(float), hipMemcpyDeviceToHost, s));
                     HIP_CHECK(hipMemcpyAsync(h_top_ids, hip_->d_top_ids, cfg.top_k * sizeof(int32_t), hipMemcpyDeviceToHost, s));
                     HIP_CHECK(hipMemcpyAsync(h_top_w, hip_->d_top_w, cfg.top_k * sizeof(float), hipMemcpyDeviceToHost, s));
                     HIP_CHECK(hipEventRecord(hip_->ev_router_done, s));
                 }
 
-                // 7. Batched/fused GPU MoE experts (1 launch for all gate+up+SwiGLU, 1 launch for all down)
+                // 7. Batched/fused GPU MoE experts
                 const int FF = cfg.n_ff;
                 const int FS = cfg.n_ff_shexp;
                 if (lw.ffn_gate_exps.type == lw.ffn_up_exps.type) {
@@ -1726,7 +2418,6 @@ bool Mc5Runner::forward_token(int32_t token_id, int pos, std::vector<float>& log
                     MC5_SWITCH_QT(lw.ffn_gate_exps.type, MC5_MOE_GU);
 #undef MC5_MOE_GU
                 } else {
-                    // Mixed gate/up expert quant fallback (rare)
                     const int tk = cfg.top_k;
                     HIP_CHECK(hipMemcpyAsync(h_top_ids, hip_->d_top_ids, tk * sizeof(int32_t), hipMemcpyDeviceToHost, s));
                     HIP_CHECK(hipStreamSynchronize(s));
@@ -1747,24 +2438,30 @@ bool Mc5Runner::forward_token(int32_t token_id, int pos, std::vector<float>& log
 #undef MC5_MOE_DN
                 }
 
-                // 8. Ungated shared expert on GPU (also overlapped with CPU cold experts when hybrid!)
-                if (dl.ffn_gate_shexp.type == dl.ffn_up_shexp.type) {
+                // 8. Ungated shared expert on GPU
+                if (dl.ffn_gate_shexp.type == dl.ffn_up_shexp.type && dl.lora_shexp_gate.empty() && dl.lora_shexp_up.empty()) {
 #define MC5_SWIGLU_S(QT) launch_matvec_swiglu_typed<QT>(dl.ffn_gate_shexp.ptr, dl.ffn_up_shexp.ptr, FS, N, hip_->d_xn, hip_->d_ffn_g, s)
                     MC5_SWITCH_QT(dl.ffn_gate_shexp.type, MC5_SWIGLU_S);
 #undef MC5_SWIGLU_S
                 } else {
                     launch_matvec(dl.ffn_gate_shexp.ptr, dl.ffn_gate_shexp.type, FS, N, hip_->d_xn, hip_->d_ffn_g, s);
                     launch_matvec(dl.ffn_up_shexp.ptr, dl.ffn_up_shexp.type, FS, N, hip_->d_xn, hip_->d_ffn_u, s);
+                    if (has_loras) {
+                        apply_lora_gpu(dl.lora_shexp_gate, hip_->d_xn, hip_->d_ffn_g, 1, hip_->d_lora_h, max_lr, s);
+                        apply_lora_gpu(dl.lora_shexp_up, hip_->d_xn, hip_->d_ffn_u, 1, hip_->d_lora_h, max_lr, s);
+                    }
                     swiglu_mul_kernel<<<(FS + 255) / 256, 256, 0, s>>>(hip_->d_ffn_g, hip_->d_ffn_u, FS);
                 }
                 launch_matvec(dl.ffn_down_shexp.ptr, dl.ffn_down_shexp.type, N, FS, hip_->d_ffn_g, hip_->d_ffn_tmp, s);
+                if (has_loras) {
+                    apply_lora_gpu(dl.lora_shexp_down, hip_->d_ffn_g, hip_->d_ffn_tmp, 1, hip_->d_lora_h, max_lr, s);
+                }
 
                 if (dl.all_experts_on_gpu) {
                     moe_combine_add_kernel<false><<<blocks_n, 256, 0, s>>>(
                         hip_->d_x, hip_->d_moe_parts, hip_->d_top_ids, hip_->d_top_w,
                         dl.d_exp_down_ptrs, hip_->d_ffn_tmp, nullptr, N, cfg.top_k);
                 } else {
-                    // Wait only for router + 8KB D2H while GPU stream continues hot experts + shared expert!
                     HIP_CHECK(hipEventSynchronize(hip_->ev_router_done));
                     int cold_slots[64];
                     int n_cold = 0;
@@ -1788,10 +2485,9 @@ bool Mc5Runner::forward_token(int32_t token_id, int pos, std::vector<float>& log
                         const uint32_t u_t = lw.ffn_up_exps.type;
                         const uint32_t d_t = lw.ffn_down_exps.type;
 
-                        // Row-parallel Phase 1: all cold experts' gate + up + SwiGLU across persistent CPU pool
-                        hip_->pool->parallel_for([&](int tid, int nw) {
+                        hip_->pool->parallel_for([&](int tid_w, int nw) {
                             const int chunk = (total_mid + nw - 1) / nw;
-                            const int lo = tid * chunk;
+                            const int lo = tid_w * chunk;
                             const int hi = std::min(total_mid, lo + chunk);
                             int cur = lo;
                             while (cur < hi) {
@@ -1808,10 +2504,9 @@ bool Mc5Runner::forward_token(int32_t token_id, int pos, std::vector<float>& log
                             }
                         });
 
-                        // Row-parallel Phase 2: all cold experts' down projection across persistent CPU pool
-                        hip_->pool->parallel_for([&](int tid, int nw) {
+                        hip_->pool->parallel_for([&](int tid_w, int nw) {
                             const int chunk = (total_out + nw - 1) / nw;
-                            const int lo = tid * chunk;
+                            const int lo = tid_w * chunk;
                             const int hi = std::min(total_out, lo + chunk);
                             int cur = lo;
                             while (cur < hi) {
@@ -1844,14 +2539,25 @@ bool Mc5Runner::forward_token(int32_t token_id, int pos, std::vector<float>& log
                 }
             }
 
+            if (dl.tap_slot >= 0 && hip_->dspark.active) {
+                HIP_CHECK(hipMemcpyAsync(
+                    hip_->dspark.d_target_taps + static_cast<size_t>(dl.tap_slot) * N,
+                    hip_->d_x, N * sizeof(float), hipMemcpyDeviceToDevice, s));
+            }
+
             if (limiter_.enabled() && ((l % 7 == 6) || (l == cfg.n_layers - 1))) {
                 HIP_CHECK(hipStreamSynchronize(s));
                 (void)limiter_.end_slice();
             }
         }
 
+        if (hip_->dspark.active) hip_->last_forward_ntok = 1;
+
         rms_norm_kernel<<<1, 256, 0, s>>>(hip_->d_x, hip_->output_norm, N, cfg.rms_eps, hip_->d_xn);
         launch_matvec(hip_->output_weight.ptr, hip_->output_weight.type, cfg.n_vocab, N, hip_->d_xn, hip_->d_logits, s);
+        if (has_loras) {
+            apply_lora_gpu(hip_->lora_output, hip_->d_xn, hip_->d_logits, 1, hip_->d_lora_h, max_lr, s);
+        }
         logits.resize(cfg.n_vocab);
         HIP_CHECK(hipMemcpyAsync(hip_->h_logits_pinned, hip_->d_logits, cfg.n_vocab * sizeof(float), hipMemcpyDeviceToHost, s));
         HIP_CHECK(hipStreamSynchronize(s));
@@ -1860,7 +2566,882 @@ bool Mc5Runner::forward_token(int32_t token_id, int pos, std::vector<float>& log
     }
 #endif
 
-    forward_token_cpu(*model_, token_id, pos, cpu_kv_, logits);
+    forward_token_cpu(
+        *model_, token_id, pos, cpu_kv_, logits,
+        loras_.empty() ? nullptr : &loras_,
+        dspark_ ? &dspark_->cfg.target_layer_ids : nullptr,
+        dspark_ ? &cpu_last_taps_ : nullptr);
+    return true;
+}
+
+bool Mc5Runner::forward_batch(
+    const int32_t* tokens, int n_tok, int start_pos,
+    std::vector<float>& logits_out, bool return_all_logits, std::string& err) {
+    if (!model_) {
+        err = "runner not initialized";
+        return false;
+    }
+    if (n_tok <= 0) {
+        logits_out.clear();
+        return true;
+    }
+    if (start_pos < 0 || start_pos + n_tok > opts_.max_ctx) {
+        err = "batch exceeds max_ctx";
+        return false;
+    }
+
+#ifdef MC5_ENABLE_HIP
+    if (hip_) {
+        if (n_tok == 1) {
+            if (!forward_token(tokens[0], start_pos, logits_out, err)) return false;
+            if (!return_all_logits && hip_->dspark.active) {
+                return dspark_update_from_last_forward(1, start_pos, err);
+            }
+            return true;
+        }
+
+        const auto& cfg = model_->cfg;
+        const int N = cfg.n_embd;
+        const int H = cfg.n_head;
+        const int HKV = cfg.n_head_kv;
+        const int HD = cfg.head_dim;
+        const int QDIM = H * HD;
+        const int KVDIM = HKV * HD;
+        const float attn_scale = 1.0f / std::sqrt(static_cast<float>(HD));
+        hipStream_t s = hip_->stream;
+        const bool has_loras = !loras_.empty();
+        const int max_lr = hip_->max_lora_rank;
+        const int n_taps = hip_->dspark.active ? static_cast<int>(dspark_->cfg.target_layer_ids.size()) : 0;
+
+        if (return_all_logits) {
+            logits_out.resize(static_cast<size_t>(n_tok) * cfg.n_vocab);
+        } else {
+            logits_out.resize(cfg.n_vocab);
+        }
+
+        auto run_dspark_kv_chunk = [&](int c_len, int c_start_pos) -> bool {
+            if (!hip_->dspark.active) return true;
+            auto& ds = hip_->dspark;
+            const auto& dc = dspark_->cfg;
+            const int ds_N = dc.n_embd;
+            const int ds_HKV = dc.n_head_kv;
+            const int ds_HD = dc.head_dim;
+            const int ds_KVDIM = ds_HKV * ds_HD;
+            const int taps_cols = static_cast<int>(dc.target_layer_ids.size()) * ds_N;
+            if (c_len <= 8) {
+                launch_matvec_m(ds.fc.ptr, ds.fc.type, ds_N, taps_cols, ds.d_target_taps, c_len, ds.d_h,
+                                &hip_->lt, hip_->hipblas, hip_->d_x_f16, s);
+            } else {
+                hip_k::f32_to_f16_kernel<<<static_cast<unsigned>((static_cast<size_t>(c_len) * taps_cols + 1023) / 1024), 256, 0, s>>>(
+                    ds.d_target_taps, hip_->d_x_f16, static_cast<size_t>(c_len) * taps_cols);
+                if (!gemm_quant_batch(hip_->lt, hip_->hipblas, ds.fc.ptr, ds.fc.type, ds_N, taps_cols,
+                                      hip_->d_x_f16, c_len, ds.d_h, ds_N,
+                                      hip_->d_w_f16, hip_->w_f16_scratch_elems, s, err)) return false;
+            }
+            hip_k::rms_norm_batch_kernel<<<static_cast<unsigned>(c_len), 256, 0, s>>>(
+                ds.d_h, ds.enc_norm, ds_N, dc.rms_eps, ds.d_xn);
+            if (c_len > 8) {
+                hip_k::f32_to_f16_kernel<<<static_cast<unsigned>((static_cast<size_t>(c_len) * ds_N + 1023) / 1024), 256, 0, s>>>(
+                    ds.d_xn, hip_->d_x_f16, static_cast<size_t>(c_len) * ds_N);
+            }
+            for (int dl_idx = 0; dl_idx < dc.n_layers; ++dl_idx) {
+                const auto& dl = ds.layers[dl_idx];
+                if (c_len <= 8) {
+                    launch_matvec_m(dl.attn_k.ptr, dl.attn_k.type, ds_KVDIM, ds_N, ds.d_xn, c_len, ds.d_k,
+                                    &hip_->lt, hip_->hipblas, hip_->d_x_f16, s);
+                    launch_matvec_m(dl.attn_v.ptr, dl.attn_v.type, ds_KVDIM, ds_N, ds.d_xn, c_len, ds.d_v,
+                                    &hip_->lt, hip_->hipblas, hip_->d_x_f16, s);
+                } else {
+                    if (!gemm_quant_batch(hip_->lt, hip_->hipblas, dl.attn_k.ptr, dl.attn_k.type, ds_KVDIM, ds_N,
+                                          hip_->d_x_f16, c_len, ds.d_k, ds_KVDIM,
+                                          hip_->d_w_f16, hip_->w_f16_scratch_elems, s, err)) return false;
+                    if (!gemm_quant_batch(hip_->lt, hip_->hipblas, dl.attn_v.ptr, dl.attn_v.type, ds_KVDIM, ds_N,
+                                          hip_->d_x_f16, c_len, ds.d_v, ds_KVDIM,
+                                          hip_->d_w_f16, hip_->w_f16_scratch_elems, s, err)) return false;
+                }
+                hip_k::head_rms_norm_batch_kernel<<<dim3(static_cast<unsigned>(ds_HKV), static_cast<unsigned>(c_len)), 128, 0, s>>>(
+                    ds.d_k, dl.attn_k_norm, ds_HKV, ds_HD, dc.rms_eps);
+                hip_k::rope_qk_fp16_kv_batch_kernel<<<dim3(static_cast<unsigned>(ds_HKV), static_cast<unsigned>(c_len)), 128, 0, s>>>(
+                    nullptr, ds.d_k, ds.d_v, ds.k_cache[dl_idx], ds.v_cache[dl_idx],
+                    ds.d_rope_inv_freq, 0, ds_HKV, ds_HD, dc.n_rot, c_start_pos);
+            }
+            return true;
+        };
+
+        for (int offset = 0; offset < n_tok; offset += hip_->chunk_cap) {
+            const int c_len = std::min(hip_->chunk_cap, n_tok - offset);
+            const int c_pos = start_pos + offset;
+            const bool is_verify = (c_len <= 8);
+
+            // 1. Dequantize token embeddings on host & upload [c_len, N]
+            const size_t emb_rb = row_bytes(model_->token_embd.type, N);
+            for (int t = 0; t < c_len; ++t) {
+                const int32_t tid = std::clamp(tokens[offset + t], 0, cfg.n_vocab - 1);
+                dequant_row(model_->token_embd.data + static_cast<size_t>(tid) * emb_rb,
+                            model_->token_embd.type, N, hip_->h_x_batch.data() + static_cast<size_t>(t) * N);
+            }
+            HIP_CHECK(hipMemcpyAsync(hip_->d_x_batch, hip_->h_x_batch.data(),
+                                     static_cast<size_t>(c_len) * N * sizeof(float), hipMemcpyHostToDevice, s));
+
+            const int blocks_n = (N + 255) / 256;
+            const int rope_threads = std::max(64, std::min(128, HD));
+
+            for (int l = 0; l < cfg.n_layers; ++l) {
+                if (limiter_.enabled() && (l % 7 == 0)) {
+                    limiter_.begin_slice();
+                }
+                const auto& lw = model_->layers[l];
+                auto& dl = hip_->layers[l];
+
+                // Pre-attention RMSNorm
+                hip_k::rms_norm_batch_kernel<<<static_cast<unsigned>(c_len), 256, 0, s>>>(
+                    hip_->d_x_batch, dl.attn_norm, N, cfg.rms_eps, hip_->d_xn_batch);
+
+                // Q, K, V, Gate projections
+                if (is_verify) {
+                    launch_matvec_m(dl.attn_q.ptr, dl.attn_q.type, QDIM, N, hip_->d_xn_batch, c_len, hip_->d_q_batch,
+                                    &hip_->lt, hip_->hipblas, hip_->d_x_f16, s);
+                    launch_matvec_m(dl.attn_k.ptr, dl.attn_k.type, KVDIM, N, hip_->d_xn_batch, c_len, hip_->d_k_batch,
+                                    &hip_->lt, hip_->hipblas, hip_->d_x_f16, s);
+                    launch_matvec_m(dl.attn_v.ptr, dl.attn_v.type, KVDIM, N, hip_->d_xn_batch, c_len, hip_->d_v_batch,
+                                    &hip_->lt, hip_->hipblas, hip_->d_x_f16, s);
+                    launch_matvec_m(dl.attn_gate.ptr, dl.attn_gate.type, QDIM, N, hip_->d_xn_batch, c_len, hip_->d_gate_batch,
+                                    &hip_->lt, hip_->hipblas, hip_->d_x_f16, s);
+                } else {
+                    hip_k::f32_to_f16_kernel<<<static_cast<unsigned>((static_cast<size_t>(c_len) * N + 1023) / 1024), 256, 0, s>>>(
+                        hip_->d_xn_batch, hip_->d_x_f16, static_cast<size_t>(c_len) * N);
+                    if (!gemm_quant_batch(hip_->lt, hip_->hipblas, dl.attn_q.ptr, dl.attn_q.type, QDIM, N,
+                                          hip_->d_x_f16, c_len, hip_->d_q_batch, QDIM,
+                                          hip_->d_w_f16, hip_->w_f16_scratch_elems, s, err)) return false;
+                    if (!gemm_quant_batch(hip_->lt, hip_->hipblas, dl.attn_k.ptr, dl.attn_k.type, KVDIM, N,
+                                          hip_->d_x_f16, c_len, hip_->d_k_batch, KVDIM,
+                                          hip_->d_w_f16, hip_->w_f16_scratch_elems, s, err)) return false;
+                    if (!gemm_quant_batch(hip_->lt, hip_->hipblas, dl.attn_v.ptr, dl.attn_v.type, KVDIM, N,
+                                          hip_->d_x_f16, c_len, hip_->d_v_batch, KVDIM,
+                                          hip_->d_w_f16, hip_->w_f16_scratch_elems, s, err)) return false;
+                    if (!gemm_quant_batch(hip_->lt, hip_->hipblas, dl.attn_gate.ptr, dl.attn_gate.type, QDIM, N,
+                                          hip_->d_x_f16, c_len, hip_->d_gate_batch, QDIM,
+                                          hip_->d_w_f16, hip_->w_f16_scratch_elems, s, err)) return false;
+                }
+
+                if (has_loras) {
+                    apply_lora_gpu(dl.lora_q, hip_->d_xn_batch, hip_->d_q_batch, c_len, hip_->d_lora_h, max_lr * hip_->chunk_cap, s);
+                    apply_lora_gpu(dl.lora_k, hip_->d_xn_batch, hip_->d_k_batch, c_len, hip_->d_lora_h, max_lr * hip_->chunk_cap, s);
+                    apply_lora_gpu(dl.lora_v, hip_->d_xn_batch, hip_->d_v_batch, c_len, hip_->d_lora_h, max_lr * hip_->chunk_cap, s);
+                    apply_lora_gpu(dl.lora_gate, hip_->d_xn_batch, hip_->d_gate_batch, c_len, hip_->d_lora_h, max_lr * hip_->chunk_cap, s);
+                }
+
+                // RoPE + FP16 KV write
+                hip_k::rope_qk_fp16_kv_batch_kernel<<<dim3(static_cast<unsigned>(H + HKV), static_cast<unsigned>(c_len)), rope_threads, 0, s>>>(
+                    hip_->d_q_batch, hip_->d_k_batch, hip_->d_v_batch,
+                    hip_->k_cache[l], hip_->v_cache[l],
+                    hip_->d_rope_inv_freq, H, HKV, HD, cfg.n_rot, c_pos);
+
+                // Causal GQA + attention gate
+                if (is_verify || HD > 128 || (HD & 15) != 0) {
+                    launch_gqa_attn(
+                        hip_->d_q_batch, hip_->k_cache[l], hip_->v_cache[l], hip_->d_gate_batch,
+                        H, HKV, HD, c_len, c_pos, c_pos + c_len, true, attn_scale, hip_->d_attn_out_batch,
+                        hip_->d_attn_split_ml, hip_->d_attn_split_o, hip_->attn_max_split, s);
+                } else {
+                    hip_k::gqa_gated_flash_prefill_kernel<<<dim3(static_cast<unsigned>(H), static_cast<unsigned>((c_len + 15) / 16)), 128, 0, s>>>(
+                        hip_->d_q_batch, hip_->k_cache[l], hip_->v_cache[l], hip_->d_gate_batch,
+                        H, HKV, HD, c_len, c_pos, attn_scale, hip_->d_attn_out_batch);
+                }
+
+                // Output projection + fused residual add & pre-FFN RMSNorm
+                if (is_verify) {
+                    launch_matvec_m(dl.attn_output.ptr, dl.attn_output.type, N, QDIM, hip_->d_attn_out_batch, c_len, hip_->d_proj_batch,
+                                    &hip_->lt, hip_->hipblas, hip_->d_x_f16, s);
+                } else {
+                    hip_k::f32_to_f16_kernel<<<static_cast<unsigned>((static_cast<size_t>(c_len) * QDIM + 1023) / 1024), 256, 0, s>>>(
+                        hip_->d_attn_out_batch, hip_->d_attn_out_f16, static_cast<size_t>(c_len) * QDIM);
+                    if (!gemm_quant_batch(hip_->lt, hip_->hipblas, dl.attn_output.ptr, dl.attn_output.type, N, QDIM,
+                                          hip_->d_attn_out_f16, c_len, hip_->d_proj_batch, N,
+                                          hip_->d_w_f16, hip_->w_f16_scratch_elems, s, err)) return false;
+                }
+                if (has_loras) {
+                    apply_lora_gpu(dl.lora_output, hip_->d_attn_out_batch, hip_->d_proj_batch, c_len, hip_->d_lora_h, max_lr * hip_->chunk_cap, s);
+                }
+                hip_k::residual_rmsnorm_batch_kernel<<<static_cast<unsigned>(c_len), 256, 0, s>>>(
+                    hip_->d_x_batch, hip_->d_proj_batch, dl.ffn_norm, N, cfg.rms_eps, hip_->d_xn_batch);
+
+                if (dl.is_dense) {
+                    const int FF = cfg.n_ff_dense;
+                    if (is_verify) {
+                        launch_matvec_m(dl.ffn_gate.ptr, dl.ffn_gate.type, FF, N, hip_->d_xn_batch, c_len, hip_->d_ffn_g_batch,
+                                        &hip_->lt, hip_->hipblas, hip_->d_x_f16, s);
+                        launch_matvec_m(dl.ffn_up.ptr, dl.ffn_up.type, FF, N, hip_->d_xn_batch, c_len, hip_->d_ffn_u_batch,
+                                        &hip_->lt, hip_->hipblas, hip_->d_x_f16, s);
+                    } else {
+                        hip_k::f32_to_f16_kernel<<<static_cast<unsigned>((static_cast<size_t>(c_len) * N + 1023) / 1024), 256, 0, s>>>(
+                            hip_->d_xn_batch, hip_->d_x_f16, static_cast<size_t>(c_len) * N);
+                        if (!gemm_quant_batch(hip_->lt, hip_->hipblas, dl.ffn_gate.ptr, dl.ffn_gate.type, FF, N,
+                                              hip_->d_x_f16, c_len, hip_->d_ffn_g_batch, FF,
+                                              hip_->d_w_f16, hip_->w_f16_scratch_elems, s, err)) return false;
+                        if (!gemm_quant_batch(hip_->lt, hip_->hipblas, dl.ffn_up.ptr, dl.ffn_up.type, FF, N,
+                                              hip_->d_x_f16, c_len, hip_->d_ffn_u_batch, FF,
+                                              hip_->d_w_f16, hip_->w_f16_scratch_elems, s, err)) return false;
+                    }
+                    if (has_loras) {
+                        apply_lora_gpu(dl.lora_ffn_gate, hip_->d_xn_batch, hip_->d_ffn_g_batch, c_len, hip_->d_lora_h, max_lr * hip_->chunk_cap, s);
+                        apply_lora_gpu(dl.lora_ffn_up, hip_->d_xn_batch, hip_->d_ffn_u_batch, c_len, hip_->d_lora_h, max_lr * hip_->chunk_cap, s);
+                    }
+                    const int tot_ff = c_len * FF;
+                    swiglu_mul_kernel<<<(tot_ff + 255) / 256, 256, 0, s>>>(hip_->d_ffn_g_batch, hip_->d_ffn_u_batch, tot_ff);
+                    if (is_verify) {
+                        launch_matvec_m(dl.ffn_down.ptr, dl.ffn_down.type, N, FF, hip_->d_ffn_g_batch, c_len, hip_->d_ffn_tmp_batch,
+                                        &hip_->lt, hip_->hipblas, hip_->d_x_f16, s);
+                    } else {
+                        hip_k::f32_to_f16_kernel<<<static_cast<unsigned>((static_cast<size_t>(tot_ff) + 1023) / 1024), 256, 0, s>>>(
+                            hip_->d_ffn_g_batch, hip_->d_ffn_g_f16, static_cast<size_t>(tot_ff));
+                        if (!gemm_quant_batch(hip_->lt, hip_->hipblas, dl.ffn_down.ptr, dl.ffn_down.type, N, FF,
+                                              hip_->d_ffn_g_f16, c_len, hip_->d_ffn_tmp_batch, N,
+                                              hip_->d_w_f16, hip_->w_f16_scratch_elems, s, err)) return false;
+                    }
+                    if (has_loras) {
+                        apply_lora_gpu(dl.lora_ffn_down, hip_->d_ffn_g_batch, hip_->d_ffn_tmp_batch, c_len, hip_->d_lora_h, max_lr * hip_->chunk_cap, s);
+                    }
+                    hip_k::add_vecs_kernel<<<(c_len * N + 255) / 256, 256, 0, s>>>(hip_->d_x_batch, hip_->d_ffn_tmp_batch, c_len * N);
+                } else {
+                    // Batched GPU router
+                    if (is_verify) {
+                        launch_matvec_m(reinterpret_cast<const uint8_t*>(dl.router_weight), GGML_F32,
+                                        cfg.n_expert, N, hip_->d_xn_batch, c_len, hip_->d_router_logits_batch,
+                                        &hip_->lt, hip_->hipblas, hip_->d_x_f16, s);
+                    } else {
+                        if (!hip_->lt.matmul(hip_->hipblas, HIP_R_32F, HIP_R_32F, HIP_R_32F,
+                                             cfg.n_expert, c_len, N,
+                                             dl.router_weight, hip_->d_xn_batch, hip_->d_router_logits_batch,
+                                             cfg.n_expert, s, err)) return false;
+                    }
+                    hip_k::minicpm5_router_topk_batch_kernel<<<static_cast<unsigned>(c_len), 32, 0, s>>>(
+                        hip_->d_router_logits_batch, dl.router_bias, cfg.n_expert, cfg.top_k,
+                        cfg.expert_weights_scale, cfg.expert_weights_norm,
+                        hip_->d_top_ids_batch, hip_->d_top_w_batch);
+
+                    if (!dl.all_experts_on_gpu) {
+                        HIP_CHECK(hipMemcpyAsync(hip_->h_xn_batch_pinned, hip_->d_xn_batch,
+                                                 static_cast<size_t>(c_len) * N * sizeof(float), hipMemcpyDeviceToHost, s));
+                        HIP_CHECK(hipMemcpyAsync(hip_->h_top_ids_batch_pinned, hip_->d_top_ids_batch,
+                                                 static_cast<size_t>(c_len) * cfg.top_k * sizeof(int32_t), hipMemcpyDeviceToHost, s));
+                        HIP_CHECK(hipMemcpyAsync(hip_->h_top_w_batch_pinned, hip_->d_top_w_batch,
+                                                 static_cast<size_t>(c_len) * cfg.top_k * sizeof(float), hipMemcpyDeviceToHost, s));
+                        HIP_CHECK(hipEventRecord(hip_->ev_router_done, s));
+                    }
+
+                    const int FF = cfg.n_ff;
+                    const int FS = cfg.n_ff_shexp;
+
+                    if (is_verify) {
+                        // Fast M=2..8 grouped multi-row MoE verify path (weights loaded ONCE per unique expert!)
+                        hip_k::moe_group_m8_kernel<<<1, 256, 0, s>>>(
+                            hip_->d_top_ids_batch, dl.d_exp_gate_ptrs, c_len, cfg.top_k, cfg.n_expert,
+                            hip_->d_m8_uniq_exp, hip_->d_m8_uniq_cnt, hip_->d_m8_uniq_toks, hip_->d_m8_uniq_slots, hip_->d_m8_n_uniq);
+                        const unsigned max_uniq = static_cast<unsigned>(c_len * cfg.top_k);
+                        if (lw.ffn_gate_exps.type == lw.ffn_up_exps.type) {
+                            const dim3 grid_gu(static_cast<unsigned>((FF + 3) / 4), max_uniq);
+#define MC5_M8_GU(QT) hip_k::moe_gate_up_swiglu_m8_kernel<QT, 4><<<grid_gu, 128, 0, s>>>( \
+    dl.d_exp_gate_ptrs, dl.d_exp_up_ptrs, hip_->d_m8_uniq_exp, hip_->d_m8_uniq_cnt, \
+    hip_->d_m8_uniq_toks, hip_->d_m8_uniq_slots, hip_->d_m8_n_uniq, FF, N, hip_->d_xn_batch, hip_->d_moe_mid_batch)
+                            MC5_SWITCH_QT(lw.ffn_gate_exps.type, MC5_M8_GU);
+#undef MC5_M8_GU
+                        } else {
+                            // Rare mixed gate/up fallback
+                            const int tot_slots = c_len * cfg.top_k;
+                            HIP_CHECK(hipMemcpyAsync(hip_->h_top_ids_batch_pinned, hip_->d_top_ids_batch,
+                                                     static_cast<size_t>(tot_slots) * sizeof(int32_t), hipMemcpyDeviceToHost, s));
+                            HIP_CHECK(hipStreamSynchronize(s));
+                            for (int slot = 0; slot < tot_slots; ++slot) {
+                                const int e = hip_->h_top_ids_batch_pinned[slot];
+                                if (!dl.exp_gate[e] || !dl.exp_up[e]) continue;
+                                const int tok = slot / cfg.top_k;
+                                launch_matvec(dl.exp_gate[e], lw.ffn_gate_exps.type, FF, N,
+                                              hip_->d_xn_batch + static_cast<size_t>(tok) * N,
+                                              hip_->d_moe_mid_batch + static_cast<size_t>(slot) * FF, s);
+                                launch_matvec(dl.exp_up[e], lw.ffn_up_exps.type, FF, N,
+                                              hip_->d_xn_batch + static_cast<size_t>(tok) * N, hip_->d_ffn_u, s);
+                                swiglu_mul_kernel<<<(FF + 255) / 256, 256, 0, s>>>(
+                                    hip_->d_moe_mid_batch + static_cast<size_t>(slot) * FF, hip_->d_ffn_u, FF);
+                            }
+                        }
+                        {
+                            const dim3 grid_dn(static_cast<unsigned>((N + 3) / 4), max_uniq);
+#define MC5_M8_DN(QT) hip_k::moe_down_m8_kernel<QT, 4><<<grid_dn, 128, 0, s>>>( \
+    dl.d_exp_down_ptrs, hip_->d_m8_uniq_exp, hip_->d_m8_uniq_cnt, hip_->d_m8_uniq_slots, \
+    hip_->d_m8_n_uniq, N, FF, hip_->d_moe_mid_batch, hip_->d_moe_parts_batch)
+                            MC5_SWITCH_QT(lw.ffn_down_exps.type, MC5_M8_DN);
+#undef MC5_M8_DN
+                        }
+                    } else {
+                        // Batched Prefill Grouped WMMA MoE (c_len > 8)
+                        const int P = c_len * cfg.top_k;
+                        hip_k::moe_group_prefill_kernel<<<1, 256, 0, s>>>(
+                            hip_->d_top_ids_batch, dl.d_exp_gate_ptrs, c_len, cfg.top_k, cfg.n_expert,
+                            hip_->d_exp_count, hip_->d_exp_offset, hip_->d_sorted_tok, hip_->d_sorted_slot,
+                            hip_->d_work_tiles, hip_->d_n_work_tiles);
+                        hip_k::gather_f32_to_f16_rows_kernel<<<static_cast<unsigned>(P), 256, 0, s>>>(
+                            hip_->d_xn_batch, hip_->d_sorted_tok, P, N, hip_->d_moe_x_f16);
+                        const int max_wt = std::min(hip_->max_work_tiles, (P / 32) + std::min(cfg.n_expert, P) + 1);
+                        if (lw.ffn_gate_exps.type == lw.ffn_up_exps.type) {
+                            const dim3 grid_gu(static_cast<unsigned>(max_wt), static_cast<unsigned>((FF + 63) / 64));
+#define MC5_PF_GU(QT) hip_k::moe_grouped_gate_up_swiglu_wmma_kernel<QT><<<grid_gu, 256, 0, s>>>( \
+    dl.d_exp_gate_ptrs, dl.d_exp_up_ptrs, hip_->d_exp_count, hip_->d_exp_offset, \
+    hip_->d_work_tiles, hip_->d_n_work_tiles, hip_->d_moe_x_f16, FF, N, hip_->d_moe_mid_f16_batch)
+                            MC5_SWITCH_QT(lw.ffn_gate_exps.type, MC5_PF_GU);
+#undef MC5_PF_GU
+                        } else {
+                            // Rare mixed gate/up fallback
+                            HIP_CHECK(hipMemcpyAsync(hip_->h_top_ids_batch_pinned, hip_->d_top_ids_batch,
+                                                     static_cast<size_t>(P) * sizeof(int32_t), hipMemcpyDeviceToHost, s));
+                            HIP_CHECK(hipStreamSynchronize(s));
+                            std::vector<int32_t> h_off(cfg.n_expert + 1), h_cnt(cfg.n_expert), h_tok(P);
+                            HIP_CHECK(hipMemcpy(h_off.data(), hip_->d_exp_offset, (cfg.n_expert + 1) * sizeof(int32_t), hipMemcpyDeviceToHost));
+                            HIP_CHECK(hipMemcpy(h_cnt.data(), hip_->d_exp_count, cfg.n_expert * sizeof(int32_t), hipMemcpyDeviceToHost));
+                            HIP_CHECK(hipMemcpy(h_tok.data(), hip_->d_sorted_tok, P * sizeof(int32_t), hipMemcpyDeviceToHost));
+                            for (int e = 0; e < cfg.n_expert; ++e) {
+                                if (h_cnt[e] == 0 || !dl.exp_gate[e] || !dl.exp_up[e]) continue;
+                                const __half* xe = hip_->d_moe_x_f16 + static_cast<size_t>(h_off[e]) * N;
+                                if (!gemm_quant_batch(hip_->lt, hip_->hipblas, dl.exp_gate[e], lw.ffn_gate_exps.type, FF, N,
+                                                      xe, h_cnt[e], hip_->d_ffn_g_batch, FF,
+                                                      hip_->d_w_f16, hip_->w_f16_scratch_elems, s, err)) return false;
+                                if (!gemm_quant_batch(hip_->lt, hip_->hipblas, dl.exp_up[e], lw.ffn_up_exps.type, FF, N,
+                                                      xe, h_cnt[e], hip_->d_ffn_u_batch, FF,
+                                                      hip_->d_w_f16, hip_->w_f16_scratch_elems, s, err)) return false;
+                                swiglu_mul_kernel<<<(h_cnt[e] * FF + 255) / 256, 256, 0, s>>>(
+                                    hip_->d_ffn_g_batch, hip_->d_ffn_u_batch, h_cnt[e] * FF);
+                                hip_k::f32_to_f16_kernel<<<static_cast<unsigned>((static_cast<size_t>(h_cnt[e]) * FF + 1023) / 1024), 256, 0, s>>>(
+                                    hip_->d_ffn_g_batch, hip_->d_moe_mid_f16_batch + static_cast<size_t>(h_off[e]) * FF,
+                                    static_cast<size_t>(h_cnt[e]) * FF);
+                            }
+                        }
+                        {
+                            const dim3 grid_dn(static_cast<unsigned>(max_wt), static_cast<unsigned>((N + 63) / 64));
+#define MC5_PF_DN(QT) hip_k::moe_grouped_down_wmma_kernel<QT><<<grid_dn, 256, 0, s>>>( \
+    dl.d_exp_down_ptrs, hip_->d_exp_count, hip_->d_exp_offset, \
+    hip_->d_work_tiles, hip_->d_n_work_tiles, hip_->d_sorted_slot, hip_->d_moe_mid_f16_batch, N, FF, hip_->d_moe_parts_batch)
+                            MC5_SWITCH_QT(lw.ffn_down_exps.type, MC5_PF_DN);
+#undef MC5_PF_DN
+                        }
+                    }
+
+                    // Shared expert (batched)
+                    if (is_verify) {
+                        launch_matvec_m(dl.ffn_gate_shexp.ptr, dl.ffn_gate_shexp.type, FS, N, hip_->d_xn_batch, c_len, hip_->d_ffn_g_batch,
+                                        &hip_->lt, hip_->hipblas, hip_->d_x_f16, s);
+                        launch_matvec_m(dl.ffn_up_shexp.ptr, dl.ffn_up_shexp.type, FS, N, hip_->d_xn_batch, c_len, hip_->d_ffn_u_batch,
+                                        &hip_->lt, hip_->hipblas, hip_->d_x_f16, s);
+                    } else {
+                        hip_k::f32_to_f16_kernel<<<static_cast<unsigned>((static_cast<size_t>(c_len) * N + 1023) / 1024), 256, 0, s>>>(
+                            hip_->d_xn_batch, hip_->d_x_f16, static_cast<size_t>(c_len) * N);
+                        if (!gemm_quant_batch(hip_->lt, hip_->hipblas, dl.ffn_gate_shexp.ptr, dl.ffn_gate_shexp.type, FS, N,
+                                              hip_->d_x_f16, c_len, hip_->d_ffn_g_batch, FS,
+                                              hip_->d_w_f16, hip_->w_f16_scratch_elems, s, err)) return false;
+                        if (!gemm_quant_batch(hip_->lt, hip_->hipblas, dl.ffn_up_shexp.ptr, dl.ffn_up_shexp.type, FS, N,
+                                              hip_->d_x_f16, c_len, hip_->d_ffn_u_batch, FS,
+                                              hip_->d_w_f16, hip_->w_f16_scratch_elems, s, err)) return false;
+                    }
+                    if (has_loras) {
+                        apply_lora_gpu(dl.lora_shexp_gate, hip_->d_xn_batch, hip_->d_ffn_g_batch, c_len, hip_->d_lora_h, max_lr * hip_->chunk_cap, s);
+                        apply_lora_gpu(dl.lora_shexp_up, hip_->d_xn_batch, hip_->d_ffn_u_batch, c_len, hip_->d_lora_h, max_lr * hip_->chunk_cap, s);
+                    }
+                    const int tot_fs = c_len * FS;
+                    swiglu_mul_kernel<<<(tot_fs + 255) / 256, 256, 0, s>>>(hip_->d_ffn_g_batch, hip_->d_ffn_u_batch, tot_fs);
+                    if (is_verify) {
+                        launch_matvec_m(dl.ffn_down_shexp.ptr, dl.ffn_down_shexp.type, N, FS, hip_->d_ffn_g_batch, c_len, hip_->d_ffn_tmp_batch,
+                                        &hip_->lt, hip_->hipblas, hip_->d_x_f16, s);
+                    } else {
+                        hip_k::f32_to_f16_kernel<<<static_cast<unsigned>((static_cast<size_t>(tot_fs) + 1023) / 1024), 256, 0, s>>>(
+                            hip_->d_ffn_g_batch, hip_->d_ffn_g_f16, static_cast<size_t>(tot_fs));
+                        if (!gemm_quant_batch(hip_->lt, hip_->hipblas, dl.ffn_down_shexp.ptr, dl.ffn_down_shexp.type, N, FS,
+                                              hip_->d_ffn_g_f16, c_len, hip_->d_ffn_tmp_batch, N,
+                                              hip_->d_w_f16, hip_->w_f16_scratch_elems, s, err)) return false;
+                    }
+                    if (has_loras) {
+                        apply_lora_gpu(dl.lora_shexp_down, hip_->d_ffn_g_batch, hip_->d_ffn_tmp_batch, c_len, hip_->d_lora_h, max_lr * hip_->chunk_cap, s);
+                    }
+
+                    if (dl.all_experts_on_gpu) {
+                        hip_k::moe_combine_add_batch_kernel<false><<<dim3(static_cast<unsigned>(blocks_n), static_cast<unsigned>(c_len)), 256, 0, s>>>(
+                            hip_->d_x_batch, hip_->d_moe_parts_batch, hip_->d_top_ids_batch, hip_->d_top_w_batch,
+                            dl.d_exp_down_ptrs, hip_->d_ffn_tmp_batch, nullptr, c_len, N, cfg.top_k);
+                    } else {
+                        HIP_CHECK(hipEventSynchronize(hip_->ev_router_done));
+                        struct ColdTask { int tok; int slot; int exp; float w; };
+                        std::vector<ColdTask> cold_tasks;
+                        cold_tasks.reserve(static_cast<size_t>(c_len) * cfg.top_k);
+                        for (int t = 0; t < c_len; ++t) {
+                            for (int r = 0; r < cfg.top_k; ++r) {
+                                const int slot = t * cfg.top_k + r;
+                                const int e = hip_->h_top_ids_batch_pinned[slot];
+                                if (dl.exp_gate[e] == nullptr) {
+                                    cold_tasks.push_back({t, slot, e, hip_->h_top_w_batch_pinned[slot]});
+                                }
+                            }
+                        }
+
+                        const float* d_cold_ptr = nullptr;
+                        if (!cold_tasks.empty()) {
+                            const int n_cold = static_cast<int>(cold_tasks.size());
+                            std::vector<std::vector<float>> cold_mid(n_cold, std::vector<float>(FF, 0.0f));
+                            std::vector<std::vector<float>> cold_out(n_cold, std::vector<float>(N, 0.0f));
+                            const uint8_t* g_base = lw.ffn_gate_exps.data;
+                            const uint8_t* u_base = lw.ffn_up_exps.data;
+                            const uint8_t* d_base = lw.ffn_down_exps.data;
+                            const size_t g_eb = lw.ffn_gate_exps.expert_bytes;
+                            const size_t u_eb = lw.ffn_up_exps.expert_bytes;
+                            const size_t d_eb = lw.ffn_down_exps.expert_bytes;
+                            const uint32_t g_t = lw.ffn_gate_exps.type;
+                            const uint32_t u_t = lw.ffn_up_exps.type;
+                            const uint32_t d_t = lw.ffn_down_exps.type;
+
+                            hip_->pool->parallel_for([&](int tid_w, int nw) {
+                                const int chunk = (n_cold + nw - 1) / nw;
+                                const int lo = tid_w * chunk;
+                                const int hi = std::min(n_cold, lo + chunk);
+                                for (int idx = lo; idx < hi; ++idx) {
+                                    const auto& ct = cold_tasks[idx];
+                                    const float* x_row = hip_->h_xn_batch_pinned + static_cast<size_t>(ct.tok) * N;
+                                    matvec_swiglu_range(
+                                        g_base + static_cast<size_t>(ct.exp) * g_eb, g_t,
+                                        u_base + static_cast<size_t>(ct.exp) * u_eb, u_t,
+                                        0, FF, N, x_row, cold_mid[idx].data());
+                                    matvec_range(
+                                        d_base + static_cast<size_t>(ct.exp) * d_eb, d_t,
+                                        0, N, FF, cold_mid[idx].data(), cold_out[idx].data());
+                                }
+                            });
+
+                            std::memset(hip_->h_cold_acc_batch_pinned, 0, static_cast<size_t>(c_len) * N * sizeof(float));
+                            for (int idx = 0; idx < n_cold; ++idx) {
+                                const auto& ct = cold_tasks[idx];
+                                float* dst = hip_->h_cold_acc_batch_pinned + static_cast<size_t>(ct.tok) * N;
+                                const float* src = cold_out[idx].data();
+                                const float w = ct.w;
+                                for (int i = 0; i < N; ++i) dst[i] += w * src[i];
+                            }
+                            HIP_CHECK(hipMemcpyAsync(hip_->d_cold_tmp_batch, hip_->h_cold_acc_batch_pinned,
+                                                     static_cast<size_t>(c_len) * N * sizeof(float), hipMemcpyHostToDevice, s));
+                            d_cold_ptr = hip_->d_cold_tmp_batch;
+                        }
+
+                        hip_k::moe_combine_add_batch_kernel<true><<<dim3(static_cast<unsigned>(blocks_n), static_cast<unsigned>(c_len)), 256, 0, s>>>(
+                            hip_->d_x_batch, hip_->d_moe_parts_batch, hip_->d_top_ids_batch, hip_->d_top_w_batch,
+                            dl.d_exp_down_ptrs, hip_->d_ffn_tmp_batch, d_cold_ptr, c_len, N, cfg.top_k);
+                    }
+                }
+
+                if (dl.tap_slot >= 0 && hip_->dspark.active) {
+                    hip_k::copy_tap_batch_kernel<<<static_cast<unsigned>(c_len), 256, 0, s>>>(
+                        hip_->d_x_batch, hip_->dspark.d_target_taps, c_len, N, n_taps, dl.tap_slot);
+                }
+
+                if (limiter_.enabled() && ((l % 7 == 6) || (l == cfg.n_layers - 1))) {
+                    HIP_CHECK(hipStreamSynchronize(s));
+                    (void)limiter_.end_slice();
+                }
+            }
+
+            if (hip_->dspark.active && !return_all_logits) {
+                if (!run_dspark_kv_chunk(c_len, c_pos)) return false;
+            }
+
+            // Final norm & LM head
+            if (return_all_logits) {
+                hip_k::rms_norm_batch_kernel<<<static_cast<unsigned>(c_len), 256, 0, s>>>(
+                    hip_->d_x_batch, hip_->output_norm, N, cfg.rms_eps, hip_->d_xn_batch);
+                for (int t0 = 0; t0 < c_len; t0 += 8) {
+                    const int sub_m = std::min(8, c_len - t0);
+                    const float* x_sub = hip_->d_xn_batch + static_cast<size_t>(t0) * N;
+                    if (sub_m <= 8 && is_verify) {
+                        launch_matvec_m(hip_->output_weight.ptr, hip_->output_weight.type,
+                                        cfg.n_vocab, N, x_sub, sub_m, hip_->d_logits_batch,
+                                        &hip_->lt, hip_->hipblas, hip_->d_x_f16, s);
+                    } else {
+                        hip_k::f32_to_f16_kernel<<<static_cast<unsigned>((static_cast<size_t>(sub_m) * N + 1023) / 1024), 256, 0, s>>>(
+                            x_sub, hip_->d_x_f16, static_cast<size_t>(sub_m) * N);
+                        if (!gemm_quant_batch(hip_->lt, hip_->hipblas, hip_->output_weight.ptr, hip_->output_weight.type,
+                                              cfg.n_vocab, N, hip_->d_x_f16, sub_m, hip_->d_logits_batch, cfg.n_vocab,
+                                              hip_->d_w_f16, hip_->w_f16_scratch_elems, s, err)) return false;
+                    }
+                    if (has_loras) {
+                        apply_lora_gpu(hip_->lora_output, x_sub, hip_->d_logits_batch, sub_m, hip_->d_lora_h, max_lr * hip_->chunk_cap, s);
+                    }
+                    const size_t copy_floats = static_cast<size_t>(sub_m) * cfg.n_vocab;
+                    HIP_CHECK(hipMemcpyAsync(hip_->h_logits_batch_pinned, hip_->d_logits_batch,
+                                             copy_floats * sizeof(float), hipMemcpyDeviceToHost, s));
+                    HIP_CHECK(hipStreamSynchronize(s));
+                    std::memcpy(logits_out.data() + static_cast<size_t>(offset + t0) * cfg.n_vocab,
+                                hip_->h_logits_batch_pinned, copy_floats * sizeof(float));
+                }
+            } else if (offset + c_len == n_tok) {
+                // Prompt prefill only needs logits for the last token!
+                const float* d_x_last = hip_->d_x_batch + static_cast<size_t>(c_len - 1) * N;
+                rms_norm_kernel<<<1, 256, 0, s>>>(d_x_last, hip_->output_norm, N, cfg.rms_eps, hip_->d_xn);
+                launch_matvec(hip_->output_weight.ptr, hip_->output_weight.type, cfg.n_vocab, N, hip_->d_xn, hip_->d_logits, s);
+                if (has_loras) {
+                    apply_lora_gpu(hip_->lora_output, hip_->d_xn, hip_->d_logits, 1, hip_->d_lora_h, max_lr, s);
+                }
+                HIP_CHECK(hipMemcpyAsync(hip_->h_logits_pinned, hip_->d_logits,
+                                         cfg.n_vocab * sizeof(float), hipMemcpyDeviceToHost, s));
+                HIP_CHECK(hipStreamSynchronize(s));
+                std::memcpy(logits_out.data(), hip_->h_logits_pinned, cfg.n_vocab * sizeof(float));
+            }
+        }
+
+        if (hip_->dspark.active) hip_->last_forward_ntok = n_tok;
+        return true;
+    }
+#endif
+
+    // CPU reference fallback
+    std::vector<float> tmp_logits;
+    if (return_all_logits) logits_out.resize(static_cast<size_t>(n_tok) * model_->cfg.n_vocab);
+    cpu_last_taps_.clear();
+    std::vector<float> row_taps;
+    for (int i = 0; i < n_tok; ++i) {
+        forward_token_cpu(
+            *model_, tokens[i], start_pos + i, cpu_kv_, tmp_logits,
+            loras_.empty() ? nullptr : &loras_,
+            dspark_ ? &dspark_->cfg.target_layer_ids : nullptr,
+            dspark_ ? &row_taps : nullptr);
+        if (dspark_) cpu_last_taps_.insert(cpu_last_taps_.end(), row_taps.begin(), row_taps.end());
+        if (return_all_logits) {
+            std::memcpy(logits_out.data() + static_cast<size_t>(i) * model_->cfg.n_vocab,
+                        tmp_logits.data(), tmp_logits.size() * sizeof(float));
+        }
+    }
+    if (!return_all_logits) logits_out = std::move(tmp_logits);
+    if (dspark_ && !return_all_logits) {
+        return dspark_update_from_last_forward(n_tok, start_pos, err);
+    }
+    return true;
+}
+
+bool Mc5Runner::dspark_update_from_last_forward(int n_accepted, int start_pos, std::string& err) {
+    if (!dspark_ || n_accepted <= 0) return true;
+    if (start_pos < 0 || start_pos + n_accepted > opts_.max_ctx) {
+        err = "DSpark KV update exceeds max_ctx";
+        return false;
+    }
+
+#ifdef MC5_ENABLE_HIP
+    if (hip_ && hip_->dspark.active) {
+        auto& ds = hip_->dspark;
+        const auto& dc = dspark_->cfg;
+        hipStream_t s = hip_->stream;
+        const int ds_N = dc.n_embd;
+        const int ds_HKV = dc.n_head_kv;
+        const int ds_HD = dc.head_dim;
+        const int ds_KVDIM = ds_HKV * ds_HD;
+        const int taps_cols = static_cast<int>(dc.target_layer_ids.size()) * ds_N;
+
+        if (n_accepted <= 8) {
+            launch_matvec_m(ds.fc.ptr, ds.fc.type, ds_N, taps_cols, ds.d_target_taps, n_accepted, ds.d_h,
+                            &hip_->lt, hip_->hipblas, hip_->d_x_f16, s);
+        } else {
+            hip_k::f32_to_f16_kernel<<<static_cast<unsigned>((static_cast<size_t>(n_accepted) * taps_cols + 1023) / 1024), 256, 0, s>>>(
+                ds.d_target_taps, hip_->d_x_f16, static_cast<size_t>(n_accepted) * taps_cols);
+            if (!gemm_quant_batch(hip_->lt, hip_->hipblas, ds.fc.ptr, ds.fc.type, ds_N, taps_cols,
+                                  hip_->d_x_f16, n_accepted, ds.d_h, ds_N,
+                                  hip_->d_w_f16, hip_->w_f16_scratch_elems, s, err)) return false;
+        }
+        hip_k::rms_norm_batch_kernel<<<static_cast<unsigned>(n_accepted), 256, 0, s>>>(
+            ds.d_h, ds.enc_norm, ds_N, dc.rms_eps, ds.d_xn);
+        if (n_accepted > 8) {
+            hip_k::f32_to_f16_kernel<<<static_cast<unsigned>((static_cast<size_t>(n_accepted) * ds_N + 1023) / 1024), 256, 0, s>>>(
+                ds.d_xn, hip_->d_x_f16, static_cast<size_t>(n_accepted) * ds_N);
+        }
+        for (int l = 0; l < dc.n_layers; ++l) {
+            const auto& dl = ds.layers[l];
+            if (n_accepted <= 8) {
+                launch_matvec_m(dl.attn_k.ptr, dl.attn_k.type, ds_KVDIM, ds_N, ds.d_xn, n_accepted, ds.d_k,
+                                &hip_->lt, hip_->hipblas, hip_->d_x_f16, s);
+                launch_matvec_m(dl.attn_v.ptr, dl.attn_v.type, ds_KVDIM, ds_N, ds.d_xn, n_accepted, ds.d_v,
+                                &hip_->lt, hip_->hipblas, hip_->d_x_f16, s);
+            } else {
+                if (!gemm_quant_batch(hip_->lt, hip_->hipblas, dl.attn_k.ptr, dl.attn_k.type, ds_KVDIM, ds_N,
+                                      hip_->d_x_f16, n_accepted, ds.d_k, ds_KVDIM,
+                                      hip_->d_w_f16, hip_->w_f16_scratch_elems, s, err)) return false;
+                if (!gemm_quant_batch(hip_->lt, hip_->hipblas, dl.attn_v.ptr, dl.attn_v.type, ds_KVDIM, ds_N,
+                                      hip_->d_x_f16, n_accepted, ds.d_v, ds_KVDIM,
+                                      hip_->d_w_f16, hip_->w_f16_scratch_elems, s, err)) return false;
+            }
+            hip_k::head_rms_norm_batch_kernel<<<dim3(static_cast<unsigned>(ds_HKV), static_cast<unsigned>(n_accepted)), 128, 0, s>>>(
+                ds.d_k, dl.attn_k_norm, ds_HKV, ds_HD, dc.rms_eps);
+            hip_k::rope_qk_fp16_kv_batch_kernel<<<dim3(static_cast<unsigned>(ds_HKV), static_cast<unsigned>(n_accepted)), 128, 0, s>>>(
+                nullptr, ds.d_k, ds.d_v, ds.k_cache[l], ds.v_cache[l],
+                ds.d_rope_inv_freq, 0, ds_HKV, ds_HD, dc.n_rot, start_pos);
+        }
+        return true;
+    }
+#endif
+
+    // CPU reference DSpark KV update
+    const auto& dc = dspark_->cfg;
+    const int ds_N = dc.n_embd;
+    const int taps_cols = static_cast<int>(dc.target_layer_ids.size()) * ds_N;
+    if (static_cast<int>(cpu_last_taps_.size()) < n_accepted * taps_cols) return true;
+    std::vector<float> h(ds_N), xn(ds_N);
+    for (int t = 0; t < n_accepted; ++t) {
+        const float* row = cpu_last_taps_.data() + static_cast<size_t>(t) * taps_cols;
+        matvec(dspark_->fc.data, dspark_->fc.type, ds_N, taps_cols, row, h.data());
+        rms_norm(h.data(), dspark_->enc_norm.data(), ds_N, dc.rms_eps, xn.data());
+        for (int l = 0; l < dc.n_layers; ++l) {
+            const auto& dl = dspark_->layers[l];
+            float* kc = dspark_cpu_kv_.k_ptr(l, start_pos + t);
+            float* vc = dspark_cpu_kv_.v_ptr(l, start_pos + t);
+            matvec(dl.attn_k.data, dl.attn_k.type, dc.n_head_kv * dc.head_dim, ds_N, xn.data(), kc);
+            matvec(dl.attn_v.data, dl.attn_v.type, dc.n_head_kv * dc.head_dim, ds_N, xn.data(), vc);
+            for (int h_i = 0; h_i < dc.n_head_kv; ++h_i) {
+                rms_norm(kc + static_cast<size_t>(h_i) * dc.head_dim, dl.attn_k_norm.data(),
+                         dc.head_dim, dc.rms_eps, kc + static_cast<size_t>(h_i) * dc.head_dim);
+            }
+            apply_rope(kc, dc.n_head_kv, dc.head_dim, dc.n_rot, start_pos + t, dc.rope_theta);
+        }
+    }
+    return true;
+}
+
+bool Mc5Runner::dspark_draft(
+    int32_t anchor_token, int ctx_len, int max_window, float conf_thresh,
+    std::vector<int32_t>& draft_tokens, std::string& err) {
+    draft_tokens.clear();
+    if (!dspark_) {
+        err = "no DSpark drafter attached";
+        return false;
+    }
+    const auto& dc = dspark_->cfg;
+    const int B = dc.block_size;
+    if (ctx_len + B > opts_.max_ctx) return true;
+    const int start_row = dc.sample_from_anchor ? 0 : 1;
+    const int W = std::clamp(max_window, 0, B - start_row);
+    if (W == 0) return true;
+
+#ifdef MC5_ENABLE_HIP
+    if (hip_ && hip_->dspark.active) {
+        auto& ds = hip_->dspark;
+        hipStream_t s = hip_->stream;
+        const int ds_N = dc.n_embd;
+        const int ds_H = dc.n_head;
+        const int ds_HKV = dc.n_head_kv;
+        const int ds_HD = dc.head_dim;
+        const int ds_QDIM = ds_H * ds_HD;
+        const int ds_KVDIM = ds_HKV * ds_HD;
+        const int ds_FF = dc.n_ff;
+        const float attn_scale = 1.0f / std::sqrt(static_cast<float>(ds_HD));
+        const size_t emb_rb = row_bytes(model_->token_embd.type, ds_N);
+
+        // 1. Build block embeddings [anchor, mask, ..., mask]
+        const int32_t a_id = std::clamp(anchor_token, 0, model_->cfg.n_vocab - 1);
+        const int32_t m_id = std::clamp(dc.mask_token_id, 0, model_->cfg.n_vocab - 1);
+        dequant_row(model_->token_embd.data + static_cast<size_t>(a_id) * emb_rb,
+                    model_->token_embd.type, ds_N, ds.h_block_x.data());
+        for (int b = 1; b < B; ++b) {
+            dequant_row(model_->token_embd.data + static_cast<size_t>(m_id) * emb_rb,
+                        model_->token_embd.type, ds_N, ds.h_block_x.data() + static_cast<size_t>(b) * ds_N);
+        }
+        HIP_CHECK(hipMemcpyAsync(ds.d_x, ds.h_block_x.data(),
+                                 static_cast<size_t>(B) * ds_N * sizeof(float), hipMemcpyHostToDevice, s));
+
+        // 2. 5 DSpark transformer layers (bidirectional within block, attending over ctx_len + B)
+        for (int l = 0; l < dc.n_layers; ++l) {
+            const auto& dl = ds.layers[l];
+            hip_k::rms_norm_batch_kernel<<<static_cast<unsigned>(B), 256, 0, s>>>(
+                ds.d_x, dl.attn_norm, ds_N, dc.rms_eps, ds.d_xn);
+            launch_matvec_m(dl.attn_q.ptr, dl.attn_q.type, ds_QDIM, ds_N, ds.d_xn, B, ds.d_q,
+                            &hip_->lt, hip_->hipblas, hip_->d_x_f16, s);
+            launch_matvec_m(dl.attn_k.ptr, dl.attn_k.type, ds_KVDIM, ds_N, ds.d_xn, B, ds.d_k,
+                            &hip_->lt, hip_->hipblas, hip_->d_x_f16, s);
+            launch_matvec_m(dl.attn_v.ptr, dl.attn_v.type, ds_KVDIM, ds_N, ds.d_xn, B, ds.d_v,
+                            &hip_->lt, hip_->hipblas, hip_->d_x_f16, s);
+            hip_k::head_rms_norm_batch_kernel<<<dim3(static_cast<unsigned>(ds_H), static_cast<unsigned>(B)), 128, 0, s>>>(
+                ds.d_q, dl.attn_q_norm, ds_H, ds_HD, dc.rms_eps);
+            hip_k::head_rms_norm_batch_kernel<<<dim3(static_cast<unsigned>(ds_HKV), static_cast<unsigned>(B)), 128, 0, s>>>(
+                ds.d_k, dl.attn_k_norm, ds_HKV, ds_HD, dc.rms_eps);
+            hip_k::rope_qk_fp16_kv_batch_kernel<<<dim3(static_cast<unsigned>(ds_H + ds_HKV), static_cast<unsigned>(B)), 128, 0, s>>>(
+                ds.d_q, ds.d_k, ds.d_v, ds.k_cache[l], ds.v_cache[l],
+                ds.d_rope_inv_freq, ds_H, ds_HKV, ds_HD, dc.n_rot, ctx_len);
+            launch_gqa_attn(
+                ds.d_q, ds.k_cache[l], ds.v_cache[l], nullptr,
+                ds_H, ds_HKV, ds_HD, B, ctx_len, ctx_len + B, false, attn_scale, ds.d_attn_out,
+                hip_->d_attn_split_ml, hip_->d_attn_split_o, hip_->attn_max_split, s);
+            launch_matvec_m(dl.attn_output.ptr, dl.attn_output.type, ds_N, ds_QDIM, ds.d_attn_out, B, ds.d_proj,
+                            &hip_->lt, hip_->hipblas, hip_->d_x_f16, s);
+            hip_k::residual_rmsnorm_batch_kernel<<<static_cast<unsigned>(B), 256, 0, s>>>(
+                ds.d_x, ds.d_proj, dl.ffn_norm, ds_N, dc.rms_eps, ds.d_xn);
+            launch_matvec_m(dl.ffn_gate.ptr, dl.ffn_gate.type, ds_FF, ds_N, ds.d_xn, B, ds.d_g,
+                            &hip_->lt, hip_->hipblas, hip_->d_x_f16, s);
+            launch_matvec_m(dl.ffn_up.ptr, dl.ffn_up.type, ds_FF, ds_N, ds.d_xn, B, ds.d_u,
+                            &hip_->lt, hip_->hipblas, hip_->d_x_f16, s);
+            swiglu_mul_kernel<<<(B * ds_FF + 255) / 256, 256, 0, s>>>(ds.d_g, ds.d_u, B * ds_FF);
+            launch_matvec_m(dl.ffn_down.ptr, dl.ffn_down.type, ds_N, ds_FF, ds.d_g, B, ds.d_proj,
+                            &hip_->lt, hip_->hipblas, hip_->d_x_f16, s);
+            hip_k::add_vecs_kernel<<<(B * ds_N + 255) / 256, 256, 0, s>>>(ds.d_x, ds.d_proj, B * ds_N);
+        }
+
+        // 3. Final norm + shared target LM head for W rows
+        hip_k::rms_norm_batch_kernel<<<static_cast<unsigned>(B), 256, 0, s>>>(
+            ds.d_x, ds.output_norm, ds_N, dc.rms_eps, ds.d_xn);
+        const int V = model_->cfg.n_vocab;
+        launch_matvec_m(hip_->output_weight.ptr, hip_->output_weight.type, V, ds_N,
+                        ds.d_xn + static_cast<size_t>(start_row) * ds_N, W, hip_->d_logits_batch,
+                        &hip_->lt, hip_->hipblas, hip_->d_x_f16, s);
+
+        // 4. Sequential Markov bigram head + optional confidence head
+        int32_t prev_tok = a_id;
+        const int m_vocab = ds.markov_w2.ptr ? std::min(V, ds.markov_w2.n_rows) : V;
+        for (int b = 0; b < W; ++b) {
+            if (ds.markov_w1.ptr && ds.markov_w2.ptr) {
+                const int clamped_prev = std::clamp(prev_tok, 0, ds.markov_w1.n_rows - 1);
+                hip_k::lookup_bf16_f32_row_kernel<<<1, 256, 0, s>>>(
+                    ds.markov_w1.ptr, clamped_prev, dc.markov_rank, ds.d_markov_emb);
+                if (conf_thresh > 0.0f && ds.conf_w) {
+                    hip_k::dspark_conf_kernel<<<1, 256, 0, s>>>(
+                        ds.d_xn + static_cast<size_t>(start_row + b) * ds_N,
+                        ds.d_markov_emb, ds.conf_w, ds.conf_b, ds_N, dc.markov_rank, ds.d_scalar_f);
+                    HIP_CHECK(hipMemcpyAsync(ds.h_conf_pinned, ds.d_scalar_f, sizeof(float), hipMemcpyDeviceToHost, s));
+                    HIP_CHECK(hipStreamSynchronize(s));
+                    if (*ds.h_conf_pinned < conf_thresh) break;
+                }
+                launch_matvec(ds.markov_w2.ptr, ds.markov_w2.type, m_vocab, dc.markov_rank,
+                              ds.d_markov_emb, ds.d_markov_bias, s);
+                hip_k::argmax_add_two_stage1_kernel<<<128, 256, 0, s>>>(
+                    hip_->d_logits_batch + static_cast<size_t>(b) * V, ds.d_markov_bias, m_vocab,
+                    hip_->d_attn_split_ml, reinterpret_cast<int32_t*>(hip_->d_attn_split_o));
+                hip_k::argmax_add_two_stage2_kernel<<<1, 128, 0, s>>>(
+                    hip_->d_attn_split_ml, reinterpret_cast<int32_t*>(hip_->d_attn_split_o), 128, ds.d_scalar_i);
+            } else {
+                hip_k::argmax_add_two_stage1_kernel<<<128, 256, 0, s>>>(
+                    hip_->d_logits_batch + static_cast<size_t>(b) * V, nullptr, V,
+                    hip_->d_attn_split_ml, reinterpret_cast<int32_t*>(hip_->d_attn_split_o));
+                hip_k::argmax_add_two_stage2_kernel<<<1, 128, 0, s>>>(
+                    hip_->d_attn_split_ml, reinterpret_cast<int32_t*>(hip_->d_attn_split_o), 128, ds.d_scalar_i);
+            }
+            HIP_CHECK(hipMemcpyAsync(ds.h_tok_pinned, ds.d_scalar_i, sizeof(int32_t), hipMemcpyDeviceToHost, s));
+            HIP_CHECK(hipStreamSynchronize(s));
+            const int32_t tok = *ds.h_tok_pinned;
+            draft_tokens.push_back(tok);
+            prev_tok = tok;
+        }
+        return true;
+    }
+#endif
+
+    // CPU reference DSpark draft
+    const int ds_N = dc.n_embd;
+    const int ds_H = dc.n_head;
+    const int ds_HKV = dc.n_head_kv;
+    const int ds_HD = dc.head_dim;
+    const int ds_QDIM = ds_H * ds_HD;
+    const int ds_KVDIM = ds_HKV * ds_HD;
+    const int group = ds_H / ds_HKV;
+    const float attn_scale = 1.0f / std::sqrt(static_cast<float>(ds_HD));
+    const size_t emb_rb = row_bytes(model_->token_embd.type, ds_N);
+
+    std::vector<float> x(static_cast<size_t>(B) * ds_N, 0.0f);
+    std::vector<float> xn(static_cast<size_t>(B) * ds_N, 0.0f);
+    const int32_t a_id = std::clamp(anchor_token, 0, model_->cfg.n_vocab - 1);
+    const int32_t m_id = std::clamp(dc.mask_token_id, 0, model_->cfg.n_vocab - 1);
+    dequant_row(model_->token_embd.data + static_cast<size_t>(a_id) * emb_rb, model_->token_embd.type, ds_N, x.data());
+    for (int b = 1; b < B; ++b) {
+        dequant_row(model_->token_embd.data + static_cast<size_t>(m_id) * emb_rb,
+                    model_->token_embd.type, ds_N, x.data() + static_cast<size_t>(b) * ds_N);
+    }
+
+    std::vector<float> q(static_cast<size_t>(B) * ds_QDIM), k(static_cast<size_t>(B) * ds_KVDIM),
+                       v(static_cast<size_t>(B) * ds_KVDIM), attn_out(static_cast<size_t>(B) * ds_QDIM),
+                       proj(ds_N), fg(dc.n_ff), fu(dc.n_ff);
+    std::vector<float> scores(ctx_len + B);
+
+    for (int l = 0; l < dc.n_layers; ++l) {
+        const auto& dl = dspark_->layers[l];
+        for (int b = 0; b < B; ++b) {
+            rms_norm(x.data() + static_cast<size_t>(b) * ds_N, dl.attn_norm.data(), ds_N, dc.rms_eps,
+                     xn.data() + static_cast<size_t>(b) * ds_N);
+            float* qb = q.data() + static_cast<size_t>(b) * ds_QDIM;
+            float* kb = k.data() + static_cast<size_t>(b) * ds_KVDIM;
+            float* vb = v.data() + static_cast<size_t>(b) * ds_KVDIM;
+            matvec(dl.attn_q.data, dl.attn_q.type, ds_QDIM, ds_N, xn.data() + static_cast<size_t>(b) * ds_N, qb);
+            matvec(dl.attn_k.data, dl.attn_k.type, ds_KVDIM, ds_N, xn.data() + static_cast<size_t>(b) * ds_N, kb);
+            matvec(dl.attn_v.data, dl.attn_v.type, ds_KVDIM, ds_N, xn.data() + static_cast<size_t>(b) * ds_N, vb);
+            for (int h = 0; h < ds_H; ++h)
+                rms_norm(qb + static_cast<size_t>(h) * ds_HD, dl.attn_q_norm.data(), ds_HD, dc.rms_eps, qb + static_cast<size_t>(h) * ds_HD);
+            for (int h = 0; h < ds_HKV; ++h)
+                rms_norm(kb + static_cast<size_t>(h) * ds_HD, dl.attn_k_norm.data(), ds_HD, dc.rms_eps, kb + static_cast<size_t>(h) * ds_HD);
+            apply_rope(qb, ds_H, ds_HD, dc.n_rot, ctx_len + b, dc.rope_theta);
+            apply_rope(kb, ds_HKV, ds_HD, dc.n_rot, ctx_len + b, dc.rope_theta);
+            std::memcpy(dspark_cpu_kv_.k_ptr(l, ctx_len + b), kb, static_cast<size_t>(ds_KVDIM) * sizeof(float));
+            std::memcpy(dspark_cpu_kv_.v_ptr(l, ctx_len + b), vb, static_cast<size_t>(ds_KVDIM) * sizeof(float));
+        }
+        for (int b = 0; b < B; ++b) {
+            for (int h = 0; h < ds_H; ++h) {
+                const int kvh = h / group;
+                const float* qh = q.data() + static_cast<size_t>(b) * ds_QDIM + static_cast<size_t>(h) * ds_HD;
+                float max_s = -1e30f;
+                for (int t = 0; t < ctx_len + B; ++t) {
+                    const float* kt = dspark_cpu_kv_.k_ptr(l, t) + static_cast<size_t>(kvh) * ds_HD;
+                    float s_v = 0.0f;
+                    for (int d = 0; d < ds_HD; ++d) s_v += qh[d] * kt[d];
+                    s_v *= attn_scale;
+                    scores[t] = s_v;
+                    if (s_v > max_s) max_s = s_v;
+                }
+                float sum_e = 0.0f;
+                for (int t = 0; t < ctx_len + B; ++t) { scores[t] = std::exp(scores[t] - max_s); sum_e += scores[t]; }
+                const float inv_e = 1.0f / sum_e;
+                float* oh = attn_out.data() + static_cast<size_t>(b) * ds_QDIM + static_cast<size_t>(h) * ds_HD;
+                std::fill(oh, oh + ds_HD, 0.0f);
+                for (int t = 0; t < ctx_len + B; ++t) {
+                    const float p = scores[t] * inv_e;
+                    const float* vt = dspark_cpu_kv_.v_ptr(l, t) + static_cast<size_t>(kvh) * ds_HD;
+                    for (int d = 0; d < ds_HD; ++d) oh[d] += p * vt[d];
+                }
+            }
+            matvec(dl.attn_output.data, dl.attn_output.type, ds_N, ds_QDIM,
+                   attn_out.data() + static_cast<size_t>(b) * ds_QDIM, proj.data());
+            float* xb = x.data() + static_cast<size_t>(b) * ds_N;
+            for (int i = 0; i < ds_N; ++i) xb[i] += proj[i];
+            rms_norm(xb, dl.ffn_norm.data(), ds_N, dc.rms_eps, xn.data() + static_cast<size_t>(b) * ds_N);
+            run_swiglu_cpu(dl.ffn_gate.data, dl.ffn_gate.type, dl.ffn_up.data, dl.ffn_up.type,
+                           dl.ffn_down.data, dl.ffn_down.type, ds_N, dc.n_ff,
+                           xn.data() + static_cast<size_t>(b) * ds_N, fg.data(), fu.data(), proj.data());
+            for (int i = 0; i < ds_N; ++i) xb[i] += proj[i];
+        }
+    }
+    for (int b = 0; b < B; ++b) {
+        rms_norm(x.data() + static_cast<size_t>(b) * ds_N, dspark_->output_norm.data(), ds_N, dc.rms_eps,
+                 xn.data() + static_cast<size_t>(b) * ds_N);
+    }
+
+    const int V = model_->cfg.n_vocab;
+    std::vector<float> base_l(V), m_emb(dc.markov_rank), m_bias(V, 0.0f);
+    int32_t prev_tok = a_id;
+    for (int b = 0; b < W; ++b) {
+        const float* sb = xn.data() + static_cast<size_t>(start_row + b) * ds_N;
+        matvec(model_->output_weight.data, model_->output_weight.type, V, ds_N, sb, base_l.data());
+        if (dspark_->markov_w1.data && dspark_->markov_w2.data) {
+            const int cp = std::clamp(prev_tok, 0, static_cast<int>(dspark_->markov_w1.n_rows) - 1);
+            dequant_row(dspark_->markov_w1.data + static_cast<size_t>(cp) * row_bytes(dspark_->markov_w1.type, dc.markov_rank),
+                        dspark_->markov_w1.type, dc.markov_rank, m_emb.data());
+            if (conf_thresh > 0.0f && !dspark_->conf_w.empty()) {
+                float z = dspark_->conf_b;
+                for (int i = 0; i < ds_N; ++i) z += sb[i] * dspark_->conf_w[i];
+                for (int i = 0; i < dc.markov_rank; ++i) z += m_emb[i] * dspark_->conf_w[ds_N + i];
+                if (sigmoidf_fast(z) < conf_thresh) break;
+            }
+            const int mv = std::min(V, static_cast<int>(dspark_->markov_w2.n_rows));
+            matvec(dspark_->markov_w2.data, dspark_->markov_w2.type, mv, dc.markov_rank, m_emb.data(), m_bias.data());
+        }
+        int32_t best_i = 0;
+        float best_v = -1e38f;
+        for (int i = 0; i < V; ++i) {
+            const float val = base_l[i] + m_bias[i];
+            if (val > best_v) { best_v = val; best_i = i; }
+        }
+        draft_tokens.push_back(best_i);
+        prev_tok = best_i;
+    }
     return true;
 }
 

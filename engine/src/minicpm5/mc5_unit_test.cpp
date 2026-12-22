@@ -66,6 +66,13 @@ struct GgufWriter {
         for (const auto& s : arr) put_str(b, s);
         kvs.push_back({k, 9, std::move(b)});
     }
+    void add_u32_array(const std::string& k, const std::vector<uint32_t>& arr) {
+        std::vector<uint8_t> b;
+        put_u32(b, 4);
+        put_u64(b, arr.size());
+        for (uint32_t v : arr) put_u32(b, v);
+        kvs.push_back({k, 9, std::move(b)});
+    }
     void add_tensor(const std::string& name, std::vector<uint64_t> dims, uint32_t type, std::vector<uint8_t> data) {
         tensors.push_back({name, std::move(dims), type, std::move(data)});
     }
@@ -470,6 +477,266 @@ int main(int argc, char** argv) {
 #endif
 
     std::error_code ec;
+    // ---- Test: Universal PEFT Safetensors & GGUF LoRA Loader + CPU/HIP Parity ----
+    {
+        using namespace strata::core;
+        check(LoraAdapter::normalize_name("base_model.model.model.layers.3.self_attn.q_proj.lora_A.weight") == "blk.3.attn_q",
+              "lora(norm): MiniCPM5/Qwen PEFT q_proj");
+        check(LoraAdapter::normalize_name("model.language_model.layers.12.self_attn.o_proj.lora_B.default.weight") == "blk.12.attn_output",
+              "lora(norm): Qwen4-35B-A3B language_model o_proj");
+        check(LoraAdapter::normalize_name("model.layers.5.mlp.shared_experts.down_proj.weight") == "blk.5.ffn_down_shexp",
+              "lora(norm): shared_experts down_proj");
+        check(LoraAdapter::normalize_name("model.layers.2.linear_attn.in_proj_qkvz.weight") == "blk.2.attn_qkvz",
+              "lora(norm): Inkling-2/Qwen3.8 linear_attn qkvz");
+        check(LoraAdapter::normalize_name("blk.7.attn_gate.weight.lora_a") == "blk.7.attn_gate",
+              "lora(norm): GGUF blk.7.attn_gate");
+
+        const auto lora_dir = std::filesystem::temp_directory_path() / "strust_mc5_test_lora";
+        std::filesystem::create_directories(lora_dir, ec);
+        {
+            std::ofstream cf(lora_dir / "adapter_config.json");
+            cf << "{\"peft_type\":\"LORA\",\"r\":4,\"lora_alpha\":8.0,\"base_model_name_or_path\":\"openbmb/MiniCPM5-15B-A2.5B\"}\n";
+        }
+        // Build synthetic adapter_model.safetensors with BF16/F16/F32 LoRA pairs on blk.0.attn_q and blk.1.ffn_down_shexp
+        {
+            std::mt19937 lrng(123);
+            std::uniform_real_distribution<float> ld(-0.4f, 0.4f);
+            auto mk = [&](size_t n) { std::vector<float> v(n); for (float& x : v) x = ld(lrng); return v; };
+            const auto qa = to_bytes_bf16(mk(4 * 64));
+            const auto qb = to_bytes_bf16(mk(64 * 4));
+            const auto sa = to_bytes_f16(mk(4 * 32));
+            const auto sb = to_bytes_f32(mk(64 * 4));
+
+            std::vector<uint8_t> blob;
+            auto append = [&](const std::vector<uint8_t>& d) -> std::pair<uint64_t, uint64_t> {
+                uint64_t b = blob.size();
+                blob.insert(blob.end(), d.begin(), d.end());
+                return {b, (uint64_t)blob.size()};
+            };
+            auto r_qa = append(qa);
+            auto r_qb = append(qb);
+            auto r_sa = append(sa);
+            auto r_sb = append(sb);
+
+            std::ostringstream hdr;
+            hdr << "{"
+                << "\"base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight\":{\"dtype\":\"BF16\",\"shape\":[4,64],\"data_offsets\":[" << r_qa.first << "," << r_qa.second << "]},"
+                << "\"base_model.model.model.layers.0.self_attn.q_proj.lora_B.weight\":{\"dtype\":\"BF16\",\"shape\":[64,4],\"data_offsets\":[" << r_qb.first << "," << r_qb.second << "]},"
+                << "\"model.layers.1.mlp.shared_experts.down_proj.lora_A.default.weight\":{\"dtype\":\"F16\",\"shape\":[4,32],\"data_offsets\":[" << r_sa.first << "," << r_sa.second << "]},"
+                << "\"model.layers.1.mlp.shared_experts.down_proj.lora_B.default.weight\":{\"dtype\":\"F32\",\"shape\":[64,4],\"data_offsets\":[" << r_sb.first << "," << r_sb.second << "]}"
+                << "}";
+            const std::string hs = hdr.str();
+            const uint64_t hlen = hs.size();
+            std::ofstream sf(lora_dir / "adapter_model.safetensors", std::ios::binary);
+            sf.write(reinterpret_cast<const char*>(&hlen), 8);
+            sf.write(hs.data(), (std::streamsize)hs.size());
+            sf.write(reinterpret_cast<const char*>(blob.data()), (std::streamsize)blob.size());
+        }
+
+        LoraAdapter ad;
+        check(ad.load(lora_dir.string() + ":0.75", err) && ad.pairs().size() == 2,
+              "lora(peft): loads adapter_config.json + BF16/F16/F32 safetensors (" + err + ")");
+        check(std::fabs(ad.user_scale() - 0.75f) < 1e-6f && ad.find("blk.0.attn_q") != nullptr &&
+              ad.find("blk.1.ffn_down_shexp") != nullptr,
+              "lora(peft): parses :0.75 scale and normalizes tensor names");
+
+        Mc5Runner base_cpu, lora_cpu;
+        RunnerOptions bo; bo.max_ctx = 32; bo.cpu_only = true;
+        RunnerOptions lo = bo; lo.lora_paths.push_back(lora_dir.string() + ":0.75");
+        check(base_cpu.init(model, bo, err) && lora_cpu.init(model, lo, err),
+              "lora(cpu): init base and lora runners");
+        std::vector<float> lb, ll;
+        check(base_cpu.forward_token(2, 0, lb, err) && lora_cpu.forward_token(2, 0, ll, err),
+              "lora(cpu): forward passes");
+        double max_diff = 0.0;
+        for (size_t i = 0; i < lb.size(); ++i) max_diff = std::max(max_diff, (double)std::fabs(lb[i] - ll[i]));
+        check(max_diff > 1e-4, "lora(cpu): produces non-zero delta vs base model");
+
+#ifdef MC5_ENABLE_HIP
+        Mc5Runner lora_hip;
+        RunnerOptions lh_opts; lh_opts.max_ctx = 32; lh_opts.vram_reserve_mib = 1792;
+        lh_opts.lora_paths.push_back(lora_dir.string() + ":0.75");
+        check(lora_hip.init(model, lh_opts, err) && lora_hip.stats().lora_tensors_bound == 2,
+              "lora(hip): binds 2 LoRA pairs on GPU (" + err + ")");
+        std::vector<float> lhip;
+        check(lora_hip.forward_token(2, 0, lhip, err), "lora(hip): forward pass");
+        const double lcos = cosine_similarity(ll, lhip);
+        std::printf("    lora(hip vs cpu) cos=%.8f\n", lcos);
+        check(lcos > 0.99999, "lora(hip): cos > 0.99999 vs CPU LoRA reference");
+#endif
+        std::filesystem::remove_all(lora_dir, ec);
+    }
+
+    // ---- Test: Batched Prefill (n_tok=16 & n_tok=8) vs Sequential forward_token Parity ----
+    {
+        std::vector<int32_t> prompt16 = {2, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59};
+        Mc5Runner seq_cpu;
+        RunnerOptions c_opts; c_opts.max_ctx = 64; c_opts.cpu_only = true;
+        check(seq_cpu.init(model, c_opts, err), "batch(seq-cpu): init");
+        std::vector<float> seq_logits_7, seq_logits_15;
+        for (int i = 0; i < 16; ++i) {
+            std::vector<float> tmp;
+            seq_cpu.forward_token(prompt16[i], i, tmp, err);
+            if (i == 7) seq_logits_7 = tmp;
+            if (i == 15) seq_logits_15 = tmp;
+        }
+        const int seq_top1_7 = (int)(std::max_element(seq_logits_7.begin(), seq_logits_7.end()) - seq_logits_7.begin());
+        const int seq_top1_15 = (int)(std::max_element(seq_logits_15.begin(), seq_logits_15.end()) - seq_logits_15.begin());
+
+#ifdef MC5_ENABLE_HIP
+        // n_tok = 8 verify path (return_all_logits = true)
+        {
+            Mc5Runner hip_b8;
+            RunnerOptions h_opts; h_opts.max_ctx = 64; h_opts.vram_reserve_mib = 1792;
+            check(hip_b8.init(model, h_opts, err), "batch(hip n=8): init");
+            std::vector<float> all8;
+            check(hip_b8.forward_batch(prompt16.data(), 8, 0, all8, true, err), "batch(hip n=8): forward_batch");
+            std::vector<float> last8(all8.begin() + 7 * 64, all8.end());
+            const double cos8 = cosine_similarity(seq_logits_7, last8);
+            const int top1_8 = (int)(std::max_element(last8.begin(), last8.end()) - last8.begin());
+            std::printf("    batch(hip n=8) vs seq cpu cos=%.8f top1=%d/%d\n", cos8, top1_8, seq_top1_7);
+            check(cos8 > 0.9999, "batch(hip n=8): cos > 0.9999 vs sequential forward_token");
+            check(top1_8 == seq_top1_7, "batch(hip n=8): identical top-1 vs sequential");
+        }
+        // n_tok = 16 batched prefill path (return_all_logits = false)
+        {
+            Mc5Runner hip_b16;
+            RunnerOptions h_opts; h_opts.max_ctx = 64; h_opts.vram_reserve_mib = 1792;
+            check(hip_b16.init(model, h_opts, err), "batch(hip n=16): init");
+            std::vector<float> l16;
+            check(hip_b16.forward_batch(prompt16.data(), 16, 0, l16, false, err), "batch(hip n=16): forward_batch");
+            const double cos16 = cosine_similarity(seq_logits_15, l16);
+            const int top1_16 = (int)(std::max_element(l16.begin(), l16.end()) - l16.begin());
+            std::printf("    batch(hip n=16) vs seq cpu cos=%.8f top1=%d/%d\n", cos16, top1_16, seq_top1_15);
+            check(cos16 > 0.9999, "batch(hip n=16): cos > 0.9999 vs sequential forward_token");
+            check(top1_16 == seq_top1_15, "batch(hip n=16): identical top-1 vs sequential");
+        }
+#endif
+    }
+
+    // ---- Test: DSpark Speculative Decode Exact Greedy Match vs Non-Drafted ----
+    {
+        using namespace strata::mc5;
+        const std::string ds_path = (std::filesystem::temp_directory_path() / "strust_mc5_test_dspark.gguf").string();
+        {
+            const uint32_t N = 64, H = 4, HKV = 2, HD = 16, QDIM = H * HD, KVDIM = HKV * HD;
+            const uint32_t V = 64, FF = 64, MR = 32;
+            GgufWriter dw;
+            dw.add_str("general.architecture", "dflash");
+            dw.add_u32("dflash.block_count", 2);
+            dw.add_u32("dflash.embedding_length", N);
+            dw.add_u32("dflash.feed_forward_length", FF);
+            dw.add_u32("dflash.attention.head_count", H);
+            dw.add_u32("dflash.attention.head_count_kv", HKV);
+            dw.add_u32("dflash.attention.key_length", HD);
+            dw.add_u32("dflash.attention.value_length", HD);
+            dw.add_f32("dflash.rope.freq_base", 5000000.0f);
+            dw.add_f32("dflash.attention.layer_norm_rms_epsilon", 1e-6f);
+            dw.add_u32("dflash.block_size", 4);
+            dw.add_u32("dflash.sample_from_anchor", 1);
+            dw.add_u32("dflash.has_confidence_head", 1);
+            dw.add_u32("tokenizer.ggml.mask_token_id", 5);
+            dw.add_u32_array("dflash.target_layers", {1, 2});
+
+            std::mt19937 drng(99);
+            std::uniform_real_distribution<float> dd(-0.1f, 0.1f);
+            auto rv = [&](size_t n) { std::vector<float> v(n); for (float& x : v) x = dd(drng); return v; };
+            auto ov = [&](size_t n) { return std::vector<float>(n, 1.0f); };
+
+            dw.add_tensor("fc.weight", {2 * N, N}, GGML_BF16, to_bytes_bf16(rv(2 * N * N)));
+            dw.add_tensor("enc.output_norm.weight", {N}, GGML_F32, to_bytes_f32(ov(N)));
+            dw.add_tensor("output_norm.weight", {N}, GGML_F32, to_bytes_f32(ov(N)));
+            dw.add_tensor("markov_w1.weight", {MR, V}, GGML_BF16, to_bytes_bf16(rv(MR * V)));
+            dw.add_tensor("markov_w2.weight", {MR, V}, GGML_BF16, to_bytes_bf16(rv(MR * V)));
+            dw.add_tensor("conf_proj.weight", {N + MR, 1}, GGML_BF16, to_bytes_bf16(rv(N + MR)));
+            dw.add_tensor("conf_proj.bias", {1}, GGML_F32, to_bytes_f32({0.0f}));
+            for (uint32_t l = 0; l < 2; ++l) {
+                const std::string p = "blk." + std::to_string(l) + ".";
+                dw.add_tensor(p + "attn_norm.weight", {N}, GGML_F32, to_bytes_f32(ov(N)));
+                dw.add_tensor(p + "ffn_norm.weight", {N}, GGML_F32, to_bytes_f32(ov(N)));
+                dw.add_tensor(p + "attn_q_norm.weight", {HD}, GGML_F32, to_bytes_f32(ov(HD)));
+                dw.add_tensor(p + "attn_k_norm.weight", {HD}, GGML_F32, to_bytes_f32(ov(HD)));
+                dw.add_tensor(p + "attn_q.weight", {N, QDIM}, GGML_BF16, to_bytes_bf16(rv(N * QDIM)));
+                dw.add_tensor(p + "attn_k.weight", {N, KVDIM}, GGML_BF16, to_bytes_bf16(rv(N * KVDIM)));
+                dw.add_tensor(p + "attn_v.weight", {N, KVDIM}, GGML_BF16, to_bytes_bf16(rv(N * KVDIM)));
+                dw.add_tensor(p + "attn_output.weight", {QDIM, N}, GGML_BF16, to_bytes_bf16(rv(QDIM * N)));
+                dw.add_tensor(p + "ffn_gate.weight", {N, FF}, GGML_BF16, to_bytes_bf16(rv(N * FF)));
+                dw.add_tensor(p + "ffn_up.weight", {N, FF}, GGML_BF16, to_bytes_bf16(rv(N * FF)));
+                dw.add_tensor(p + "ffn_down.weight", {FF, N}, GGML_BF16, to_bytes_bf16(rv(FF * N)));
+            }
+            check(dw.write(ds_path), "dspark(fixture): wrote synthetic DSpark GGUF");
+        }
+
+        auto run_greedy_plain = [&](bool use_cpu) -> std::vector<int32_t> {
+            Mc5Runner r;
+            RunnerOptions o; o.max_ctx = 64; o.cpu_only = use_cpu; o.vram_reserve_mib = 1792;
+            r.init(model, o, err);
+            std::vector<int32_t> prompt = {2, 4, 6, 8};
+            std::vector<float> l;
+            r.forward_batch(prompt.data(), (int)prompt.size(), 0, l, false, err);
+            std::vector<int32_t> out;
+            int pos = (int)prompt.size();
+            for (int step = 0; step < 12; ++step) {
+                int32_t tok = (int32_t)(std::max_element(l.begin(), l.end()) - l.begin());
+                out.push_back(tok);
+                if (step + 1 < 12) r.forward_token(tok, pos++, l, err);
+            }
+            return out;
+        };
+
+        auto run_greedy_dspark = [&](bool use_cpu) -> std::vector<int32_t> {
+            Mc5Runner r;
+            RunnerOptions o; o.max_ctx = 64; o.cpu_only = use_cpu; o.vram_reserve_mib = 1792;
+            o.draft_path = ds_path; o.draft_window = 4;
+            if (!r.init(model, o, err)) return {};
+            std::vector<int32_t> prompt = {2, 4, 6, 8};
+            std::vector<float> l;
+            r.forward_batch(prompt.data(), (int)prompt.size(), 0, l, false, err);
+            std::vector<int32_t> out;
+            int32_t next_id = (int32_t)(std::max_element(l.begin(), l.end()) - l.begin());
+            out.push_back(next_id);
+            int pos = (int)prompt.size();
+            const int V = model.cfg.n_vocab;
+            while ((int)out.size() < 12) {
+                std::vector<int32_t> dtoks;
+                r.dspark_draft(next_id, pos, 4, 0.0f, dtoks, err);
+                std::vector<int32_t> vtoks = {next_id};
+                vtoks.insert(vtoks.end(), dtoks.begin(), dtoks.end());
+                std::vector<float> lall;
+                r.forward_batch(vtoks.data(), (int)vtoks.size(), pos, lall, true, err);
+                int n_acc = 0;
+                int32_t bonus = 0;
+                for (int i = 0; i <= (int)dtoks.size(); ++i) {
+                    const float* sl = lall.data() + (size_t)i * V;
+                    int32_t s_tok = (int32_t)(std::max_element(sl, sl + V) - sl);
+                    out.push_back(s_tok);
+                    if ((int)out.size() >= 12) { bonus = s_tok; break; }
+                    if (i < (int)dtoks.size() && s_tok == dtoks[i]) { ++n_acc; }
+                    else { bonus = s_tok; break; }
+                }
+                if ((int)out.size() >= 12) break;
+                r.dspark_update_from_last_forward(1 + n_acc, pos, err);
+                pos += 1 + n_acc;
+                next_id = bonus;
+            }
+            return out;
+        };
+
+        auto plain_cpu = run_greedy_plain(true);
+        auto ds_cpu = run_greedy_dspark(true);
+        check(plain_cpu == ds_cpu && plain_cpu.size() == 12,
+              "dspark(cpu): exact greedy token-for-token match vs non-drafted");
+#ifdef MC5_ENABLE_HIP
+        auto plain_hip = run_greedy_plain(false);
+        auto ds_hip = run_greedy_dspark(false);
+        check(plain_hip == ds_hip && plain_hip.size() == 12,
+              "dspark(hip): exact greedy token-for-token match vs non-drafted");
+        check(plain_hip == plain_cpu,
+              "dspark(hip): greedy output matches CPU reference");
+#endif
+        std::filesystem::remove(ds_path, ec);
+    }
+
     std::filesystem::remove(path, ec);
 
     std::printf(g_fail == 0 ? "ALL PASSED\n" : "%d FAILED\n", g_fail);

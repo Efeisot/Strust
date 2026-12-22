@@ -8,7 +8,9 @@ Standalone native **Strust** engine for OpenBMB `MiniCPM5-15B-A2.5B` (`minicpm5_
 - **Tokenizer & Chat Template** — Full GGUF GPT-2 BPE (130,560 vocab / 129,794 merges) & SentencePiece fallback, special-token handling, and ChatML framing (`<|im_start|>role\ncontent<|im_end|>\n`).
 - **v1 Quantization Formats** — `F32`, `F16`, `BF16`, `Q8_0`, `Q4_K`, `Q6_K` (covering `Q4_K_M` and `Q8_0` GGUFs).
 - **Architecture Fidelity** — GQA attention with **O(1)-shared-memory online softmax** (no Q/K norm), **separate attention gate** (`attn_out *= sigmoid(attn_gate)`), leading dense SwiGLU FFN (`layer < n_dense_layers`), **SIGMOID/top-k MoE router** (unbiased weights, normalized, scale `3.66`, `exp_probs_b.bias`), and ungated shared expert.
-- **RX 9060 XT (`gfx1200`) RDNA4 Wave32 Acceleration & Hybrid Offload** — Adapts Strata `v0.2.38` RDNA4 Wave32 DPP primitives (`__builtin_amdgcn_update_dpp`, `__builtin_amdgcn_permlanex16`), hardware `__half2float` / `__half22float2`, zero-sync GPU MoE router (`router_gemv_kernel` + `minicpm5_router_topk_kernel`), 3-launch fused MoE (`moe_gate_up_swiglu_homo_kernel` + `moe_down_kernel` + `moe_combine_add_kernel`), fused QKVG & SwiGLU trunk GEMVs, FP16 KV cache with barrier-free 1-warp-per-head GQA, free-VRAM contiguous 16-byte-aligned per-layer slabs, and a persistent 16-worker AVX2+FMA+F16C CPU cold-expert pool overlapped with GPU hot experts (`cos = 0.99999994`).
+- **Batched `hipBLASLt` Prefill, Split-K FlashDecoding & `M=1..8` Fused MoE Verify** — Chunked `hipBLASLt` WMMA prefill (`1,523.6 tok/s` at 2048 tokens), tiled FlashAttention prefill, Split-K FlashDecoding (holds `117.2 tok/s` at 2048 context), and `M=1..8` fused multi-row MoE verify (`mc5_hip_kernels.cuh`).
+- **DSpark Block Speculative Drafter (`--draft`, `--draft-window`, `--draft-conf`)** — Loads `MiniCPM5-15B-A2.5B-DSpark.gguf` (`dflash` architecture, tapping target layers `[1, 7, 13, 19, 25]`, Markov rank-256 head + confidence head) with 100% exact greedy parity (`EXACT_MATCH=True`).
+- **Universal PEFT Safetensors & GGUF LoRA Adapter Support (`--lora PATH[:SCALE]`)** — Reusable `strata/core/lora_adapter.hpp` supporting PEFT (`adapter_config.json` + `adapter_model.safetensors`) and GGUF (`*.lora_a`/`*.lora_b`) across MiniCPM5, Qwen4-35B-A3B, Inkling-2-Mini, Qwen3.8, and NemoChonk (`cos = 0.99999991` HIP vs CPU).
 - **Built-in HTTP+SSE Server & LAN Discovery** — Zero-dependency POSIX server exposing:
   - `GET /health`
   - `GET /v1/info` (host metadata for LAN discovery)
@@ -44,17 +46,17 @@ ctest --test-dir /tmp/mc5-cpu-build --output-on-failure
 ## Run
 
 ```bash
-# Download official GGUFs (via Rust CLI, SHA-256 verified)
-./cli/target/release/strata hub download openbmb/MiniCPM5-15B-A2.5B-GGUF \
-  --file '*Q4_K_M.gguf' --file '*Q8_0.gguf' --dest models/openbmb-minicpm5
+# Download official GGUFs, DSpark drafter, or harness LoRA adapters (via Rust CLI)
+./cli/target/release/strata downloads list
+./cli/target/release/strata downloads get minicpm5-q4
+./cli/target/release/strata downloads get minicpm5-dspark
+./cli/target/release/strata downloads loras --family qwen4
 
-# Inspect VRAM/offload plan without allocating GPU memory
-./engines/strata-minicpm5 --model models/openbmb-minicpm5/MiniCPM5-15B-A2.5B-Q4_K_M.gguf --show-plan
-
-# Start HTTP+SSE server with terminal QR pairing + UDP LAN discovery
+# Serve with DSpark block drafter, optional PEFT/GGUF LoRA, and terminal QR pairing
 ./cli/target/release/strata serve \
   --model models/openbmb-minicpm5/MiniCPM5-15B-A2.5B-Q4_K_M.gguf \
-  --port 8080 --vram-reserve-mib 1792 --gpu-usage-limit 85 --qr
+  --draft models/openbmb-minicpm5/MiniCPM5-15B-A2.5B-DSpark.gguf \
+  --draft-conf 0.5 --port 8080 --vram-reserve-mib 1792 --gpu-usage-limit 85 --qr
 ```
 
 ## Verified Silicon Results (AMD Radeon RX 9060 XT `gfx1200`, ROCm 7.2, Ryzen 9 7950X, 64 GB DDR5)
@@ -66,12 +68,15 @@ ctest --test-dir /tmp/mc5-cpu-build --output-on-failure
 - Online-softmax long-context attention (`pos = 64`) vs CPU: **`cos = 1.00000000`**
 - `mmap` + `--no-mmap`, ChatML framing, and `<think>`/`[THINK]` chunk-boundary splitter: **ALL PASSED**
 
-### Real `openbmb/MiniCPM5-15B-A2.5B-GGUF` Benchmarks (v0.2.38 Wave32 DPP + Zero-Sync GPU MoE)
+### Real `openbmb/MiniCPM5-15B-A2.5B-GGUF` Benchmarks (Batched `hipBLASLt` Prefill + Split-K FlashDecoding + DSpark)
 
-| Quant | Mode | Experts GPU / Total | Limit | Before (`pp` / `tg`) | After (`pp` / `tg`) | Decode Speedup |
-| --- | --- | --- | --- | ---: | ---: | ---: |
-| `Q4_K_M` (9.12 GB) | Full VRAM (`--vram-reserve-mib 1792`) | `4320 / 4320` | `100%` | `38.3 / 37.3 tok/s` | **`61.6 / 107.5 tok/s`** | **2.88×** |
-| `Q4_K_M` (9.12 GB) | Full VRAM (`--vram-reserve-mib 1792`) | `4320 / 4320` | `85%` | `29.4 / 26.4–28.8 tok/s` | **`69.4 / 88.9 tok/s`** | **3.09–3.37×** |
-| `Q4_K_M` (`--vram-mib 5120`) | Hybrid (AVX2+FMA+F16C pool) | `2427 / 4320` | `100%` | `14.7 / 14.6 tok/s` | **`53.1 / 66.4 tok/s`** | **4.55×** |
-| `Q8_0` (15.97 GB) | Hybrid (`--vram-reserve-mib 1792`) | `4137 / 4320` | `100%` | `8.6 / 9.4 tok/s` | **`82.2 / 82.5 tok/s`** | **8.78×** |
-| `Q8_0` (15.97 GB) | Hybrid (`--vram-reserve-mib 1792`) | `4137 / 4320` | `85%` | `7.3 / 7.5 tok/s` | **`49.1 / 68.5 tok/s`** | **9.13×** |
+| Quant | Workload | Experts GPU / Total | Before | After | Speedup |
+| --- | --- | --- | ---: | ---: | ---: |
+| `Q4_K_M` (9.12 GB) | Prefill (`--prompt-tokens 512`) | `4320 / 4320` | `56.9 tok/s` | **`1,353.4 tok/s`** | **23.8×** |
+| `Q4_K_M` (9.12 GB) | Prefill (`--prompt-tokens 2048`) | `4320 / 4320` | `~56.9 tok/s` | **`1,523.6 tok/s`** | **26.8×** |
+| `Q4_K_M` (9.12 GB) | Decode @ 2048 ctx (`Split-K`) | `4320 / 4320` | `16.8 tok/s` | **`117.2 tok/s`** | **7.0×** |
+| `Q4_K_M` (9.12 GB) | Decode @ short ctx (no draft) | `4320 / 4320` | `113.1 tok/s` | **`121.5 tok/s`** | **1.07×** |
+| `Q4_K_M` + **DSpark** | JSON Schema (`--draft-conf 0.5`, exact) | `4320 / 4320` | `120.9 tok/s` | **`132.8 tok/s`** (`3.66 tok/step`) | **+9.8%** |
+| `Q4_K_M` + **DSpark** | C++ Code (`--draft-window 4 --draft-conf 0.5`, exact) | `4320 / 4320` | `121.5 tok/s` | **`125.3 tok/s`** (`2.90 tok/step`) | **+3.1%** |
+| `Q8_0` (15.97 GB) | Hybrid Prefill (`--prompt-tokens 512`) | `4153 / 4320` | `82.2 tok/s` | **`865.3 tok/s`** | **10.5×** |
+| `Q8_0` + **DSpark** | Hybrid Chat (`--draft-conf 0.5`, exact) | `3888 / 4320` | `81.7 tok/s` | **`95.2–107.2 tok/s`** (`3.96–6.00 tok/step`) | **+16.5%–30.0%** |

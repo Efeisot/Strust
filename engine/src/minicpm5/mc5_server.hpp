@@ -265,6 +265,8 @@ struct ServerConfig {
     bool enable_discovery = true;
     int discovery_port = 45678;
     int beacon_broadcast_port = 45679;
+    int draft_window = 7;
+    float draft_conf = 0.0f;
 };
 
 struct ActivityRecord {
@@ -721,15 +723,13 @@ private:
         std::string err;
 
         const auto t_pp0 = std::chrono::steady_clock::now();
-        for (size_t i = 0; i < tokens.size(); ++i) {
-            if (!runner_.forward_token(tokens[i], (int)i, logits, err)) {
-                record_event(rid, "failed", "error");
-                std::lock_guard<std::mutex> lk(mu_);
-                slot_state_ = "idle";
-                send_json(fd, 500, "Internal Server Error",
-                          "{\"error\":\"" + json_mini::escape(err) + "\"}");
-                return;
-            }
+        if (!runner_.forward_batch(tokens.data(), (int)tokens.size(), 0, logits, false, err)) {
+            record_event(rid, "failed", "error");
+            std::lock_guard<std::mutex> lk(mu_);
+            slot_state_ = "idle";
+            send_json(fd, 500, "Internal Server Error",
+                      "{\"error\":\"" + json_mini::escape(err) + "\"}");
+            return;
         }
         const auto t_pp1 = std::chrono::steady_clock::now();
         const double pp_ms = std::max(0.001, std::chrono::duration<double, std::milli>(t_pp1 - t_pp0).count());
@@ -777,23 +777,117 @@ private:
             return send_all(fd, ev.str());
         };
 
-        for (int step = 0; step < max_tokens && pos < runner_.max_ctx(); ++step) {
-            const int32_t next_id = sample_token(logits, history, sp, rng);
-            if (model_.is_stop_token(next_id) && step > 0) break;
-            const std::string piece = model_.decode_token(next_id);
-            history.push_back(next_id);
-            ++generated;
-
-            const auto delta = splitter.push(piece);
-            full_content += delta.content;
-            full_reasoning += delta.reasoning;
-            if (stream && !emit_sse_delta(delta.content, delta.reasoning)) {
-                disconnected = true;
-                break;
+        if (runner_.dspark_available() && cfg_.draft_window > 0 && max_tokens > 0 && pos < runner_.max_ctx()) {
+            const int V = model_.cfg.n_vocab;
+            int32_t next_id = sample_token(logits, history, sp, rng);
+            {
+                const std::string piece = model_.decode_token(next_id);
+                history.push_back(next_id);
+                ++generated;
+                const auto delta = splitter.push(piece);
+                full_content += delta.content;
+                full_reasoning += delta.reasoning;
+                if (stream && !emit_sse_delta(delta.content, delta.reasoning)) {
+                    disconnected = true;
+                }
             }
-            if (step + 1 < max_tokens && pos + 1 < runner_.max_ctx()) {
-                if (!runner_.forward_token(next_id, pos, logits, err)) break;
-                ++pos;
+            std::vector<int32_t> draft_toks;
+            std::vector<int32_t> verify_toks;
+            std::vector<float> logits_all;
+            std::vector<float> logits_slice(V);
+
+            while (!disconnected && generated < max_tokens && pos < runner_.max_ctx()) {
+                const int avail = runner_.max_ctx() - pos - 1;
+                const int want_w = std::min(cfg_.draft_window, std::min(runner_.dspark_block_size(), avail));
+                draft_toks.clear();
+                if (want_w > 0 && !runner_.dspark_draft(next_id, pos, want_w, cfg_.draft_conf, draft_toks, err)) {
+                    break;
+                }
+                if (draft_toks.empty()) {
+                    if (!runner_.forward_token(next_id, pos, logits, err)) break;
+                    if (!runner_.dspark_update_from_last_forward(1, pos, err)) break;
+                    ++pos;
+                    next_id = sample_token(logits, history, sp, rng);
+                    if (model_.is_stop_token(next_id)) break;
+                    const std::string piece = model_.decode_token(next_id);
+                    history.push_back(next_id);
+                    ++generated;
+                    const auto delta = splitter.push(piece);
+                    full_content += delta.content;
+                    full_reasoning += delta.reasoning;
+                    if (stream && !emit_sse_delta(delta.content, delta.reasoning)) {
+                        disconnected = true;
+                        break;
+                    }
+                    continue;
+                }
+                const int k = (int)draft_toks.size();
+                verify_toks.resize((size_t)(1 + k));
+                verify_toks[0] = next_id;
+                for (int i = 0; i < k; ++i) verify_toks[1 + i] = draft_toks[i];
+                if (!runner_.forward_batch(verify_toks.data(), 1 + k, pos, logits_all, true, err)) break;
+
+                int n_accept = 0;
+                int32_t bonus_tok = 0;
+                bool stop_now = false;
+                for (int i = 0; i <= k; ++i) {
+                    std::memcpy(logits_slice.data(), logits_all.data() + (size_t)i * V, (size_t)V * sizeof(float));
+                    const int32_t sampled = sample_token(logits_slice, history, sp, rng);
+                    if (model_.is_stop_token(sampled)) {
+                        stop_now = true;
+                        bonus_tok = sampled;
+                        break;
+                    }
+                    const std::string piece = model_.decode_token(sampled);
+                    history.push_back(sampled);
+                    ++generated;
+                    const auto delta = splitter.push(piece);
+                    full_content += delta.content;
+                    full_reasoning += delta.reasoning;
+                    if (stream && !emit_sse_delta(delta.content, delta.reasoning)) {
+                        disconnected = true;
+                        stop_now = true;
+                        break;
+                    }
+                    if (generated >= max_tokens) {
+                        stop_now = true;
+                        bonus_tok = sampled;
+                        break;
+                    }
+                    if (i < k && sampled == draft_toks[i]) {
+                        ++n_accept;
+                    } else {
+                        bonus_tok = sampled;
+                        break;
+                    }
+                }
+                const int committed = 1 + n_accept;
+                if (!stop_now && generated < max_tokens && pos + committed < runner_.max_ctx()) {
+                    if (!runner_.dspark_update_from_last_forward(committed, pos, err)) break;
+                }
+                pos += committed;
+                next_id = bonus_tok;
+                if (stop_now) break;
+            }
+        } else {
+            for (int step = 0; step < max_tokens && pos < runner_.max_ctx(); ++step) {
+                const int32_t next_id = sample_token(logits, history, sp, rng);
+                if (model_.is_stop_token(next_id) && step > 0) break;
+                const std::string piece = model_.decode_token(next_id);
+                history.push_back(next_id);
+                ++generated;
+
+                const auto delta = splitter.push(piece);
+                full_content += delta.content;
+                full_reasoning += delta.reasoning;
+                if (stream && !emit_sse_delta(delta.content, delta.reasoning)) {
+                    disconnected = true;
+                    break;
+                }
+                if (step + 1 < max_tokens && pos + 1 < runner_.max_ctx()) {
+                    if (!runner_.forward_token(next_id, pos, logits, err)) break;
+                    ++pos;
+                }
             }
         }
         const auto tail_delta = splitter.flush();

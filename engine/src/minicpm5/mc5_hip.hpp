@@ -2,10 +2,13 @@
 #pragma once
 
 #include "mc5_cpu.hpp"
+#include "mc5_dspark.hpp"
 #include "strata/core/gpu_duty_limiter.hpp"
+#include "strata/core/lora_adapter.hpp"
 #include "strata/core/minicpm5_config.hpp"
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -20,6 +23,12 @@ struct RunnerOptions {
     int gpu_usage_limit = 100;
     // Optional test override: cap number of VRAM-resident experts per layer (-1 = auto from VRAM budget)
     int force_vram_experts_per_layer = -1;
+    // Optional LoRA adapters ("PATH[:SCALE]")
+    std::vector<std::string> lora_paths;
+    // Optional DSpark block drafter GGUF
+    std::string draft_path;
+    int draft_window = 7;
+    float draft_conf = 0.0f;
 };
 
 struct RuntimeStats {
@@ -39,6 +48,11 @@ struct RuntimeStats {
     bool mmapped = false;
     double load_ms = 0.0;
     std::string plan_note;
+    bool has_drafter = false;
+    int draft_window = 0;
+    float draft_conf = 0.0f;
+    int lora_count = 0;
+    int lora_tensors_bound = 0;
 };
 
 #ifdef MC5_ENABLE_HIP
@@ -58,10 +72,20 @@ public:
     bool init(const Mc5Model& model, const RunnerOptions& opts, std::string& err);
     void reset_kv();
     bool forward_token(int32_t token_id, int pos, std::vector<float>& logits, std::string& err);
+    bool forward_batch(const int32_t* tokens, int n_tok, int start_pos,
+                       std::vector<float>& logits_out, bool return_all_logits, std::string& err);
+
+    // DSpark speculative drafter interface (safe no-op / returns false when no drafter attached)
+    bool dspark_available() const noexcept { return dspark_ != nullptr; }
+    int dspark_block_size() const noexcept { return dspark_ ? dspark_->cfg.block_size : 0; }
+    bool dspark_update_from_last_forward(int n_accepted, int start_pos, std::string& err);
+    bool dspark_draft(int32_t anchor_token, int ctx_len, int max_window, float conf_thresh,
+                      std::vector<int32_t>& draft_tokens, std::string& err);
 
     const RuntimeStats& stats() const noexcept { return stats_; }
     const strata::core::MiniCPM5RuntimePlan& plan() const noexcept { return plan_; }
     int max_ctx() const noexcept { return opts_.max_ctx; }
+    const std::vector<strata::core::LoraAdapter>& loras() const noexcept { return loras_; }
 
 private:
     const Mc5Model* model_ = nullptr;
@@ -70,6 +94,10 @@ private:
     strata::core::MiniCPM5RuntimePlan plan_;
     strata::core::GpuDutyLimiter limiter_;
     KvCache cpu_kv_;
+    std::vector<strata::core::LoraAdapter> loras_;
+    std::unique_ptr<Mc5DsparkModel> dspark_;
+    KvCache dspark_cpu_kv_;
+    std::vector<float> cpu_last_taps_;
 
     struct HipState;
     HipState* hip_ = nullptr;

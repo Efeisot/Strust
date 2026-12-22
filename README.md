@@ -7,7 +7,7 @@ See **[INDEX.md](INDEX.md)** for the full repository map, **[docs/MINICPM5.md](d
 
 ## Layout
 
-- `cli/` — Standalone native Rust CLI (`strata` `0.2.38`, build `0.1.90`): `serve` (`--model` / `--model-path`, `--qr`, `--api-key`, safety flags), `families`, `update --check`, `qr`, `estimate --family` (`minicpm5`, `glimmer`, `qwen4`, `nemochonk`) + GPU presets, `--vram-mib` / `--vram-reserve-mib` / `--gpu-usage-limit`, `hub`, `presets`, `connection`, `config show`, `status --json`, `monitor --once --json`, `logs --json`, `models list --served --json` (with `vision` flag), `topo`, `complete`, `install`
+- `cli/` — Standalone native Rust CLI (`strata` `0.2.38`, build `0.1.90`): `downloads` (`list`/`get`/`loras` curated catalog for models, DSpark drafter, and harness LoRAs like Qwen4-35B-A3B Pi LoRA & Inkling-2-Mini Hermes LoRA), `serve` (`--model` / `--model-path`, repeatable `--lora PATH[:SCALE]` & `--lora auto`, `--draft` / `--draft-window` / `--draft-conf`, `--qr`, `--api-key`, safety flags), `families`, `update --check`, `qr`, `estimate --family`, `hub`, `presets`, `connection`, `config show`, `status --json`, `monitor --once --json`, `logs --json`, `models list --served --json`, `topo`, `complete`, `install`
 - `mobile/` — Flutter Android/Linux client designed in **Android 16/17 Material 3 Expressive (AOSP)**: `dynamic_color` (System / Dark / Light), segmented grouped list containers, chunky gapped sliders, floating capsule navigation bar, searchable/date-grouped **Chat History Drawer** (pin/rename/export/delete), **Vision / Image Upload** (`image_picker` + Linux file chooser, auto-detect + Settings override, OpenAI `image_url` base64 streaming), **TR / EN localization**, **camera QR scanner** (`mobile_scanner`), **LAN host discovery** (UDP + HTTP), live `/v1/telemetry` hero cards & GPU/VRAM monitor, and local persistence
 - `engine/` — Full Strata C++/CUDA/HIP/SYCL/Metal engine source tree plus standalone **`strata-minicpm5`** (`mmap`, GPT-2 BPE + ChatML, `<think>`/`[THINK]` splitter, online-softmax GQA, free-VRAM contiguous per-layer slab allocator, parallel CPU cold-expert offload, `--api-key`, UDP LAN beacon) and Strust safety tests
 - `tools/` — Strata packaging, benchmark, contract checks, quant tools, and `tools/hip/` with all AMD HIP tuning tables (`gfx1030`–`gfx1201`) + `gfx1200-run.sh`
@@ -44,13 +44,12 @@ g++ -std=c++17 -O2 -Iengine/include engine/tests/core/minicpm5_config_test.cpp -
 
 ## Real RX 9060 XT (`gfx1200`) Summary
 
-| Quant | Mode | Limit | Prefill | Decode |
-| --- | --- | --- | ---: | ---: |
-| `Q4_K_M` (9.12 GB) | Full VRAM (`4320/4320`) | `100%` | `61.6 tok/s` | **`107.5 tok/s`** |
-| `Q4_K_M` (9.12 GB) | Full VRAM (`4320/4320`) | `85%` | `69.4 tok/s` | **`88.9 tok/s`** |
-| `Q4_K_M` (`--vram-mib 5120`) | Hybrid (`2427/4320` GPU, AVX2 pool) | `100%` | `53.1 tok/s` | **`66.4 tok/s`** |
-| `Q8_0` (15.97 GB) | Hybrid (`4137/4320` GPU, free-VRAM slab) | `100%` | `82.2 tok/s` | **`82.5 tok/s`** |
-| `Q8_0` (15.97 GB) | Hybrid (`4137/4320` GPU, free-VRAM slab) | `85%` | `49.1 tok/s` | **`68.5 tok/s`** |
+| Quant | Mode | Prefill | Decode |
+| --- | --- | ---: | ---: |
+| `Q4_K_M` (9.12 GB) | Full VRAM (`4320/4320`, `2048` ctx) | **`1,523.6 tok/s`** | **`117.2–121.5 tok/s`** |
+| `Q4_K_M` + **DSpark** | Full VRAM (`--draft-conf 0.5`, exact) | **`769.3 tok/s`** (short) | **`125.3–132.8 tok/s`** |
+| `Q8_0` (15.97 GB) | Hybrid (`4153/4320` GPU, `512` pp) | **`865.3 tok/s`** | **`81.7 tok/s`** |
+| `Q8_0` + **DSpark** | Hybrid (`--draft-conf 0.5`, exact) | `246.5 tok/s` (short) | **`95.2–107.2 tok/s`** |
 
 See [docs/MINICPM5.md](docs/MINICPM5.md) for the full benchmark table and parity results.
 
