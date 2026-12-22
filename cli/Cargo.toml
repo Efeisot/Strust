@@ -11,6 +11,10 @@ build = "build.rs"
 name = "strata"
 path = "src/main.rs"
 
+[[bin]]
+name = "strust"
+path = "src/main.rs"
+
 [dependencies]
 glob = "0.3"
 libc = "0.2"

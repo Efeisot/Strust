@@ -1,5 +1,6 @@
 //! The native command implementations shared by the binary and its tests.
 pub mod app;
+pub mod chat;
 pub mod client;
 pub mod completion;
 pub mod connect;
@@ -10,6 +11,7 @@ pub mod families;
 pub mod gpu_flags;
 pub mod hub;
 pub mod install;
+pub mod launch;
 pub mod logs;
 pub mod models;
 pub mod monitor;

@@ -89,8 +89,12 @@ pub fn fallback(args: &[OsString]) -> ExitCode {
         return ExitCode::from(5);
     }
     let Some(root) = app_root() else {
-        eprintln!("strata: cannot find strata.py beside the executable or in its parents; set STRATA_APP_DIR to the Strata folder");
-        return ExitCode::from(5);
+        let cmd = args
+            .first()
+            .map(|a| a.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "(none)".to_string());
+        eprintln!("strust: unsupported option or subcommand for `{cmd}` — run `strust --help` for native Rust commands");
+        return ExitCode::from(2);
     };
     let Some((python, bundled)) = python_for(&root) else {
         eprintln!("strata: no usable Python found; set STRATA_PYTHON or reinstall the Terminal");

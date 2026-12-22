@@ -18,23 +18,55 @@ use std::env;
 use std::ffi::OsString;
 use std::process::ExitCode;
 use strata_cli::{
-    app, completion, connect, connection, downloads, estimate, families, gpu_flags, hub, install,
-    logs, models, monitor, presets, qr, serve, status, topo, update,
+    app, chat, completion, connect, connection, downloads, estimate, families, gpu_flags, hub,
+    install, launch, logs, models, monitor, presets, qr, serve, status, topo, update,
 };
 
 const PRODUCT_VERSION: &str = env!("STRATA_PRODUCT_VERSION");
 const BUILD_VERSION: &str = env!("STRATA_BUILD_VERSION");
 
 fn version_line() -> String {
-    format!("strata {PRODUCT_VERSION} (build {BUILD_VERSION}; native rust)")
+    format!("strust / strata {PRODUCT_VERSION} (build {BUILD_VERSION}; native rust)")
+}
+
+fn print_main_help() {
+    println!(
+        "Strust v{PRODUCT_VERSION} (build {BUILD_VERSION}) — Native Rust CLI & Launcher\n\n\
+         USAGE:\n\
+           strust [COMMAND] [OPTIONS]\n\
+           strust                         Open the interactive TUI launcher\n\n\
+         CORE COMMANDS:\n\
+           launch [MODEL] [OPTIONS]       Interactive TUI launcher (or quick-launch with --model/--quick)\n\
+           serve --model PATH [OPTIONS]   Start the inference engine + OpenAI/Strata API + QR pairing\n\
+           chat [OPTIONS]                 Native streaming terminal chat client\n\
+           downloads [list|get|loras]     Curated models, DSpark drafters & harness LoRAs + local scan\n\
+           models list [--served] [--json] List local or served models\n\
+           status [--url URL] [--json]    Show server & GPU telemetry snapshot\n\
+           monitor [--url URL] [--once]   Monitor server GPU/VRAM/throughput\n\
+           logs [--url URL] [--json]      Fetch recent server activity logs\n\n\
+         TOOLS & CONFIGURATION:\n\
+           families [NAME] [--json]       List supported model families (minicpm5, qwen4, glimmer, nemochonk)\n\
+           estimate [OPTIONS]             Estimate VRAM, concurrency & throughput on target GPU\n\
+           qr [OPTIONS]                   Print terminal QR code for mobile pairing\n\
+           connect [qr|list]              Mobile & harness connection helpers\n\
+           connection / config            Manage saved server connections\n\
+           hub [list|files|download|use]  Browse & download Hugging Face repositories\n\
+           presets [list|show|apply|...]  Manage saved launch presets\n\
+           topo / update / install / complete\n\n\
+         GLOBAL FLAGS:\n\
+           --version                      Print version\n\
+           --native-status                Show native Rust CLI status\n\
+           -h, --help                     Show this help\n\n\
+         Run `strust <command> --help` for command-specific options."
+    );
 }
 
 fn main() -> ExitCode {
     let raw_args: Vec<OsString> = env::args_os().skip(1).collect();
     let first_raw = raw_args.first().and_then(|a| a.to_str());
-    // `estimate` and `serve` consume --vram-mib / --vram-reserve-mib / --gpu-usage-limit themselves;
-    // for all other commands we validate, export STRATA_* env vars, and strip them before fallback.
-    let args = if matches!(first_raw, Some("estimate") | Some("serve")) {
+    // `estimate`, `serve`, and `launch` consume --vram-mib / --vram-reserve-mib / --gpu-usage-limit themselves;
+    // for all other commands we validate, export STRATA_* env vars, and strip them before dispatch.
+    let args = if matches!(first_raw, Some("estimate") | Some("serve") | Some("launch")) {
         raw_args
     } else {
         match gpu_flags::extract(&raw_args) {
@@ -43,22 +75,29 @@ fn main() -> ExitCode {
                 rest
             }
             Err(msg) => {
-                eprintln!("strata: {msg}");
+                eprintln!("strust: {msg}");
                 return ExitCode::from(2);
             }
         }
     };
     let first = args.first().and_then(|a| a.to_str());
     match first {
-        Some("--version") if args.len() == 1 => {
+        None => launch::run(&[]).unwrap_or(ExitCode::SUCCESS),
+        Some("-h") | Some("--help") | Some("help") => {
+            print_main_help();
+            ExitCode::SUCCESS
+        }
+        Some("--version") | Some("-V") if args.len() == 1 => {
             println!("{}", version_line());
             ExitCode::SUCCESS
         }
         Some("--native-status") => {
-            println!("strata {PRODUCT_VERSION} (build {BUILD_VERSION})");
+            println!("strust {PRODUCT_VERSION} (build {BUILD_VERSION})");
             println!("{}", app::native_status());
             ExitCode::SUCCESS
         }
+        Some("launch") => launch::run(&args[1..]).unwrap_or_else(|| app::fallback(&args)),
+        Some("chat") => chat::run(&args[1..]).unwrap_or_else(|| app::fallback(&args)),
         Some("qr") => qr::run(&args[1..]).unwrap_or_else(|| app::fallback(&args)),
         Some("estimate") => estimate::run(&args[1..]).unwrap_or_else(|| app::fallback(&args)),
         Some("families") => families::run(&args[1..]).unwrap_or_else(|| app::fallback(&args)),
@@ -83,6 +122,9 @@ fn main() -> ExitCode {
         Some("monitor") => monitor::run(&args[1..]).unwrap_or_else(|| app::fallback(&args)),
         Some("logs") => logs::run(&args[1..]).unwrap_or_else(|| app::fallback(&args)),
         Some("models") => models::run(&args[1..]).unwrap_or_else(|| app::fallback(&args)),
-        _ => app::fallback(&args),
+        Some(other) => {
+            eprintln!("strust: unknown command '{other}' — run `strust --help` for usage");
+            ExitCode::from(2)
+        }
     }
 }
