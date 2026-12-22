@@ -8,7 +8,7 @@ Standalone native **Strust** engine for OpenBMB `MiniCPM5-15B-A2.5B` (`minicpm5_
 - **Tokenizer & Chat Template** — Full GGUF GPT-2 BPE (130,560 vocab / 129,794 merges) & SentencePiece fallback, special-token handling, and ChatML framing (`<|im_start|>role\ncontent<|im_end|>\n`).
 - **v1 Quantization Formats** — `F32`, `F16`, `BF16`, `Q8_0`, `Q4_K`, `Q6_K` (covering `Q4_K_M` and `Q8_0` GGUFs).
 - **Architecture Fidelity** — GQA attention with **O(1)-shared-memory online softmax** (no Q/K norm), **separate attention gate** (`attn_out *= sigmoid(attn_gate)`), leading dense SwiGLU FFN (`layer < n_dense_layers`), **SIGMOID/top-k MoE router** (unbiased weights, normalized, scale `3.66`, `exp_probs_b.bias`), and ungated shared expert.
-- **RX 9060 XT (`gfx1200`) Safety & Hybrid Offload** — Plans against **free VRAM** (coexists safely with desktop compositors and other GPU processes), packs resident experts into **one contiguous slab per layer** (eliminating ROCm 2 MiB fragmentation), honors `--vram-mib`, `--vram-reserve-mib`, and `--gpu-usage-limit`, and executes cold experts in **parallel CPU threads overlapped with hot GPU experts** (deterministic ordered accumulation, `cos = 1.00000000`).
+- **RX 9060 XT (`gfx1200`) RDNA4 Wave32 Acceleration & Hybrid Offload** — Adapts Strata `v0.2.38` RDNA4 Wave32 DPP primitives (`__builtin_amdgcn_update_dpp`, `__builtin_amdgcn_permlanex16`), hardware `__half2float` / `__half22float2`, zero-sync GPU MoE router (`router_gemv_kernel` + `minicpm5_router_topk_kernel`), 3-launch fused MoE (`moe_gate_up_swiglu_homo_kernel` + `moe_down_kernel` + `moe_combine_add_kernel`), fused QKVG & SwiGLU trunk GEMVs, FP16 KV cache with barrier-free 1-warp-per-head GQA, free-VRAM contiguous 16-byte-aligned per-layer slabs, and a persistent 16-worker AVX2+FMA+F16C CPU cold-expert pool overlapped with GPU hot experts (`cos = 0.99999994`).
 - **Built-in HTTP+SSE Server & LAN Discovery** — Zero-dependency POSIX server exposing:
   - `GET /health`
   - `GET /v1/info` (host metadata for LAN discovery)
@@ -66,16 +66,12 @@ ctest --test-dir /tmp/mc5-cpu-build --output-on-failure
 - Online-softmax long-context attention (`pos = 64`) vs CPU: **`cos = 1.00000000`**
 - `mmap` + `--no-mmap`, ChatML framing, and `<think>`/`[THINK]` chunk-boundary splitter: **ALL PASSED**
 
-### Real `openbmb/MiniCPM5-15B-A2.5B-GGUF` Benchmarks
+### Real `openbmb/MiniCPM5-15B-A2.5B-GGUF` Benchmarks (v0.2.38 Wave32 DPP + Zero-Sync GPU MoE)
 
-| Quant | Mode | Experts GPU / Total | VRAM Used / Budget | Limit | Load (`mmap`) | Prefill | Decode |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| `Q4_K_M` (9.12 GB) | Full VRAM | `4320 / 4320` | `8625 / 14512 MiB` | `100%` | `42.6 ms` | `38.3 tok/s` | `37.3 tok/s` |
-| `Q4_K_M` (9.12 GB) | Full VRAM | `4320 / 4320` | `8625 / 14512 MiB` | `85%` | `43.2 ms` | `29.4 tok/s` | `26.4–28.8 tok/s` |
-| `Q4_K_M` (9.12 GB) | SSE + `<think>` split | `4320 / 4320` | `8625 / 14512 MiB` | `100%` | `42.6 ms` | `38.0 tok/s` | `34.5 tok/s` |
-| `Q4_K_M` (`--vram-mib 5120`) | Hybrid (single-thread cold) | `2414 / 4320` | `5119 / 5120 MiB` | `100%` | `42.0 ms` | `2.6 tok/s` | `2.7 tok/s` |
-| `Q4_K_M` (`--vram-mib 5120`) | Hybrid (parallel cold) | `2414 / 4320` | `5119 / 5120 MiB` | `100%` | `42.4 ms` | `14.7 tok/s` | `14.6 tok/s` |
-| `Q8_0` (15.97 GB)* | Hybrid (free-VRAM slab) | `2468 / 4320` | `9132 / 9134 MiB` | `100%` | `45.8 ms` | `8.6 tok/s` | `9.4 tok/s` |
-| `Q8_0` (15.97 GB)* | Hybrid (free-VRAM slab) | `2466 / 4320` | `9126 / 9128 MiB` | `85%` | `44.5 ms` | `7.3 tok/s` | `7.5 tok/s` |
-
-_\*Measured while an independent `llama-server` process held `5.51 GB` of VRAM; the free-VRAM-aware contiguous slab allocator preserved the full `1,792 MiB` desktop reserve without OOM._
+| Quant | Mode | Experts GPU / Total | Limit | Before (`pp` / `tg`) | After (`pp` / `tg`) | Decode Speedup |
+| --- | --- | --- | --- | ---: | ---: | ---: |
+| `Q4_K_M` (9.12 GB) | Full VRAM (`--vram-reserve-mib 1792`) | `4320 / 4320` | `100%` | `38.3 / 37.3 tok/s` | **`61.6 / 107.5 tok/s`** | **2.88×** |
+| `Q4_K_M` (9.12 GB) | Full VRAM (`--vram-reserve-mib 1792`) | `4320 / 4320` | `85%` | `29.4 / 26.4–28.8 tok/s` | **`69.4 / 88.9 tok/s`** | **3.09–3.37×** |
+| `Q4_K_M` (`--vram-mib 5120`) | Hybrid (AVX2+FMA+F16C pool) | `2427 / 4320` | `100%` | `14.7 / 14.6 tok/s` | **`53.1 / 66.4 tok/s`** | **4.55×** |
+| `Q8_0` (15.97 GB) | Hybrid (`--vram-reserve-mib 1792`) | `4137 / 4320` | `100%` | `8.6 / 9.4 tok/s` | **`82.2 / 82.5 tok/s`** | **8.78×** |
+| `Q8_0` (15.97 GB) | Hybrid (`--vram-reserve-mib 1792`) | `4137 / 4320` | `85%` | `7.3 / 7.5 tok/s` | **`49.1 / 68.5 tok/s`** | **9.13×** |

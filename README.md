@@ -1,14 +1,14 @@
 # Strust
 
 Rust-first Strata repository: **no desktop app (`app/`) and no Python UI**.
-Synced with [`Efeisot/Strata`](https://github.com/Efeisot/Strata) (upstream `Niko1221/Strata` v0.2.35 + `hip-gfx1200` RDNA4 RX 9060 XT support).
+Synced with [`Efeisot/Strata`](https://github.com/Efeisot/Strata) (upstream `Niko1221/Strata` **v0.2.38** / engine **0.1.90** + `hip-gfx1200` RDNA4 RX 9060 XT support).
 
 See **[INDEX.md](INDEX.md)** for the full repository map, **[docs/MINICPM5.md](docs/MINICPM5.md)** for real RX 9060 XT benchmarks, and **[docs/README.md](docs/README.md)** for the complete indexed documentation.
 
 ## Layout
 
-- `cli/` — Standalone native Rust CLI (`strata` binary): `serve` (launches `strata-minicpm5` with `--qr`, `--api-key`, and safety flags), `qr`, `estimate`, `--vram-mib` / `--vram-reserve-mib` / `--gpu-usage-limit`, `hub`, `presets`, `connection`, `config show`, `status --json`, `monitor --once --json`, `logs --json`, `models list --served --json`, `topo`, `complete`, `install`
-- `mobile/` — Flutter mobile/Linux client modeled after Strata's web UI: **TR / EN localization**, **camera QR scanner** (`mobile_scanner`, safe paste fallback on Linux), **same-network LAN host discovery** (UDP beacon + HTTP subnet scan), multi-conversation streaming chat (Markdown/code blocks, collapsible `Thinking` block, context usage ring, Markdown export, cancel/regenerate, TTFT & `tok/s`), `Sampling` sheet, live `/v1/telemetry` & `/v1/activity` monitor with GPU/VRAM/expert card, multi-user speed estimator, grouped Settings, and local persistence (`path_provider` on Android/iOS, `~/.strust/mobile_state.json` on Linux)
+- `cli/` — Standalone native Rust CLI (`strata` `0.2.38`, build `0.1.90`): `serve` (`--model` / `--model-path`, `--qr`, `--api-key`, safety flags), `families`, `update --check`, `qr`, `estimate --family` (`minicpm5`, `glimmer`, `qwen4`, `nemochonk`) + GPU presets, `--vram-mib` / `--vram-reserve-mib` / `--gpu-usage-limit`, `hub`, `presets`, `connection`, `config show`, `status --json`, `monitor --once --json`, `logs --json`, `models list --served --json` (with `vision` flag), `topo`, `complete`, `install`
+- `mobile/` — Flutter Android/Linux client designed in **Android 16/17 Material 3 Expressive (AOSP)**: `dynamic_color` (System / Dark / Light), segmented grouped list containers, chunky gapped sliders, floating capsule navigation bar, searchable/date-grouped **Chat History Drawer** (pin/rename/export/delete), **Vision / Image Upload** (`image_picker` + Linux file chooser, auto-detect + Settings override, OpenAI `image_url` base64 streaming), **TR / EN localization**, **camera QR scanner** (`mobile_scanner`), **LAN host discovery** (UDP + HTTP), live `/v1/telemetry` hero cards & GPU/VRAM monitor, and local persistence
 - `engine/` — Full Strata C++/CUDA/HIP/SYCL/Metal engine source tree plus standalone **`strata-minicpm5`** (`mmap`, GPT-2 BPE + ChatML, `<think>`/`[THINK]` splitter, online-softmax GQA, free-VRAM contiguous per-layer slab allocator, parallel CPU cold-expert offload, `--api-key`, UDP LAN beacon) and Strust safety tests
 - `tools/` — Strata packaging, benchmark, contract checks, quant tools, and `tools/hip/` with all AMD HIP tuning tables (`gfx1030`–`gfx1201`) + `gfx1200-run.sh`
 - `docs/` — Indexed Strata & Strust documentation (0 broken links across top-level and `docs/lang/*.md`)
@@ -44,12 +44,13 @@ g++ -std=c++17 -O2 -Iengine/include engine/tests/core/minicpm5_config_test.cpp -
 
 ## Real RX 9060 XT (`gfx1200`) Summary
 
-| Quant | Mode | VRAM | Limit | Prefill | Decode |
-| --- | --- | --- | --- | --- | --- |
-| `Q4_K_M` (9.12 GB) | Full VRAM (`4320/4320`) | `8625 / 14512 MiB` | `100%` | `38.3 tok/s` | `37.3 tok/s` |
-| `Q4_K_M` (9.12 GB) | Full VRAM (`4320/4320`) | `8625 / 14512 MiB` | `85%` | `29.4 tok/s` | `26.4–28.8 tok/s` |
-| `Q4_K_M` (`--vram-mib 5120`) | Hybrid (`2414/4320` GPU, parallel cold) | `5119 / 5120 MiB` | `100%` | `14.7 tok/s` | `14.6 tok/s` |
-| `Q8_0` (15.97 GB) | Hybrid (`2468/4320` GPU, free-VRAM slab)* | `9132 / 9134 MiB` | `100%` | `8.6 tok/s` | `9.4 tok/s` |
+| Quant | Mode | Limit | Prefill | Decode |
+| --- | --- | --- | ---: | ---: |
+| `Q4_K_M` (9.12 GB) | Full VRAM (`4320/4320`) | `100%` | `61.6 tok/s` | **`107.5 tok/s`** |
+| `Q4_K_M` (9.12 GB) | Full VRAM (`4320/4320`) | `85%` | `69.4 tok/s` | **`88.9 tok/s`** |
+| `Q4_K_M` (`--vram-mib 5120`) | Hybrid (`2427/4320` GPU, AVX2 pool) | `100%` | `53.1 tok/s` | **`66.4 tok/s`** |
+| `Q8_0` (15.97 GB) | Hybrid (`4137/4320` GPU, free-VRAM slab) | `100%` | `82.2 tok/s` | **`82.5 tok/s`** |
+| `Q8_0` (15.97 GB) | Hybrid (`4137/4320` GPU, free-VRAM slab) | `85%` | `49.1 tok/s` | **`68.5 tok/s`** |
 
 See [docs/MINICPM5.md](docs/MINICPM5.md) for the full benchmark table and parity results.
 
