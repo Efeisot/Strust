@@ -68,6 +68,7 @@ int main(int argc, char** argv) {
     std::string chat_prompt;
     int prompt_tokens_n = 0;
     int gen_n = 64;
+    bool gen_set = false;
     bool bench = false;
     bool show_plan = false;
     bool use_mmap = true;
@@ -89,7 +90,7 @@ int main(int argc, char** argv) {
         else if (a == "--tokens") tokens_csv = next();
         else if (a == "--prompt-tokens") prompt_tokens_n = std::atoi(next());
         else if (a == "--chat") chat_prompt = next();
-        else if (a == "--gen") gen_n = std::atoi(next());
+        else if (a == "--gen") { gen_n = std::atoi(next()); gen_set = true; }
         else if (a == "--bench") bench = true;
         else if (a == "--draft" || a == "--draft-model") opts.draft_path = next();
         else if (a == "--draft-window") opts.draft_window = std::atoi(next());
@@ -217,7 +218,7 @@ int main(int argc, char** argv) {
         scfg.host = host;
         scfg.port = port;
         scfg.served_model_name = served_name;
-        scfg.default_max_tokens = gen_n;
+        scfg.default_max_tokens = gen_set ? gen_n : 4096;
         scfg.api_key = api_key;
         scfg.enable_discovery = enable_discovery;
         scfg.discovery_port = discovery_port;

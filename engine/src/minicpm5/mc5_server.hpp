@@ -354,7 +354,7 @@ struct ServerConfig {
     std::string host = "127.0.0.1";
     int port = 8080;
     std::string served_model_name = "minicpm5-15b-a2.5b";
-    int default_max_tokens = 256;
+    int default_max_tokens = 4096;
     std::string api_key;
     bool enable_discovery = true;
     int discovery_port = 45678;
