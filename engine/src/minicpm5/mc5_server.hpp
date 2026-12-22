@@ -917,6 +917,41 @@ private:
             return send_all(fd, ev.str());
         };
 
+        // Buffer incomplete multi-byte UTF-8 sequences (e.g. Turkish chars / emojis split across
+        // two GPT-2 BPE tokens) so every SSE JSON chunk is 100% valid UTF-8.
+        std::string utf8_pending;
+        auto push_utf8_piece = [&](const std::string& raw) -> bool {
+            utf8_pending += raw;
+            size_t valid_end = utf8_pending.size();
+            // Check up to the last 3 bytes for an incomplete UTF-8 lead sequence.
+            const size_t n = utf8_pending.size();
+            for (size_t back = 1; back <= 3 && back <= n; ++back) {
+                const uint8_t b = static_cast<uint8_t>(utf8_pending[n - back]);
+                if ((b & 0x80u) == 0) break;  // ASCII ends cleanly
+                if ((b & 0xC0u) == 0xC0u) {
+                    const size_t expected =
+                        ((b & 0xE0u) == 0xC0u) ? 2 :
+                        ((b & 0xF0u) == 0xE0u) ? 3 :
+                        ((b & 0xF8u) == 0xF0u) ? 4 : 1;
+                    if (back < expected) {
+                        valid_end = n - back;
+                    }
+                    break;
+                }
+            }
+            if (valid_end == 0) return true;
+            std::string ready = utf8_pending.substr(0, valid_end);
+            utf8_pending.erase(0, valid_end);
+            const auto delta = splitter.push(ready);
+            full_content += delta.content;
+            full_reasoning += delta.reasoning;
+            if (stream && !emit_sse_delta(delta.content, delta.reasoning)) {
+                disconnected = true;
+                return false;
+            }
+            return true;
+        };
+
         if (runner_.dspark_available() && cfg_.draft_window > 0 && max_tokens > 0 && pos < runner_.max_ctx()) {
             const int V = model_.cfg.n_vocab;
             int32_t next_id = sample_token(logits, history, sp, rng);
@@ -924,12 +959,7 @@ private:
                 const std::string piece = model_.decode_token(next_id);
                 history.push_back(next_id);
                 ++generated;
-                const auto delta = splitter.push(piece);
-                full_content += delta.content;
-                full_reasoning += delta.reasoning;
-                if (stream && !emit_sse_delta(delta.content, delta.reasoning)) {
-                    disconnected = true;
-                }
+                (void)push_utf8_piece(piece);
             }
             std::vector<int32_t> draft_toks;
             std::vector<int32_t> verify_toks;
@@ -952,13 +982,7 @@ private:
                     const std::string piece = model_.decode_token(next_id);
                     history.push_back(next_id);
                     ++generated;
-                    const auto delta = splitter.push(piece);
-                    full_content += delta.content;
-                    full_reasoning += delta.reasoning;
-                    if (stream && !emit_sse_delta(delta.content, delta.reasoning)) {
-                        disconnected = true;
-                        break;
-                    }
+                    if (!push_utf8_piece(piece)) break;
                     continue;
                 }
                 const int k = (int)draft_toks.size();
@@ -992,11 +1016,7 @@ private:
                     const std::string piece = model_.decode_token(sampled);
                     history.push_back(sampled);
                     ++generated;
-                    const auto delta = splitter.push(piece);
-                    full_content += delta.content;
-                    full_reasoning += delta.reasoning;
-                    if (stream && !emit_sse_delta(delta.content, delta.reasoning)) {
-                        disconnected = true;
+                    if (!push_utf8_piece(piece)) {
                         stop_now = true;
                         break;
                     }
@@ -1028,13 +1048,7 @@ private:
                 history.push_back(next_id);
                 ++generated;
 
-                const auto delta = splitter.push(piece);
-                full_content += delta.content;
-                full_reasoning += delta.reasoning;
-                if (stream && !emit_sse_delta(delta.content, delta.reasoning)) {
-                    disconnected = true;
-                    break;
-                }
+                if (!push_utf8_piece(piece)) break;
                 if (step + 1 < max_tokens && pos + 1 < runner_.max_ctx()) {
                     if (!runner_.forward_token(next_id, pos, logits, err)) break;
                     ++pos;
