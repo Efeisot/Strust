@@ -1,0 +1,946 @@
+//! 1:1 Rust port of Python `strata_cli/launch/catalog.py`, `library.py`, `modelstate.py`,
+//! and `mtree.py`, bridged with Strust's `crate::downloads` catalog and local MiniCPM5 /
+//! DSpark / PEFT+GGUF LoRA asset discovery.
+
+use std::collections::BTreeMap;
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde::{Deserialize, Serialize};
+
+use crate::downloads::{self, CatalogEntry, Category, LocalItem};
+use crate::families;
+
+// Exact fit constants from `catalog.py` (ported from `native-fit.ts`).
+pub const DENSE_GB: f64 = 5.0;
+pub const SYSTEM_ROOM_GB: f64 = 10.0;
+pub const DENSE_EXTRA_GB: f64 = 1.0;
+pub const DISK_ROOM_GB: f64 = 8.0;
+
+/// Exact model-family grouping from `catalog.py:MODEL_GROUPS`.
+pub const MODEL_GROUPS: &[(&str, &str, &str)] = &[
+    ("qwen", "qwen3.8-flash-next", "Qwen3.8-Flash-Next"),
+    ("swift", "qwen3.8-flash-next", "Qwen3.8-Flash-Next"),
+    ("coder", "qwen3.8-flash-next", "Qwen3.8-Flash-Next"),
+    ("unsloth", "qwen3.8-flash-next", "Qwen3.8-Flash-Next"),
+    ("gyro", "qwen3.8-flash-next", "Qwen3.8-Flash-Next"),
+    ("nvfp4", "qwen3.8-flash-next", "Qwen3.8-Flash-Next"),
+];
+
+/// Data folder subdirectories scanned by `library.py`.
+pub const DATA_ITEMS: &[&str] = &["models", "packs", "mtp"];
+
+/// Intel Arc discrete PCI IDs from `catalog.py:INTEL_ARC`.
+pub const INTEL_ARC: &[(&str, &str, f64)] = &[
+    ("0x56a1", "Arc A750", 8.0),
+    ("0x56a2", "Arc A580", 8.0),
+    ("0x56a0", "Arc A770", 8.0),
+    ("0x56a5", "Arc A380", 6.0),
+    ("0x56a6", "Arc A310", 4.0),
+    ("0x5690", "Arc A770M", 16.0),
+    ("0xe20b", "Arc B580", 12.0),
+    ("0xe20c", "Arc B570", 10.0),
+    ("0xe223", "Arc Pro B70", 32.0),
+    ("0xe222", "Arc Pro B65", 32.0),
+    ("0xe221", "Arc Pro B60", 24.0),
+    ("0xe211", "Arc Pro B60", 24.0),
+    ("0xe212", "Arc B50", 16.0),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FitVerdict {
+    Fits,
+    Tight,
+    Slower,
+    Disk,
+    No,
+}
+
+impl FitVerdict {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FitVerdict::Fits => "fits",
+            FitVerdict::Tight => "tight",
+            FitVerdict::Slower => "may run slower",
+            FitVerdict::Disk => "not enough disk space",
+            FitVerdict::No => "too big",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FitEstimate {
+    pub memory_gb: f64,
+    pub vram_use_gb: f64,
+    pub ram_use_gb: f64,
+    pub spill_gb: f64,
+    pub known: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GpuCard {
+    pub index: usize,
+    pub vendor: String,
+    pub name: String,
+    pub vram_mib: u64,
+    pub unified: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HardwareSummary {
+    pub gpu_name: String,
+    pub vendor: String,
+    pub vram_mib: u64,
+    pub ram_mib: u64,
+    pub disk_free_gb: Option<f64>,
+    pub unified: bool,
+    pub avx2: bool,
+    pub gpus: Vec<GpuCard>,
+}
+
+impl HardwareSummary {
+    pub fn vram_gb(&self) -> f64 {
+        self.vram_mib as f64 / 1024.0
+    }
+
+    pub fn ram_gb(&self) -> f64 {
+        self.ram_mib as f64 / 1024.0
+    }
+
+    /// One-line hardware header matching `catalog.py:Computer.line`.
+    pub fn one_line(&self) -> String {
+        let gpu = if self.gpus.len() > 1 {
+            format!("{} x{}", self.gpu_name, self.gpus.len())
+        } else {
+            self.gpu_name.clone()
+        };
+        let vram = if self.vram_mib > 0 {
+            format!("{:.1} GiB VRAM", self.vram_gb())
+        } else {
+            "no GPU VRAM".to_string()
+        };
+        let ram = if self.ram_mib > 0 {
+            if self.unified {
+                format!("{:.0} GiB unified", self.ram_gb())
+            } else {
+                format!("{:.0} GiB RAM", self.ram_gb())
+            }
+        } else {
+            "RAM unknown".to_string()
+        };
+        match self.disk_free_gb {
+            Some(free) => format!("{gpu} · {vram} · {ram} · {free:.0} GB free"),
+            None => format!("{gpu} · {vram} · {ram}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct LocalAsset {
+    pub name: String,
+    pub category: Category,
+    pub format: String,
+    pub path: PathBuf,
+    pub bytes: u64,
+    pub family: Option<String>,
+    pub lora_rank: Option<u64>,
+    pub lora_alpha: Option<f64>,
+    pub base_model: Option<String>,
+}
+
+impl From<LocalItem> for LocalAsset {
+    fn from(item: LocalItem) -> Self {
+        Self {
+            name: item.name,
+            category: item.category,
+            format: item.format,
+            path: PathBuf::from(item.path),
+            bytes: item.bytes,
+            family: item.family,
+            lora_rank: item.r,
+            lora_alpha: item.lora_alpha,
+            base_model: item.base_model_name_or_path,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct LocalAssets {
+    pub roots: Vec<PathBuf>,
+    pub models: Vec<LocalAsset>,
+    pub drafters: Vec<LocalAsset>,
+    pub loras: Vec<LocalAsset>,
+}
+
+impl LocalAssets {
+    pub fn total_bytes(&self) -> u64 {
+        self.models
+            .iter()
+            .chain(&self.drafters)
+            .chain(&self.loras)
+            .map(|a| a.bytes)
+            .sum()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CuratedEntry {
+    pub id: &'static str,
+    pub category: Category,
+    pub repo: &'static str,
+    pub family: &'static str,
+    pub family_title: String,
+    pub group: String,
+    pub group_title: String,
+    pub default_file: Option<&'static str>,
+    pub approx_gb: Option<f64>,
+    pub harness: Option<&'static str>,
+    pub format: &'static str,
+    pub notes: &'static str,
+    pub vision: bool,
+    pub installed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MissingPart {
+    pub kind: &'static str,
+    pub label: &'static str,
+    pub gb: f64,
+}
+
+/// Port of `modelstate.py:ModelState`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ModelState {
+    pub installed: bool,
+    pub own_files: bool,
+    pub total_gb: f64,
+    pub on_disk_gb: f64,
+    pub parts: Vec<MissingPart>,
+}
+
+impl ModelState {
+    pub fn remaining_gb(&self) -> f64 {
+        self.parts.iter().map(|p| p.gb).sum()
+    }
+
+    pub fn only_helpers(&self) -> bool {
+        !self.parts.is_empty() && self.parts.iter().all(|p| p.kind != "weights")
+    }
+
+    pub fn headline(&self) -> String {
+        if self.own_files {
+            if self.parts.is_empty() {
+                return "Your model files are used where they are. No download needed.".to_string();
+            }
+            return format!(
+                "Your model files are used where they are. Missing helpers: {}.",
+                self.join_parts()
+            );
+        }
+        if self.installed && self.parts.is_empty() {
+            return format!(
+                "Already downloaded ({:.1} GB on this computer).",
+                self.total_gb
+            );
+        }
+        if self.installed && self.only_helpers() {
+            return format!(
+                "Already downloaded ({:.1} GB). Missing: {}.",
+                self.total_gb,
+                self.join_parts()
+            );
+        }
+        if self.on_disk_gb >= 1.0 {
+            return format!(
+                "{:.1} GB already in folder; {:.1} GB left to download (total {:.1} GB).",
+                self.on_disk_gb,
+                self.remaining_gb(),
+                self.total_gb
+            );
+        }
+        format!("Not downloaded yet: about {:.1} GB to download.", self.remaining_gb())
+    }
+
+    fn join_parts(&self) -> String {
+        self.parts
+            .iter()
+            .map(|p| format!("{} ({:.1} GB)", p.label, p.gb))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+/// Tree node kinds from `mtree.py`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TreeNodeKind {
+    Group,
+    Family,
+    Model,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelTreeNode {
+    pub kind: TreeNodeKind,
+    pub key: String,
+    pub label: String,
+    pub depth: usize,
+    pub entry_id: Option<String>,
+    pub children: Vec<ModelTreeNode>,
+}
+
+/// Port of `catalog.py:family_group`.
+pub fn family_group(family: &str, title: &str) -> (String, String) {
+    for &(fam, gid, gtitle) in MODEL_GROUPS {
+        if fam.eq_ignore_ascii_case(family) {
+            return (gid.to_string(), gtitle.to_string());
+        }
+    }
+    (family.to_string(), title.to_string())
+}
+
+fn round1(n: f64) -> f64 {
+    (n * 10.0).round() / 10.0
+}
+
+/// Port of `catalog.py:fit_on` (exact `native-fit.ts` constants).
+pub fn fit_on(memory_gb: f64, ram_gb: Option<f64>, vram_gb: Option<f64>) -> FitEstimate {
+    let vram = vram_gb.unwrap_or(0.0).max(0.0);
+    let Some(ram) = ram_gb.filter(|&r| r > 0.0) else {
+        return FitEstimate {
+            memory_gb,
+            vram_use_gb: 0.0,
+            ram_use_gb: 0.0,
+            spill_gb: 0.0,
+            known: false,
+        };
+    };
+    let experts = (memory_gb - DENSE_EXTRA_GB).max(0.0);
+    let on_gpu = experts.min((vram - DENSE_GB).max(0.0)).max(0.0);
+    let ram_room = (ram - SYSTEM_ROOM_GB).max(0.0);
+    let spill = (experts - on_gpu - ram_room).max(0.0);
+    let in_ram = (experts - on_gpu - spill).max(0.0);
+    let vram_use = if vram > 0.0 {
+        vram.min(DENSE_GB + on_gpu)
+    } else {
+        0.0
+    };
+    FitEstimate {
+        memory_gb,
+        vram_use_gb: round1(vram_use),
+        ram_use_gb: round1(in_ram + if vram <= 0.0 { DENSE_EXTRA_GB } else { 0.0 }),
+        spill_gb: round1(spill),
+        known: true,
+    }
+}
+
+/// Compute fit verdict considering both memory spill and free disk space.
+pub fn verdict_for(
+    fit: &FitEstimate,
+    disk_free_gb: Option<f64>,
+    download_gb: Option<f64>,
+    installed: bool,
+) -> (FitVerdict, String) {
+    if !installed {
+        if let (Some(free), Some(dl)) = (disk_free_gb, download_gb) {
+            let need = dl + DISK_ROOM_GB;
+            if need > free {
+                return (
+                    FitVerdict::Disk,
+                    format!("not enough disk space (need ~{need:.0} GB, {free:.0} GB free)"),
+                );
+            }
+        }
+    }
+    if !fit.known {
+        return (
+            FitVerdict::Tight,
+            "not checked (memory could not be read)".to_string(),
+        );
+    }
+    if fit.spill_gb > 0.1 {
+        (
+            FitVerdict::Slower,
+            format!("may run slower ({:.1} GB SSD spill)", fit.spill_gb),
+        )
+    } else {
+        (FitVerdict::Fits, "fits".to_string())
+    }
+}
+
+/// Locate the primary local `models/` directory (matching `launch.rs`).
+pub fn find_models_root() -> Option<PathBuf> {
+    if let Some(dir) = env::var_os("STRATA_MODELS_DIR") {
+        let p = PathBuf::from(dir);
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    if let Ok(cwd) = env::current_dir() {
+        for cand in [cwd.join("models"), cwd.join("Strust").join("models")] {
+            if cand.is_dir() {
+                return Some(cand);
+            }
+        }
+    }
+    if let Ok(exe) = env::current_exe() {
+        let canon = fs::canonicalize(&exe).unwrap_or(exe);
+        for anc in canon.ancestors().skip(1).take(6) {
+            let cand = anc.join("models");
+            if cand.is_dir() {
+                return Some(cand);
+            }
+        }
+    }
+    let manifest_models = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .map(|p| p.join("models"));
+    if let Some(p) = manifest_models {
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+pub fn default_model_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(root) = find_models_root() {
+        roots.push(root);
+    }
+    for extra in downloads::default_local_roots() {
+        if extra.is_dir() && !roots.iter().any(|r| r == &extra) {
+            roots.push(extra);
+        }
+    }
+    roots
+}
+
+/// Scan default local roots for models, drafters, and PEFT/GGUF LoRAs.
+pub fn scan_local_assets() -> LocalAssets {
+    let roots = default_model_roots();
+    scan_local_assets_in(&roots)
+}
+
+/// Scan explicit roots (reusing `crate::downloads::scan_local_roots` for PEFT metadata & classification).
+pub fn scan_local_assets_in(roots: &[PathBuf]) -> LocalAssets {
+    let items = downloads::scan_local_roots(roots);
+    let mut assets = LocalAssets {
+        roots: roots.to_vec(),
+        models: Vec::new(),
+        drafters: Vec::new(),
+        loras: Vec::new(),
+    };
+    for item in items {
+        let asset = LocalAsset::from(item);
+        match asset.category {
+            Category::Models => assets.models.push(asset),
+            Category::Drafters => assets.drafters.push(asset),
+            Category::Loras => assets.loras.push(asset),
+        }
+    }
+    assets.models.sort_by(|a, b| a.name.cmp(&b.name));
+    assets.drafters.sort_by(|a, b| a.name.cmp(&b.name));
+    assets.loras.sort_by(|a, b| a.name.cmp(&b.name));
+    assets
+}
+
+/// Bridge `crate::downloads::CATALOG` with family titles, group hierarchy, and local install status.
+pub fn curated_entries() -> Vec<CuratedEntry> {
+    let local = scan_local_assets();
+    curated_entries_with_local(&local)
+}
+
+pub fn curated_entries_with_local(local: &LocalAssets) -> Vec<CuratedEntry> {
+    downloads::CATALOG
+        .iter()
+        .map(|e| to_curated_entry(e, local))
+        .collect()
+}
+
+fn to_curated_entry(e: &CatalogEntry, local: &LocalAssets) -> CuratedEntry {
+    let spec = families::find_family(e.family);
+    let family_title = spec
+        .map(|s| s.title.to_string())
+        .unwrap_or_else(|| e.family.to_string());
+    let (group, group_title) = family_group(e.family, &family_title);
+    let vision = spec.is_some_and(|s| s.vision);
+    let installed = local
+        .models
+        .iter()
+        .chain(&local.drafters)
+        .chain(&local.loras)
+        .any(|a| {
+            let p = a.path.to_string_lossy().to_ascii_lowercase();
+            p.contains(&e.id.to_ascii_lowercase())
+        });
+    CuratedEntry {
+        id: e.id,
+        category: e.category,
+        repo: e.repo,
+        family: e.family,
+        family_title,
+        group,
+        group_title,
+        default_file: e.default_file,
+        approx_gb: e.approx_gb,
+        harness: e.harness,
+        format: e.format,
+        notes: e.notes,
+        vision,
+        installed,
+    }
+}
+
+/// Port of `mtree.py:build` for displaying curated catalog entries grouped by family.
+pub fn build_model_tree(entries: &[CuratedEntry]) -> Vec<ModelTreeNode> {
+    let mut group_order: Vec<String> = Vec::new();
+    let mut groups: BTreeMap<String, (String, Vec<String>, BTreeMap<String, (String, Vec<&CuratedEntry>)>)> =
+        BTreeMap::new();
+
+    for e in entries {
+        if !groups.contains_key(&e.group) {
+            group_order.push(e.group.clone());
+        }
+        let g = groups
+            .entry(e.group.clone())
+            .or_insert_with(|| (e.group_title.clone(), Vec::new(), BTreeMap::new()));
+        if !g.2.contains_key(e.family) {
+            g.1.push(e.family.to_string());
+        }
+        let fam = g
+            .2
+            .entry(e.family.to_string())
+            .or_insert_with(|| (e.family_title.clone(), Vec::new()));
+        fam.1.push(e);
+    }
+
+    let mut roots = Vec::new();
+    for gkey in group_order {
+        let Some((gtitle, fam_order, mut fam_map)) = groups.remove(&gkey) else {
+            continue;
+        };
+        if fam_order.len() == 1 && (gkey == fam_order[0] || gtitle == fam_map[&fam_order[0]].0) {
+            let fkey = &fam_order[0];
+            let (ftitle, rows) = fam_map.remove(fkey).unwrap();
+            roots.push(family_node(fkey, &ftitle, rows, 0));
+            continue;
+        }
+        let mut children = Vec::new();
+        for fkey in &fam_order {
+            if let Some((ftitle, rows)) = fam_map.remove(fkey) {
+                children.push(family_node(fkey, &ftitle, rows, 1));
+            }
+        }
+        roots.push(ModelTreeNode {
+            kind: TreeNodeKind::Group,
+            key: format!("@group:{gkey}"),
+            label: format!("{gtitle}  ({} variants)", fam_order.len()),
+            depth: 0,
+            entry_id: None,
+            children,
+        });
+    }
+    roots
+}
+
+fn family_node(fkey: &str, ftitle: &str, rows: Vec<&CuratedEntry>, depth: usize) -> ModelTreeNode {
+    let children = rows
+        .iter()
+        .map(|e| ModelTreeNode {
+            kind: TreeNodeKind::Model,
+            key: e.id.to_string(),
+            label: e.notes.to_string(),
+            depth: depth + 1,
+            entry_id: Some(e.id.to_string()),
+            children: Vec::new(),
+        })
+        .collect();
+    ModelTreeNode {
+        kind: TreeNodeKind::Family,
+        key: format!("@family:{fkey}"),
+        label: format!("{ftitle}  ({})", rows.len()),
+        depth,
+        entry_id: None,
+        children,
+    }
+}
+
+/// Port of `library.py:library_gb`: total GB of `models/`, `packs/`, `mtp/` in a data folder.
+pub fn library_gb(folder: &Path) -> f64 {
+    let mut total: u64 = 0;
+    for item in DATA_ITEMS {
+        total += dir_size_bytes(&folder.join(item));
+    }
+    total as f64 / 1e9
+}
+
+fn dir_size_bytes(dir: &Path) -> u64 {
+    if !dir.is_dir() {
+        return 0;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut sum = 0u64;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            sum += dir_size_bytes(&p);
+        } else if let Ok(meta) = entry.metadata() {
+            sum += meta.len();
+        }
+    }
+    sum
+}
+
+/// Format byte sizes cleanly for TUI rows.
+pub fn format_size(bytes: u64) -> String {
+    if bytes == 0 {
+        return "—".to_string();
+    }
+    let gib = bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+    if gib >= 1.0 {
+        format!("{gib:.2} GiB")
+    } else {
+        let mib = bytes as f64 / (1024.0 * 1024.0);
+        format!("{mib:.0} MiB")
+    }
+}
+
+/// Detect GPU name, vendor, VRAM MiB, RAM MiB, and free disk GB.
+pub fn detect_hardware_summary() -> HardwareSummary {
+    let mut gpus = detect_rocm_gpus();
+    if gpus.is_empty() {
+        gpus = detect_nvidia_gpus();
+    }
+    if gpus.is_empty() {
+        gpus = detect_intel_arc_gpus();
+    }
+    let ram_mib = detect_ram_mib();
+    let probe_path = find_models_root()
+        .or_else(|| env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let disk_free_gb = detect_disk_free_gb(&probe_path);
+
+    let (gpu_name, vendor, vram_mib, unified) = if let Some(first) = gpus.first() {
+        (
+            first.name.clone(),
+            first.vendor.clone(),
+            first.vram_mib,
+            first.unified,
+        )
+    } else {
+        ("CPU fallback".to_string(), "cpu".to_string(), 0, false)
+    };
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    let avx2 = std::is_x86_feature_detected!("avx2");
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    let avx2 = false;
+
+    HardwareSummary {
+        gpu_name,
+        vendor,
+        vram_mib,
+        ram_mib,
+        disk_free_gb,
+        unified,
+        avx2,
+        gpus,
+    }
+}
+
+fn detect_rocm_gpus() -> Vec<GpuCard> {
+    let mut cards = Vec::new();
+    let Ok(out) = Command::new("rocm-smi")
+        .args(["--showproductname"])
+        .output()
+    else {
+        return cards;
+    };
+    if !out.status.success() {
+        return cards;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let vrams = read_sysfs_amd_vram_mib();
+    let mut idx = 0usize;
+    for line in text.lines() {
+        if line.contains("Card Series:") {
+            if let Some((_, rhs)) = line.split_once("Card Series:") {
+                let name = rhs.trim();
+                if !name.is_empty() {
+                    cards.push(GpuCard {
+                        index: idx,
+                        vendor: "amd".to_string(),
+                        name: format!("{name} (ROCm/HIP)"),
+                        vram_mib: vrams.get(idx).copied().unwrap_or(0),
+                        unified: false,
+                    });
+                    idx += 1;
+                }
+            }
+        }
+    }
+    if !cards.is_empty() && cards.iter().all(|c| c.vram_mib == 0) {
+        if let Ok(mem_out) = Command::new("rocm-smi")
+            .args(["--showmeminfo", "vram"])
+            .output()
+        {
+            if mem_out.status.success() {
+                let mtext = String::from_utf8_lossy(&mem_out.stdout);
+                let mut i = 0usize;
+                for line in mtext.lines() {
+                    if line.contains("VRAM Total Memory (B):") {
+                        if let Some((_, rhs)) = line.split_once("VRAM Total Memory (B):") {
+                            if let Ok(bytes) = rhs.trim().parse::<u64>() {
+                                if let Some(card) = cards.get_mut(i) {
+                                    card.vram_mib = bytes / (1024 * 1024);
+                                }
+                                i += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    cards
+}
+
+fn read_sysfs_amd_vram_mib() -> Vec<u64> {
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir("/sys/class/drm") else {
+        return out;
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            let n = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            n.starts_with("card") && !n.contains('-')
+        })
+        .collect();
+    paths.sort();
+    for p in paths {
+        let dev = p.join("device");
+        let Ok(vendor) = fs::read_to_string(dev.join("vendor")) else {
+            continue;
+        };
+        if !vendor.trim().eq_ignore_ascii_case("0x1002") {
+            continue;
+        }
+        if let Ok(raw) = fs::read_to_string(dev.join("mem_info_vram_total")) {
+            if let Ok(bytes) = raw.trim().parse::<u64>() {
+                out.push(bytes / (1024 * 1024));
+            }
+        }
+    }
+    out
+}
+
+fn detect_nvidia_gpus() -> Vec<GpuCard> {
+    let mut cards = Vec::new();
+    let Ok(out) = Command::new("nvidia-smi")
+        .args(["--query-gpu=name,memory.total", "--format=csv,noheader,nounits"])
+        .output()
+    else {
+        return cards;
+    };
+    if !out.status.success() {
+        return cards;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for (idx, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.splitn(2, ',');
+        let name = parts.next().unwrap_or("").trim();
+        let vram_mib = parts
+            .next()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        if !name.is_empty() {
+            cards.push(GpuCard {
+                index: idx,
+                vendor: "nvidia".to_string(),
+                name: format!("{name} (CUDA)"),
+                vram_mib,
+                unified: false,
+            });
+        }
+    }
+    cards
+}
+
+fn detect_intel_arc_gpus() -> Vec<GpuCard> {
+    let mut cards = Vec::new();
+    let Ok(entries) = fs::read_dir("/sys/class/drm") else {
+        return cards;
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            let n = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            n.starts_with("card") && !n.contains('-')
+        })
+        .collect();
+    paths.sort();
+    for p in paths {
+        let dev = p.join("device");
+        let Ok(vendor) = fs::read_to_string(dev.join("vendor")) else {
+            continue;
+        };
+        if !vendor.trim().eq_ignore_ascii_case("0x8086") {
+            continue;
+        }
+        let Ok(did) = fs::read_to_string(dev.join("device")) else {
+            continue;
+        };
+        let did_low = did.trim().to_ascii_lowercase();
+        if let Some(&(_, name, gb)) = INTEL_ARC.iter().find(|(id, _, _)| *id == did_low) {
+            cards.push(GpuCard {
+                index: cards.len(),
+                vendor: "intel".to_string(),
+                name: format!("Intel {name}"),
+                vram_mib: (gb * 1024.0) as u64,
+                unified: false,
+            });
+        }
+    }
+    cards
+}
+
+fn detect_ram_mib() -> u64 {
+    if let Ok(meminfo) = fs::read_to_string("/proc/meminfo") {
+        for line in meminfo.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                if let Some(kb_str) = rest.split_whitespace().next() {
+                    if let Ok(kb) = kb_str.parse::<u64>() {
+                        return kb / 1024;
+                    }
+                }
+            }
+        }
+    }
+    0
+}
+
+#[cfg(unix)]
+fn detect_disk_free_gb(path: &Path) -> Option<f64> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let cpath = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(cpath.as_ptr(), &mut stat) };
+    if rc != 0 {
+        return None;
+    }
+    let avail = (stat.f_bavail as u128) * (stat.f_frsize as u128);
+    Some(avail as f64 / 1e9)
+}
+
+#[cfg(not(unix))]
+fn detect_disk_free_gb(_path: &Path) -> Option<f64> {
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fit_on_matches_python_native_fit_rules() {
+        let f = fit_on(18.0, Some(32.0), Some(16.0));
+        assert!(f.known);
+        assert_eq!(f.vram_use_gb, 16.0);
+        assert_eq!(f.ram_use_gb, 6.0);
+        assert_eq!(f.spill_gb, 0.0);
+
+        let (v, _) = verdict_for(&f, Some(100.0), Some(18.0), false);
+        assert_eq!(v, FitVerdict::Fits);
+
+        let (vd, _) = verdict_for(&f, Some(10.0), Some(18.0), false);
+        assert_eq!(vd, FitVerdict::Disk);
+    }
+
+    #[test]
+    fn scans_local_models_drafters_and_peft_loras() {
+        let root = env::temp_dir().join(format!("strust-tui-cat-test-{}", std::process::id()));
+        let peft = root.join("loras").join("qwen4-pi-lora");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&peft).unwrap();
+        fs::write(root.join("MiniCPM5-15B-A2.5B-Q4_K_M.gguf"), b"12345678").unwrap();
+        fs::write(root.join("MiniCPM5-DSpark.gguf"), b"1234").unwrap();
+        fs::write(
+            peft.join("adapter_config.json"),
+            r#"{"r":16,"lora_alpha":32,"base_model_name_or_path":"Qwen4-35B-A3B"}"#,
+        )
+        .unwrap();
+        fs::write(peft.join("adapter_model.safetensors"), b"abcdef").unwrap();
+
+        let assets = scan_local_assets_in(&[root.clone()]);
+        assert_eq!(assets.models.len(), 1);
+        assert_eq!(assets.drafters.len(), 1);
+        assert_eq!(assets.loras.len(), 1);
+        assert_eq!(assets.loras[0].lora_rank, Some(16));
+        assert_eq!(assets.loras[0].family.as_deref(), Some("qwen4"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn curated_entries_and_tree_bridge_downloads_catalog() {
+        let entries = curated_entries_with_local(&LocalAssets::default());
+        assert!(entries.iter().any(|e| e.id == "minicpm5-q4"));
+        assert!(entries.iter().any(|e| e.id == "minicpm5-dspark"));
+        assert!(entries.iter().any(|e| e.id == "qwen4-pi-lora"));
+        let tree = build_model_tree(&entries);
+        assert!(!tree.is_empty());
+    }
+
+    #[test]
+    fn family_group_groups_flash_next_variants() {
+        assert_eq!(
+            family_group("swift", "Swift"),
+            ("qwen3.8-flash-next".to_string(), "Qwen3.8-Flash-Next".to_string())
+        );
+        assert_eq!(
+            family_group("minicpm5", "MiniCPM5"),
+            ("minicpm5".to_string(), "MiniCPM5".to_string())
+        );
+    }
+
+    #[test]
+    fn model_state_headlines_are_clear() {
+        let st = ModelState {
+            installed: true,
+            total_gb: 9.1,
+            ..Default::default()
+        };
+        assert!(st.headline().contains("Already downloaded"));
+        let partial = ModelState {
+            installed: false,
+            total_gb: 9.1,
+            on_disk_gb: 3.0,
+            parts: vec![MissingPart {
+                kind: "weights",
+                label: "model",
+                gb: 6.1,
+            }],
+            ..Default::default()
+        };
+        assert!(partial.headline().contains("6.1 GB left"));
+    }
+
+    #[test]
+    fn hardware_summary_returns_valid_struct() {
+        let hw = detect_hardware_summary();
+        assert!(!hw.one_line().is_empty());
+    }
+}

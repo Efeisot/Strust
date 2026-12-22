@@ -13,6 +13,7 @@ use crate::client::{
     SnapshotError,
 };
 use crate::status::render_status_table;
+use crate::tui_monitor::{run_tui_monitor, MonitorLaunchConfig};
 
 struct Options {
     url: Option<String>,
@@ -289,6 +290,24 @@ pub fn run(args: &[OsString]) -> Option<ExitCode> {
             render_status_table("Strust Monitor", &server, &data, color)
         );
         return Some(ExitCode::SUCCESS);
+    }
+
+    #[cfg(unix)]
+    let interactive_tty = unsafe {
+        libc::isatty(libc::STDIN_FILENO) != 0 && libc::isatty(libc::STDOUT_FILENO) != 0
+    };
+    #[cfg(not(unix))]
+    let interactive_tty = false;
+
+    if interactive_tty {
+        return Some(run_tui_monitor(MonitorLaunchConfig {
+            url: server.clone(),
+            api_key: credential,
+            title: format!("Strust Monitor — {server}"),
+            preset_name: None,
+            child: None,
+            log_rx: None,
+        }));
     }
 
     install_sigint_handler();
