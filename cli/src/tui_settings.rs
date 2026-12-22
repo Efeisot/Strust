@@ -697,33 +697,8 @@ impl PresetConfig {
             SettingSection {
                 id: "model",
                 title: "Model",
-                summary: "Model weights, family, custom build label, served alias, and LoRA adapter.",
+                summary: "Model weights, custom build label, served alias, and LoRA adapter.",
                 fields: vec![
-                    SettingField {
-                        id: "family",
-                        label: "Family",
-                        help: "Catalog family id (minicpm5, qwen, qwen4-35b-a3b, inkling-2-mini, nemochonk, glimmer, hy4-flash, ling-3.2-air).",
-                        kind: SettingKind::Choice {
-                            options: vec![
-                                opt("auto", "auto"),
-                                opt("minicpm5", "MiniCPM5-15B-A2.5B"),
-                                opt("qwen", "Qwen3.8-Flash-Next"),
-                                opt("swift", "Qwen3.8-Flash-Next (Swift)"),
-                                opt("coder", "Qwen3.8-Flash-Next (Coder)"),
-                                opt("unsloth", "Qwen3.8-Flash-Next (Unsloth)"),
-                                opt("gyro", "Qwen3.8-Flash-Next (Gyro)"),
-                                opt("nvfp4", "Qwen3.8-Flash-Next (NVFP4)"),
-                                opt("qwen4-35b-a3b", "Qwen4-35B-A3B"),
-                                opt("inkling-2-mini", "Inkling-2-Mini"),
-                                opt("ling-3.2-air", "Ling-3.2-Air"),
-                                opt("nemochonk", "NemoChonk-Nano-95B-A7B"),
-                                opt("glimmer", "Muse-Glimmer 1.5 30B"),
-                                opt("hy4-flash", "Hy4-Flash"),
-                            ],
-                        },
-                        experimental: false,
-                        secret: false,
-                    },
                     SettingField {
                         id: "model",
                         label: "Model size",
@@ -3370,6 +3345,10 @@ mod tests {
             titles,
             vec!["Model", "Cards", "Folder", "Context", "Pictures", "Parallel", "Tuning", "Advanced", "Access"]
         );
+        // Family is auto-inferred / kept on PresetConfig, not cluttered into Menu 1 UI.
+        assert!(!secs[0].fields.iter().any(|f| f.id == "family"));
+        // Default context is 32K (32768) — KV cache grows lazily in 16K chunks so experts stay on GPU.
+        assert_eq!(PresetConfig::default().context, Some(32768));
     }
 
     #[test]

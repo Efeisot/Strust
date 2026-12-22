@@ -79,14 +79,20 @@ pub enum MonitorPhase {
 pub enum MonitorTab {
     Overview,
     Detail,
+    Slots,
+    Hardware,
+    Tuning,
     Logs,
     Qr,
 }
 
 impl MonitorTab {
-    pub const ALL: [MonitorTab; 4] = [
+    pub const ALL: [MonitorTab; 7] = [
         MonitorTab::Overview,
         MonitorTab::Detail,
+        MonitorTab::Slots,
+        MonitorTab::Hardware,
+        MonitorTab::Tuning,
         MonitorTab::Logs,
         MonitorTab::Qr,
     ];
@@ -95,16 +101,22 @@ impl MonitorTab {
         match self {
             MonitorTab::Overview => 0,
             MonitorTab::Detail => 1,
-            MonitorTab::Logs => 2,
-            MonitorTab::Qr => 3,
+            MonitorTab::Slots => 2,
+            MonitorTab::Hardware => 3,
+            MonitorTab::Tuning => 4,
+            MonitorTab::Logs => 5,
+            MonitorTab::Qr => 6,
         }
     }
 
     pub fn from_index(idx: usize) -> Self {
-        match idx % 4 {
+        match idx % 7 {
             0 => MonitorTab::Overview,
             1 => MonitorTab::Detail,
-            2 => MonitorTab::Logs,
+            2 => MonitorTab::Slots,
+            3 => MonitorTab::Hardware,
+            4 => MonitorTab::Tuning,
+            5 => MonitorTab::Logs,
             _ => MonitorTab::Qr,
         }
     }
@@ -114,13 +126,16 @@ impl MonitorTab {
     }
 
     pub fn prev(self) -> Self {
-        Self::from_index((self.index() + 3) % 4)
+        Self::from_index((self.index() + 6) % 7)
     }
 
     pub fn label(self) -> &'static str {
         match self {
             MonitorTab::Overview => "Overview",
             MonitorTab::Detail => "Detail",
+            MonitorTab::Slots => "Slots",
+            MonitorTab::Hardware => "Hardware",
+            MonitorTab::Tuning => "Tuning",
             MonitorTab::Logs => "Logs",
             MonitorTab::Qr => "QR",
         }
@@ -188,11 +203,27 @@ impl MonitorHistory {
         }
     }
 
-    fn spark_data_scaled(series: &VecDeque<f64>, scale: f64) -> Vec<u64> {
-        series
+    /// Left-pad with zeros to `width` (capped at `HISTORY_LEN`) and compute a
+    /// headroomed ceiling so 1–2 early samples render as crisp proportional bars
+    /// instead of a solid full-height rectangle.
+    fn spark_data_padded(series: &VecDeque<f64>, scale: f64, width: usize) -> (Vec<u64>, u64) {
+        let target = width.clamp(1, HISTORY_LEN);
+        let raw_max = series.iter().copied().fold(0.0_f64, f64::max);
+        let max_val = ((raw_max * 1.25).max(1.0) * scale).ceil().max(1.0) as u64;
+        let scaled: Vec<u64> = series
             .iter()
+            .rev()
+            .take(target)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
             .map(|v| (v.max(0.0) * scale).round() as u64)
-            .collect()
+            .collect();
+        let pad = target.saturating_sub(scaled.len());
+        let mut out = Vec::with_capacity(target);
+        out.resize(pad, 0);
+        out.extend(scaled);
+        (out, max_val)
     }
 
     fn stats(series: &VecDeque<f64>) -> (Option<f64>, Option<f64>, Option<f64>) {
@@ -265,6 +296,9 @@ pub struct RecentRequestRow {
 pub struct DSparkStats {
     pub enabled: Option<bool>,
     pub status: Option<String>,
+    pub draft_model: Option<String>,
+    pub draft_window: Option<u64>,
+    pub draft_conf: Option<f64>,
     pub draft_per_step: Option<f64>,
     pub tok_per_step: Option<f64>,
     pub acceptance_pct: Option<f64>,
@@ -297,6 +331,7 @@ pub struct TelemetryView {
     pub gpu_arch: Option<String>,
     pub vram_used_mib: Option<f64>,
     pub vram_budget_mib: Option<f64>,
+    pub vram_reserve_mib: Option<f64>,
     pub gpu_util_pct: Option<f64>,
     pub gpu_usage_limit: Option<u64>,
     pub experts_on_gpu: Option<u64>,
@@ -322,6 +357,7 @@ pub struct TelemetryView {
     pub devices: Vec<DeviceRow>,
     pub recent: Vec<RecentRequestRow>,
     pub embedded_activity: Vec<ActivityRow>,
+    pub tuning_flags: Vec<(String, String)>,
     pub kv_pairs: Vec<(String, String)>,
 }
 
@@ -868,10 +904,22 @@ pub fn handle_key_event(state: &mut MonitorState, key: KeyEvent) -> QuitAction {
             QuitAction::None
         }
         KeyCode::Char('3') => {
-            state.tab = MonitorTab::Logs;
+            state.tab = MonitorTab::Slots;
             QuitAction::None
         }
         KeyCode::Char('4') => {
+            state.tab = MonitorTab::Hardware;
+            QuitAction::None
+        }
+        KeyCode::Char('5') => {
+            state.tab = MonitorTab::Tuning;
+            QuitAction::None
+        }
+        KeyCode::Char('6') => {
+            state.tab = MonitorTab::Logs;
+            QuitAction::None
+        }
+        KeyCode::Char('7') => {
             state.tab = MonitorTab::Qr;
             state.refresh_qr_cache();
             QuitAction::None
@@ -919,6 +967,11 @@ pub fn handle_key_event(state: &mut MonitorState, key: KeyEvent) -> QuitAction {
                             state.detail_slot_selected -= 1;
                         }
                     }
+                    MonitorTab::Slots => {
+                        if state.detail_slot_selected > 0 {
+                            state.detail_slot_selected -= 1;
+                        }
+                    }
                     _ => {}
                 },
             }
@@ -944,6 +997,11 @@ pub fn handle_key_event(state: &mut MonitorState, key: KeyEvent) -> QuitAction {
                     MonitorTab::Detail => {
                         let max_kv = state.view.kv_pairs.len().saturating_sub(1);
                         state.detail_kv_scroll = (state.detail_kv_scroll + 1).min(max_kv);
+                        if state.detail_slot_selected + 1 < state.view.slots.len() {
+                            state.detail_slot_selected += 1;
+                        }
+                    }
+                    MonitorTab::Slots => {
                         if state.detail_slot_selected + 1 < state.view.slots.len() {
                             state.detail_slot_selected += 1;
                         }
@@ -985,8 +1043,10 @@ pub fn handle_key_event(state: &mut MonitorState, key: KeyEvent) -> QuitAction {
             {
                 state.log_auto_scroll = false;
                 state.log_scroll = 0;
-            } else if state.tab == MonitorTab::Detail {
-                state.detail_kv_scroll = 0;
+            } else if state.tab == MonitorTab::Detail || state.tab == MonitorTab::Slots {
+                if state.tab == MonitorTab::Detail {
+                    state.detail_kv_scroll = 0;
+                }
                 state.detail_slot_selected = 0;
             }
             QuitAction::None
@@ -997,8 +1057,10 @@ pub fn handle_key_event(state: &mut MonitorState, key: KeyEvent) -> QuitAction {
             {
                 state.log_scroll = state.logs.len();
                 state.log_auto_scroll = true;
-            } else if state.tab == MonitorTab::Detail {
-                state.detail_kv_scroll = state.view.kv_pairs.len().saturating_sub(1);
+            } else if state.tab == MonitorTab::Detail || state.tab == MonitorTab::Slots {
+                if state.tab == MonitorTab::Detail {
+                    state.detail_kv_scroll = state.view.kv_pairs.len().saturating_sub(1);
+                }
                 state.detail_slot_selected = state.view.slots.len().saturating_sub(1);
             }
             QuitAction::None
@@ -1043,6 +1105,9 @@ pub fn render_monitor_frame(f: &mut Frame, state: &MonitorState) {
         (MonitorPhase::Exited(code), _) => render_exited_screen(f, chunks[1], state, *code),
         (MonitorPhase::Running, MonitorTab::Overview) => render_overview_tab(f, chunks[1], state),
         (MonitorPhase::Running, MonitorTab::Detail) => render_detail_tab(f, chunks[1], state),
+        (MonitorPhase::Running, MonitorTab::Slots) => render_slots_tab(f, chunks[1], state),
+        (MonitorPhase::Running, MonitorTab::Hardware) => render_hardware_tab(f, chunks[1], state),
+        (MonitorPhase::Running, MonitorTab::Tuning) => render_tuning_tab(f, chunks[1], state),
         (MonitorPhase::Running, MonitorTab::Logs) => render_logs_tab(f, chunks[1], state),
         (MonitorPhase::Running, MonitorTab::Qr) => render_qr_tab(f, chunks[1], state),
     }
@@ -1143,7 +1208,7 @@ fn render_header(f: &mut Frame, area: Rect, state: &MonitorState) {
 
 fn render_footer(f: &mut Frame, area: Rect, state: &MonitorState) {
     let mut hints = vec![
-        Span::styled(" 1-4/Tab", Style::default().fg(C_ACCENT).add_modifier(Modifier::BOLD)),
+        Span::styled(" 1-7/Tab", Style::default().fg(C_ACCENT).add_modifier(Modifier::BOLD)),
         Span::styled(" tabs  ", Style::default().fg(C_MUTED)),
     ];
     match state.tab {
@@ -1156,7 +1221,7 @@ fn render_footer(f: &mut Frame, area: Rect, state: &MonitorState) {
                 Style::default().fg(C_MUTED),
             ));
         }
-        MonitorTab::Detail => {
+        MonitorTab::Detail | MonitorTab::Slots => {
             hints.push(Span::styled("↑/↓", Style::default().fg(C_ACCENT).add_modifier(Modifier::BOLD)));
             hints.push(Span::styled(" scroll  ", Style::default().fg(C_MUTED)));
         }
@@ -1167,7 +1232,7 @@ fn render_footer(f: &mut Frame, area: Rect, state: &MonitorState) {
                 Style::default().fg(C_MUTED),
             ));
         }
-        MonitorTab::Overview => {}
+        MonitorTab::Overview | MonitorTab::Hardware | MonitorTab::Tuning => {}
     }
     hints.push(Span::styled("r", Style::default().fg(C_ACCENT).add_modifier(Modifier::BOLD)));
     hints.push(Span::styled(" refresh  ", Style::default().fg(C_MUTED)));
@@ -1672,6 +1737,12 @@ fn render_throughput_section(f: &mut Frame, area: Rect, state: &MonitorState) {
 
     let (d_avg, d_min, d_max) = MonitorHistory::stats(&state.history.decode_tok_s);
     let decode_now = v.decode_tok_s.or(v.answer_tok_s);
+    let d_count = state.history.decode_tok_s.len();
+    let d_hint = if d_count < 3 {
+        format!("  ({d_count}/{HISTORY_LEN})")
+    } else {
+        String::new()
+    };
     f.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled("Decode  ", Style::default().fg(C_ACCENT).add_modifier(Modifier::BOLD)),
@@ -1681,7 +1752,7 @@ fn render_throughput_section(f: &mut Frame, area: Rect, state: &MonitorState) {
             ),
             Span::styled(
                 format!(
-                    "   avg {}  min {}  max {}",
+                    "   avg {}  min {}  max {}{d_hint}",
                     fmt_opt_f64(d_avg, 1),
                     fmt_opt_f64(d_min, 1),
                     fmt_opt_f64(d_max, 1),
@@ -1691,15 +1762,23 @@ fn render_throughput_section(f: &mut Frame, area: Rect, state: &MonitorState) {
         ])),
         srows[0],
     );
-    let decode_data = MonitorHistory::spark_data_scaled(&state.history.decode_tok_s, 10.0);
+    let (decode_data, decode_max) =
+        MonitorHistory::spark_data_padded(&state.history.decode_tok_s, 10.0, srows[1].width as usize);
     f.render_widget(
         Sparkline::default()
             .data(&decode_data)
-            .style(Style::default().fg(C_ACCENT)),
+            .max(decode_max)
+            .style(Style::default().fg(C_ACCENT).bg(C_TRACK)),
         srows[1],
     );
 
     let (p_avg, p_min, p_max) = MonitorHistory::stats(&state.history.prefill_tok_s);
+    let p_count = state.history.prefill_tok_s.len();
+    let p_hint = if p_count < 3 {
+        format!("  ({p_count}/{HISTORY_LEN})")
+    } else {
+        String::new()
+    };
     f.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled("Prefill ", Style::default().fg(C_CYAN).add_modifier(Modifier::BOLD)),
@@ -1709,7 +1788,7 @@ fn render_throughput_section(f: &mut Frame, area: Rect, state: &MonitorState) {
             ),
             Span::styled(
                 format!(
-                    "   avg {}  min {}  max {}",
+                    "   avg {}  min {}  max {}{p_hint}",
                     fmt_opt_f64(p_avg, 1),
                     fmt_opt_f64(p_min, 1),
                     fmt_opt_f64(p_max, 1),
@@ -1719,11 +1798,13 @@ fn render_throughput_section(f: &mut Frame, area: Rect, state: &MonitorState) {
         ])),
         srows[2],
     );
-    let prefill_data = MonitorHistory::spark_data_scaled(&state.history.prefill_tok_s, 10.0);
+    let (prefill_data, prefill_max) =
+        MonitorHistory::spark_data_padded(&state.history.prefill_tok_s, 10.0, srows[3].width as usize);
     f.render_widget(
         Sparkline::default()
             .data(&prefill_data)
-            .style(Style::default().fg(C_CYAN)),
+            .max(prefill_max)
+            .style(Style::default().fg(C_CYAN).bg(C_TRACK)),
         srows[3],
     );
 
@@ -2162,7 +2243,682 @@ fn render_detail_tab(f: &mut Frame, area: Rect, state: &MonitorState) {
 }
 
 // ---------------------------------------------------------------------------
-// Tab 3: Logs & Activity
+// Tab 3: Slots (dedicated full-width active & recent request slots)
+// ---------------------------------------------------------------------------
+
+fn render_slots_tab(f: &mut Frame, area: Rect, state: &MonitorState) {
+    let v = &state.view;
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(4),      // summary bar
+            Constraint::Percentage(52), // full-width active slots table
+            Constraint::Min(6),         // full-width recent requests table
+        ])
+        .split(area);
+
+    let slots_summary = match (v.active_slots, v.total_slots) {
+        (Some(a), Some(t)) => format!("{a} / {t} occupied"),
+        (Some(a), None) => format!("{a} active"),
+        _ => "--".to_string(),
+    };
+    let summary_lines = vec![
+        Line::from(vec![
+            Span::styled("Slots: ", Style::default().fg(C_MUTED)),
+            Span::styled(
+                slots_summary,
+                Style::default().fg(C_ACCENT).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("   Queued: ", Style::default().fg(C_MUTED)),
+            Span::styled(
+                fmt_opt_u64(v.queued_requests),
+                Style::default().fg(if v.queued_requests.unwrap_or(0) > 0 {
+                    C_AMBER
+                } else {
+                    Color::White
+                }),
+            ),
+            Span::styled("   Waiting: ", Style::default().fg(C_MUTED)),
+            Span::styled(fmt_opt_u64(v.waiting_requests), Style::default().fg(Color::White)),
+            Span::styled("   Decode: ", Style::default().fg(C_MUTED)),
+            Span::styled(
+                fmt_opt_rate(v.decode_tok_s.or(v.answer_tok_s)),
+                Style::default().fg(C_CYAN).add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("Totals: ", Style::default().fg(C_MUTED)),
+            Span::styled(
+                format!(
+                    "{} reqs  ·  {} prompt tokens  ·  {} output tokens",
+                    fmt_opt_u64(v.total_requests),
+                    fmt_opt_u64(v.total_prompt_tokens),
+                    fmt_opt_u64(v.total_output_tokens),
+                ),
+                Style::default().fg(Color::White),
+            ),
+        ]),
+    ];
+    f.render_widget(
+        Paragraph::new(summary_lines).block(
+            Block::default()
+                .title(Span::styled(
+                    " Slot & Queue Summary ",
+                    Style::default().fg(C_CYAN).add_modifier(Modifier::BOLD),
+                ))
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(C_BORDER)),
+        ),
+        rows[0],
+    );
+
+    let slot_header = Row::new(vec![
+        "SLOT", "GRP", "REP", "STATE", "REQUEST ID", "PROMPT", "GEN", "HELD", "TOK/S", "ELAPSED",
+    ])
+    .style(Style::default().fg(C_MUTED).add_modifier(Modifier::BOLD));
+
+    let slot_rows: Vec<Row> = if v.slots.is_empty() {
+        vec![Row::new(vec!["no active slots reported", "", "", "", "", "", "", "", "", ""])
+            .style(Style::default().fg(C_MUTED))]
+    } else {
+        v.slots
+            .iter()
+            .enumerate()
+            .map(|(idx, s)| {
+                let st_color = match s.state.as_str() {
+                    "decoding" | "generating" => C_ACCENT,
+                    "reading" | "prefill" => C_AMBER,
+                    "queued" => C_VIOLET,
+                    _ => C_MUTED,
+                };
+                let prompt = if s.state == "reading" && s.prompt_read.is_some() {
+                    format!(
+                        "{}/{}",
+                        fmt_opt_i64(s.prompt_read),
+                        fmt_opt_i64(s.prompt_tokens)
+                    )
+                } else {
+                    fmt_opt_i64(s.prompt_tokens)
+                };
+                let prefix = if idx == state.detail_slot_selected { "▸ " } else { "  " };
+                let row = Row::new(vec![
+                    Cell::from(format!("{prefix}S{}", fmt_opt_i64(s.slot))),
+                    Cell::from(fmt_opt_i64(s.group)),
+                    Cell::from(fmt_opt_i64(s.replica)),
+                    Cell::from(s.state.clone()).style(Style::default().fg(st_color)),
+                    Cell::from(if s.request_id.is_empty() {
+                        "--".to_string()
+                    } else {
+                        truncate_chars(&s.request_id, 18)
+                    }),
+                    Cell::from(prompt),
+                    Cell::from(fmt_opt_i64(s.generated)),
+                    Cell::from(fmt_opt_i64(s.held_tokens)),
+                    Cell::from(fmt_opt_f64(s.tok_s, 1)),
+                    Cell::from(
+                        s.elapsed_s
+                            .map(|e| format!("{e:.1}s"))
+                            .unwrap_or_else(|| "--".to_string()),
+                    ),
+                ]);
+                if idx == state.detail_slot_selected {
+                    row.style(Style::default().bg(C_TRACK))
+                } else {
+                    row
+                }
+            })
+            .collect()
+    };
+
+    let slot_table = Table::new(
+        slot_rows,
+        [
+            Constraint::Length(7),
+            Constraint::Length(5),
+            Constraint::Length(5),
+            Constraint::Length(12),
+            Constraint::Min(16),
+            Constraint::Length(11),
+            Constraint::Length(8),
+            Constraint::Length(8),
+            Constraint::Length(8),
+            Constraint::Length(8),
+        ],
+    )
+    .header(slot_header)
+    .block(
+        Block::default()
+            .title(Span::styled(
+                format!(" Active Request Slots ({}) ", v.slots.len()),
+                Style::default().fg(C_ACCENT).add_modifier(Modifier::BOLD),
+            ))
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(C_BORDER)),
+    );
+    f.render_widget(slot_table, rows[1]);
+
+    let rec_header = Row::new(vec![
+        "REQUEST ID", "FINISH", "PROMPT", "REUSED", "OUTPUT", "TOK/S", "PREFILL", "DURATION", "TIME",
+    ])
+    .style(Style::default().fg(C_MUTED).add_modifier(Modifier::BOLD));
+    let max_rec = rows[2].height.saturating_sub(3) as usize;
+    let rec_rows: Vec<Row> = if v.recent.is_empty() {
+        vec![Row::new(vec!["no recent requests yet", "", "", "", "", "", "", "", ""])
+            .style(Style::default().fg(C_MUTED))]
+    } else {
+        v.recent
+            .iter()
+            .take(max_rec.max(1))
+            .map(|r| {
+                let st_color = match r.finish.as_str() {
+                    "stop" | "length" | "tool_calls" | "Done" => C_ACCENT,
+                    "error" | "Error" => C_RED,
+                    _ => C_AMBER,
+                };
+                Row::new(vec![
+                    Cell::from(if r.id.is_empty() {
+                        "--".to_string()
+                    } else {
+                        truncate_chars(&r.id, 18)
+                    }),
+                    Cell::from(truncate_chars(&r.finish, 12)).style(Style::default().fg(st_color)),
+                    Cell::from(fmt_opt_i64(r.prompt_tokens)),
+                    Cell::from(fmt_opt_i64(r.reused)),
+                    Cell::from(fmt_opt_i64(r.output_tokens)),
+                    Cell::from(fmt_opt_f64(r.tok_s, 1)),
+                    Cell::from(fmt_opt_f64(r.prefill_tok_s, 1)),
+                    Cell::from(
+                        r.duration_s
+                            .map(|d| format!("{d:.2}s"))
+                            .unwrap_or_else(|| "--".to_string()),
+                    ),
+                    Cell::from(if r.time_label.is_empty() {
+                        "--".to_string()
+                    } else {
+                        r.time_label.clone()
+                    }),
+                ])
+            })
+            .collect()
+    };
+    let rec_table = Table::new(
+        rec_rows,
+        [
+            Constraint::Min(14),
+            Constraint::Length(12),
+            Constraint::Length(8),
+            Constraint::Length(8),
+            Constraint::Length(8),
+            Constraint::Length(8),
+            Constraint::Length(9),
+            Constraint::Length(9),
+            Constraint::Length(10),
+        ],
+    )
+    .header(rec_header)
+    .block(
+        Block::default()
+            .title(Span::styled(
+                format!(" Recent Completed Requests ({}) ", v.recent.len()),
+                Style::default().fg(C_CYAN).add_modifier(Modifier::BOLD),
+            ))
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(C_BORDER)),
+    );
+    f.render_widget(rec_table, rows[2]);
+}
+
+// ---------------------------------------------------------------------------
+// Tab 4: Hardware (dedicated GPU devices, VRAM breakdown, PCIe, MoE, RAM)
+// ---------------------------------------------------------------------------
+
+fn render_hardware_tab(f: &mut Frame, area: Rect, state: &MonitorState) {
+    let v = &state.view;
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(8),      // VRAM / MoE / RAM / Duty gauges
+            Constraint::Percentage(48), // Full-width GPU devices table
+            Constraint::Min(6),         // Topology, PCIe & Memory breakdown
+        ])
+        .split(area);
+
+    render_gauges_card(f, rows[0], state);
+
+    let dev_header = Row::new(vec![
+        "GPU", "NAME", "ROLE", "UTIL", "VRAM USED/TOTAL", "TEMP", "POWER", "PCIE LINK", "MAX LINK",
+    ])
+    .style(Style::default().fg(C_MUTED).add_modifier(Modifier::BOLD));
+    let dev_rows: Vec<Row> = if v.devices.is_empty() {
+        vec![Row::new(vec!["no GPU devices reported", "", "", "", "", "", "", "", ""])
+            .style(Style::default().fg(C_MUTED))]
+    } else {
+        v.devices
+            .iter()
+            .map(|d| {
+                let vram = match (d.mem_used_bytes, d.mem_total_bytes) {
+                    (Some(u), Some(t)) if t > 0.0 => {
+                        format!("{:.2} / {:.2} GiB ({:.0}%)", u / GIB, t / GIB, u / t * 100.0)
+                    }
+                    _ => "--".to_string(),
+                };
+                let pwr = match (d.power_w, d.power_limit_w) {
+                    (Some(p), Some(l)) => format!("{p:.0} / {l:.0} W"),
+                    (Some(p), None) => format!("{p:.0} W"),
+                    _ => "--".to_string(),
+                };
+                let max_link = match (d.pcie_gen_max, d.pcie_width_max) {
+                    (Some(g), Some(w)) => format!("Gen{g} x{w}"),
+                    (None, Some(w)) => format!("x{w}"),
+                    (Some(g), None) => format!("Gen{g}"),
+                    _ => "--".to_string(),
+                };
+                let temp_color = match d.temp_c {
+                    Some(t) if t >= 85.0 => C_RED,
+                    Some(t) if t >= 75.0 => C_AMBER,
+                    Some(_) => C_ACCENT,
+                    None => C_MUTED,
+                };
+                Row::new(vec![
+                    Cell::from(format!("#{}", fmt_opt_i64(d.index))),
+                    Cell::from(truncate_chars(short_gpu_name(&d.name), 22)),
+                    Cell::from(if d.role.is_empty() {
+                        "main".to_string()
+                    } else {
+                        d.role.clone()
+                    }),
+                    Cell::from(d.util.map(|u| format!("{u:.0}%")).unwrap_or_else(|| "--".to_string())),
+                    Cell::from(vram),
+                    Cell::from(d.temp_c.map(|t| format!("{t:.0}C")).unwrap_or_else(|| "--".to_string()))
+                        .style(Style::default().fg(temp_color)),
+                    Cell::from(pwr),
+                    Cell::from(format_pcie_link(d)),
+                    Cell::from(max_link),
+                ])
+            })
+            .collect()
+    };
+    let dev_table = Table::new(
+        dev_rows,
+        [
+            Constraint::Length(4),
+            Constraint::Min(16),
+            Constraint::Length(8),
+            Constraint::Length(6),
+            Constraint::Length(22),
+            Constraint::Length(6),
+            Constraint::Length(12),
+            Constraint::Length(12),
+            Constraint::Length(10),
+        ],
+    )
+    .header(dev_header)
+    .block(
+        Block::default()
+            .title(Span::styled(
+                format!(" GPU Devices & PCIe Links ({}) ", v.devices.len()),
+                Style::default().fg(C_ACCENT).add_modifier(Modifier::BOLD),
+            ))
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(C_BORDER)),
+    );
+    f.render_widget(dev_table, rows[1]);
+
+    // Bottom split: VRAM Breakdown + MoE Expert Residency & CPU/RAM
+    let bcols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .split(rows[2]);
+
+    let free_vram = match (v.vram_used_mib, v.vram_budget_mib) {
+        (Some(u), Some(b)) => format!("{:.0} MiB", (b - u).max(0.0)),
+        _ => "--".to_string(),
+    };
+    let vram_lines = vec![
+        Line::from(vec![
+            Span::styled("Primary GPU:  ", Style::default().fg(C_MUTED)),
+            Span::styled(
+                v.gpu_name.as_deref().unwrap_or("--"),
+                Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("Architecture: ", Style::default().fg(C_MUTED)),
+            Span::styled(v.gpu_arch.as_deref().unwrap_or("--"), Style::default().fg(C_CYAN)),
+            Span::styled("   Topology: ", Style::default().fg(C_MUTED)),
+            Span::styled(v.topology_mode.as_deref().unwrap_or("single-gpu"), Style::default().fg(Color::White)),
+        ]),
+        Line::from(vec![
+            Span::styled("VRAM Budget:  ", Style::default().fg(C_MUTED)),
+            Span::styled(
+                v.vram_budget_mib.map(|b| format!("{b:.0} MiB")).unwrap_or_else(|| "--".to_string()),
+                Style::default().fg(Color::White),
+            ),
+            Span::styled("   Free: ", Style::default().fg(C_MUTED)),
+            Span::styled(free_vram, Style::default().fg(C_ACCENT)),
+        ]),
+        Line::from(vec![
+            Span::styled("VRAM Reserve: ", Style::default().fg(C_MUTED)),
+            Span::styled(
+                v.vram_reserve_mib.map(|r| format!("{r:.0} MiB")).unwrap_or_else(|| "--".to_string()),
+                Style::default().fg(C_AMBER),
+            ),
+        ]),
+    ];
+    f.render_widget(
+        Paragraph::new(vram_lines).block(
+            Block::default()
+                .title(Span::styled(
+                    " VRAM Breakdown & Topology ",
+                    Style::default().fg(C_CYAN).add_modifier(Modifier::BOLD),
+                ))
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(C_BORDER)),
+        ),
+        bcols[0],
+    );
+
+    let (offload_text, offload_color) = match (v.experts_on_gpu, v.experts_total) {
+        (Some(on), Some(tot)) if tot > 0 && on >= tot => {
+            (format!("No ({on}/{tot} on GPU)"), C_ACCENT)
+        }
+        (Some(on), Some(tot)) if tot > 0 => {
+            (format!("Yes ({} on CPU, {on}/{tot} GPU)", tot.saturating_sub(on)), C_AMBER)
+        }
+        _ => ("--".to_string(), C_MUTED),
+    };
+    let free_ram = match (v.ram_used_gib, v.ram_total_gib) {
+        (Some(u), Some(t)) => format!("{:.1} GiB", (t - u).max(0.0)),
+        _ => "--".to_string(),
+    };
+    let moe_lines = vec![
+        Line::from(vec![
+            Span::styled("Expert Cache: ", Style::default().fg(C_MUTED)),
+            Span::styled(
+                v.expert_cache_mib
+                    .map(|m| format!("{m:.0} MiB ({:.2} GiB)", m / 1024.0))
+                    .unwrap_or_else(|| "--".to_string()),
+                Style::default().fg(Color::White),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("CPU Offload:  ", Style::default().fg(C_MUTED)),
+            Span::styled(offload_text, Style::default().fg(offload_color).add_modifier(Modifier::BOLD)),
+        ]),
+        Line::from(vec![
+            Span::styled("Host RAM:     ", Style::default().fg(C_MUTED)),
+            Span::styled(
+                match (v.ram_used_gib, v.ram_total_gib) {
+                    (Some(u), Some(t)) => format!("{u:.1} / {t:.1} GiB"),
+                    _ => "--".to_string(),
+                },
+                Style::default().fg(C_VIOLET),
+            ),
+            Span::styled("   Free: ", Style::default().fg(C_MUTED)),
+            Span::styled(free_ram, Style::default().fg(C_ACCENT)),
+        ]),
+        Line::from(vec![
+            Span::styled("Duty Limit:   ", Style::default().fg(C_MUTED)),
+            Span::styled(
+                v.gpu_usage_limit.map(|l| format!("{l}%")).unwrap_or_else(|| "100%".to_string()),
+                Style::default().fg(C_AMBER),
+            ),
+        ]),
+    ];
+    f.render_widget(
+        Paragraph::new(moe_lines).block(
+            Block::default()
+                .title(Span::styled(
+                    " MoE Residency & Host Memory ",
+                    Style::default().fg(C_VIOLET).add_modifier(Modifier::BOLD),
+                ))
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(C_BORDER)),
+        ),
+        bcols[1],
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Tab 5: Tuning (DSpark window/conf, duty limit, context, LoRA, preset flags)
+// ---------------------------------------------------------------------------
+
+fn render_tuning_tab(f: &mut Frame, area: Rect, state: &MonitorState) {
+    let v = &state.view;
+    let ds = &v.dspark;
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(8), // DSpark + GPU/Context cards
+            Constraint::Length(6), // LoRA & Runtime summary
+            Constraint::Min(6),    // Active preset flags & config
+        ])
+        .split(area);
+
+    let top_cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(52), Constraint::Percentage(48)])
+        .split(rows[0]);
+
+    let ds_status = ds
+        .status
+        .as_deref()
+        .or(state.loading.dspark_status.as_deref())
+        .unwrap_or(match ds.enabled {
+            Some(true) => "on",
+            Some(false) => "off",
+            None => "unavailable",
+        });
+    let ds_lines = vec![
+        Line::from(vec![
+            Span::styled("Status:       ", Style::default().fg(C_MUTED)),
+            Span::styled(
+                ds_status.to_uppercase(),
+                Style::default()
+                    .fg(if matches!(ds_status, "on" | "active" | "enabled" | "dspark") {
+                        C_ACCENT
+                    } else {
+                        C_MUTED
+                    })
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("Draft Model:  ", Style::default().fg(C_MUTED)),
+            Span::styled(
+                ds.draft_model.as_deref().unwrap_or("--"),
+                Style::default().fg(Color::White),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("Draft Window: ", Style::default().fg(C_MUTED)),
+            Span::styled(
+                ds.draft_window.map(|w| w.to_string()).unwrap_or_else(|| "--".to_string()),
+                Style::default().fg(C_CYAN).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("   Conf Threshold: ", Style::default().fg(C_MUTED)),
+            Span::styled(
+                ds.draft_conf.map(|c| format!("{c:.2}")).unwrap_or_else(|| "--".to_string()),
+                Style::default().fg(C_AMBER).add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("Acceptance:   ", Style::default().fg(C_MUTED)),
+            Span::styled(
+                ds.acceptance_pct.map(|p| format!("{p:.1}%")).unwrap_or_else(|| "--".to_string()),
+                Style::default().fg(C_ACCENT),
+            ),
+            Span::styled("   tok/step: ", Style::default().fg(C_MUTED)),
+            Span::styled(fmt_opt_f64(ds.tok_per_step, 2), Style::default().fg(Color::White)),
+        ]),
+        Line::from(vec![
+            Span::styled("Drafted:      ", Style::default().fg(C_MUTED)),
+            Span::styled(
+                format!(
+                    "{} / {}  ({} steps)",
+                    fmt_opt_u64(ds.accepted),
+                    fmt_opt_u64(ds.drafted),
+                    fmt_opt_u64(ds.steps)
+                ),
+                Style::default().fg(Color::White),
+            ),
+        ]),
+    ];
+    f.render_widget(
+        Paragraph::new(ds_lines).block(
+            Block::default()
+                .title(Span::styled(
+                    " DSpark Speculative Tuning ",
+                    Style::default().fg(C_ACCENT).add_modifier(Modifier::BOLD),
+                ))
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(C_BORDER)),
+        ),
+        top_cols[0],
+    );
+
+    let ctx_str = v
+        .context_limit
+        .or(state.loading.ctx_hint)
+        .map(|c| format!("{c} ({})", format_ctx(c)))
+        .unwrap_or_else(|| "--".to_string());
+    let limit_lines = vec![
+        Line::from(vec![
+            Span::styled("GPU Duty Limit: ", Style::default().fg(C_MUTED)),
+            Span::styled(
+                v.gpu_usage_limit.map(|l| format!("{l}%")).unwrap_or_else(|| "100% (uncapped)".to_string()),
+                Style::default().fg(C_AMBER).add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("Context Limit:  ", Style::default().fg(C_MUTED)),
+            Span::styled(ctx_str, Style::default().fg(Color::White)),
+        ]),
+        Line::from(vec![
+            Span::styled("VRAM Reserve:   ", Style::default().fg(C_MUTED)),
+            Span::styled(
+                v.vram_reserve_mib.map(|r| format!("{r:.0} MiB")).unwrap_or_else(|| "--".to_string()),
+                Style::default().fg(C_CYAN),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("Quantization:   ", Style::default().fg(C_MUTED)),
+            Span::styled(
+                v.quant.as_deref().or(state.loading.quant_hint.as_deref()).unwrap_or("--"),
+                Style::default().fg(Color::White),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("Vision Mode:    ", Style::default().fg(C_MUTED)),
+            Span::styled(
+                match v.vision.or(state.loading.vision_detected) {
+                    Some(true) => "ON",
+                    Some(false) => "OFF",
+                    None => "--",
+                },
+                Style::default().fg(C_CYAN),
+            ),
+        ]),
+    ];
+    f.render_widget(
+        Paragraph::new(limit_lines).block(
+            Block::default()
+                .title(Span::styled(
+                    " Runtime Limits & Context ",
+                    Style::default().fg(C_CYAN).add_modifier(Modifier::BOLD),
+                ))
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(C_BORDER)),
+        ),
+        top_cols[1],
+    );
+
+    let lora_text = if v.loras.is_empty() {
+        "none attached".to_string()
+    } else {
+        v.loras.join(", ")
+    };
+    let lora_lines = vec![
+        Line::from(vec![
+            Span::styled("Active Preset: ", Style::default().fg(C_MUTED)),
+            Span::styled(
+                state.preset_name.as_deref().unwrap_or("(external server)"),
+                Style::default().fg(C_VIOLET).add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("LoRA Adapters: ", Style::default().fg(C_MUTED)),
+            Span::styled(
+                lora_text,
+                Style::default().fg(if v.loras.is_empty() { C_MUTED } else { C_VIOLET }),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("Model ID:      ", Style::default().fg(C_MUTED)),
+            Span::styled(
+                v.model_id.as_deref().or(state.loading.model_hint.as_deref()).unwrap_or("--"),
+                Style::default().fg(Color::White),
+            ),
+        ]),
+    ];
+    f.render_widget(
+        Paragraph::new(lora_lines).block(
+            Block::default()
+                .title(Span::styled(
+                    " Preset & LoRA Adapters ",
+                    Style::default().fg(C_VIOLET).add_modifier(Modifier::BOLD),
+                ))
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(C_BORDER)),
+        ),
+        rows[1],
+    );
+
+    let flag_header = Row::new(vec!["SETTING / FLAG", "VALUE"])
+        .style(Style::default().fg(C_MUTED).add_modifier(Modifier::BOLD));
+    let flag_rows: Vec<Row> = if v.tuning_flags.is_empty() {
+        vec![Row::new(vec![
+            "No live preset/engine flags reported by telemetry",
+            "Edit preset in launcher to customize",
+        ])
+        .style(Style::default().fg(C_MUTED))]
+    } else {
+        v.tuning_flags
+            .iter()
+            .map(|(k, val)| {
+                Row::new(vec![
+                    Cell::from(k.as_str()).style(Style::default().fg(C_CYAN)),
+                    Cell::from(val.as_str()).style(Style::default().fg(Color::White)),
+                ])
+            })
+            .collect()
+    };
+    let flag_table = Table::new(flag_rows, [Constraint::Length(34), Constraint::Min(20)])
+        .header(flag_header)
+        .block(
+            Block::default()
+                .title(Span::styled(
+                    format!(" Live Engine & Preset Flags ({}) ", v.tuning_flags.len()),
+                    Style::default().fg(C_ACCENT).add_modifier(Modifier::BOLD),
+                ))
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(C_BORDER)),
+        );
+    f.render_widget(flag_table, rows[2]);
+}
+
+// ---------------------------------------------------------------------------
+// Tab 6: Logs & Activity
 // ---------------------------------------------------------------------------
 
 fn render_logs_tab(f: &mut Frame, area: Rect, state: &MonitorState) {
@@ -2330,7 +3086,7 @@ fn render_log_pane(f: &mut Frame, area: Rect, state: &MonitorState, title: &str,
 }
 
 // ---------------------------------------------------------------------------
-// Tab 4: Mobile QR Pairing (reuses crate::qr::build_payload)
+// Tab 7: Mobile QR Pairing (reuses crate::qr::build_payload)
 // ---------------------------------------------------------------------------
 
 fn render_qr_tab(f: &mut Frame, area: Rect, state: &MonitorState) {
@@ -2748,6 +3504,10 @@ pub fn extract_telemetry_view(
         .and_then(|o| o.get("vram_budget_mib"))
         .and_then(Value::as_f64)
         .or(loading.vram_budget_mib);
+    v.vram_reserve_mib = gpu
+        .and_then(|o| o.get("vram_reserve_mib"))
+        .and_then(Value::as_f64)
+        .or_else(|| engine.and_then(|o| o.get("vram_reserve_mib")).and_then(Value::as_f64));
     v.gpu_util_pct = gpu
         .and_then(|o| o.get("util").or_else(|| o.get("utilization")))
         .and_then(Value::as_f64);
@@ -3058,6 +3818,38 @@ pub fn extract_telemetry_view(
     kvs.sort_by(|a, b| a.0.cmp(&b.0));
     v.kv_pairs = kvs;
 
+    // Extract tuning/preset flags if reported by telemetry (`config`, `flags`, `preset`, or core runtime keys).
+    for container_key in ["config", "flags", "preset", "settings"] {
+        if let Some(obj) = data.get(container_key).and_then(Value::as_object) {
+            for (k, val) in obj.iter().take(32) {
+                v.tuning_flags.push((k.clone(), format_scalar(val)));
+            }
+        }
+    }
+    if v.tuning_flags.is_empty() {
+        if let Some(c) = v.context_limit {
+            v.tuning_flags.push(("--ctx".to_string(), c.to_string()));
+        }
+        if let Some(l) = v.gpu_usage_limit {
+            v.tuning_flags.push(("--gpu-usage-limit".to_string(), format!("{l}%")));
+        }
+        if let Some(r) = v.vram_reserve_mib {
+            v.tuning_flags.push(("--vram-reserve-mib".to_string(), format!("{r:.0}")));
+        }
+        if let Some(w) = v.dspark.draft_window {
+            v.tuning_flags.push(("--draft-window".to_string(), w.to_string()));
+        }
+        if let Some(c) = v.dspark.draft_conf {
+            v.tuning_flags.push(("--draft-conf".to_string(), format!("{c:.2}")));
+        }
+        if let Some(ref dm) = v.dspark.draft_model {
+            v.tuning_flags.push(("--draft".to_string(), dm.clone()));
+        }
+        for lora in &v.loras {
+            v.tuning_flags.push(("--lora".to_string(), lora.clone()));
+        }
+    }
+
     v
 }
 
@@ -3078,6 +3870,21 @@ fn extract_dspark_stats(data: &Value, loading: &LoadingProgress) -> DSparkStats 
             .or_else(|| o.get("mode"))
             .and_then(Value::as_str)
             .map(sanitize_terminal_line);
+        stats.draft_model = o
+            .get("draft_model")
+            .or_else(|| o.get("model"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(sanitize_terminal_line);
+        stats.draft_window = o
+            .get("draft_window")
+            .or_else(|| o.get("window"))
+            .and_then(Value::as_u64);
+        stats.draft_conf = o
+            .get("draft_conf")
+            .or_else(|| o.get("conf"))
+            .or_else(|| o.get("confidence"))
+            .and_then(Value::as_f64);
         stats.draft_per_step = o
             .get("draft_per_step")
             .or_else(|| o.get("drafts_per_step"))
@@ -3837,8 +4644,8 @@ mod tests {
         handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
         assert!(!state.log_auto_scroll);
 
-        // Switch to QR tab via '4'
-        handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('4'), KeyModifiers::NONE));
+        // Switch to QR tab via '7'
+        handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('7'), KeyModifiers::NONE));
         assert_eq!(state.tab, MonitorTab::Qr);
         terminal.draw(|f| render_monitor_frame(f, &state)).unwrap();
         let qr_text = buffer_text(&terminal);
@@ -3874,17 +4681,82 @@ mod tests {
     #[test]
     fn attached_mode_exits_immediately_and_tabs_cycle() {
         let mut state = make_state(false);
-        assert_eq!(
-            handle_key_event(&mut state, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
-            QuitAction::None
-        );
-        assert_eq!(state.tab, MonitorTab::Detail);
+        assert_eq!(MonitorTab::ALL.len(), 7);
+        let expected = [
+            MonitorTab::Overview,
+            MonitorTab::Detail,
+            MonitorTab::Slots,
+            MonitorTab::Hardware,
+            MonitorTab::Tuning,
+            MonitorTab::Logs,
+            MonitorTab::Qr,
+        ];
+        for (i, tab) in expected.iter().enumerate() {
+            let key = char::from_digit((i + 1) as u32, 10).unwrap();
+            handle_key_event(&mut state, KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE));
+            assert_eq!(state.tab, *tab);
+        }
+        handle_key_event(&mut state, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(state.tab, MonitorTab::Overview);
         handle_key_event(&mut state, KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+        assert_eq!(state.tab, MonitorTab::Qr);
+        handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
         assert_eq!(state.tab, MonitorTab::Overview);
         assert_eq!(
             handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE)),
             QuitAction::DetachAndExit
         );
+    }
+
+    #[test]
+    fn renders_slots_hardware_and_tuning_tabs() {
+        let mut state = make_state(false);
+        let mut tel = sample_telemetry();
+        tel["dspark"]["draft_window"] = json!(7);
+        tel["dspark"]["draft_conf"] = json!(0.5);
+        tel["gpu"]["vram_reserve_mib"] = json!(1792);
+        state.apply_telemetry(tel);
+
+        let backend = TestBackend::new(110, 34);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
+        assert_eq!(state.tab, MonitorTab::Slots);
+        terminal.draw(|f| render_monitor_frame(f, &state)).unwrap();
+        let slots_text = buffer_text(&terminal);
+        assert!(slots_text.contains("Active Request Slots"));
+        assert!(slots_text.contains("abcd1234ef56"));
+        assert!(slots_text.contains("Recent Completed Requests"));
+
+        handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('4'), KeyModifiers::NONE));
+        assert_eq!(state.tab, MonitorTab::Hardware);
+        terminal.draw(|f| render_monitor_frame(f, &state)).unwrap();
+        let hw_text = buffer_text(&terminal);
+        assert!(hw_text.contains("GPU Devices & PCIe Links"));
+        assert!(hw_text.contains("VRAM Breakdown & Topology"));
+        assert!(hw_text.contains("MoE Residency & Host Memory"));
+        assert!(hw_text.contains("4320/4320 on GPU"));
+
+        handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('5'), KeyModifiers::NONE));
+        assert_eq!(state.tab, MonitorTab::Tuning);
+        terminal.draw(|f| render_monitor_frame(f, &state)).unwrap();
+        let tune_text = buffer_text(&terminal);
+        assert!(tune_text.contains("DSpark Speculative Tuning"));
+        assert!(tune_text.contains("Draft Window: 7"));
+        assert!(tune_text.contains("0.50"));
+        assert!(tune_text.contains("1792 MiB"));
+        assert!(tune_text.contains("coder-v1"));
+    }
+
+    #[test]
+    fn sparkline_padding_prevents_full_height_block_on_few_samples() {
+        let mut h = MonitorHistory::default();
+        h.push_decode(148.5);
+        let (data, max_val) = MonitorHistory::spark_data_padded(&h.decode_tok_s, 10.0, 20);
+        assert_eq!(data.len(), 20);
+        assert_eq!(&data[..19], &[0; 19]);
+        assert_eq!(data[19], 1485);
+        assert!(max_val > data[19]);
     }
 
     #[test]

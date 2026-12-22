@@ -1262,6 +1262,8 @@ struct DevDspark {
     std::vector<DevDsparkLayer> layers;
     std::vector<__half*> k_cache;
     std::vector<__half*> v_cache;
+    int kv_cap = 0;
+    int kv_dim = 0;
     // Scratch for DSpark context update & block drafting
     float* d_target_taps = nullptr;  // [tap_cap, n_taps * N]
     float* d_x = nullptr;            // [block_size, N]
@@ -1565,6 +1567,9 @@ struct Mc5Runner::HipState {
     std::vector<DevLoraPair> lora_output;
     std::vector<__half*> k_cache;
     std::vector<__half*> v_cache;
+    int kv_cap = 0;
+    int kv_dim = 0;
+    int kv_max_ctx = 0;
     // Single-token scratch buffers on GPU
     float* d_x = nullptr;
     float* d_xn = nullptr;
@@ -1651,6 +1656,80 @@ struct Mc5Runner::HipState {
     std::unique_ptr<CpuWorkerPool> pool;
     std::vector<void*> owned_allocs;
     size_t bytes_allocated = 0;
+
+    static constexpr int kKvGrowChunk = 16384;
+
+    static bool grow_kv_buffers(std::vector<__half*>& k_buf, std::vector<__half*>& v_buf,
+                                int& cur_cap, int dim, int max_ctx, int needed_len,
+                                size_t& bytes_allocated, hipStream_t stream,
+                                bool& grew, std::string& err) {
+        grew = false;
+        if (needed_len <= cur_cap) return true;
+        if (needed_len > max_ctx) {
+            err = "KV cache request exceeds max_ctx";
+            return false;
+        }
+        int new_cap = ((needed_len + kKvGrowChunk - 1) / kKvGrowChunk) * kKvGrowChunk;
+        if (new_cap < cur_cap + kKvGrowChunk) new_cap = cur_cap + kKvGrowChunk;
+        new_cap = std::min(new_cap, max_ctx);
+        const size_t old_bytes = static_cast<size_t>(cur_cap) * static_cast<size_t>(dim) * sizeof(__half);
+        const size_t new_bytes = static_cast<size_t>(new_cap) * static_cast<size_t>(dim) * sizeof(__half);
+        const size_t n_layers = k_buf.size();
+        if (stream) (void)hipStreamSynchronize(stream);
+
+        std::vector<__half*> new_k(n_layers, nullptr);
+        std::vector<__half*> new_v(n_layers, nullptr);
+        auto cleanup_new = [&]() {
+            for (size_t l = 0; l < n_layers; ++l) {
+                if (new_k[l]) (void)hipFree(new_k[l]);
+                if (new_v[l]) (void)hipFree(new_v[l]);
+            }
+        };
+        for (size_t l = 0; l < n_layers; ++l) {
+            if (hipMalloc(&new_k[l], new_bytes) != hipSuccess ||
+                hipMalloc(&new_v[l], new_bytes) != hipSuccess) {
+                cleanup_new();
+                err = "hipMalloc failed growing KV cache to " + std::to_string(new_cap) + " tokens";
+                return false;
+            }
+            if (old_bytes > 0) {
+                if (hipMemcpy(new_k[l], k_buf[l], old_bytes, hipMemcpyDeviceToDevice) != hipSuccess ||
+                    hipMemcpy(new_v[l], v_buf[l], old_bytes, hipMemcpyDeviceToDevice) != hipSuccess) {
+                    cleanup_new();
+                    err = "hipMemcpy failed growing KV cache";
+                    return false;
+                }
+            }
+            if (new_bytes > old_bytes) {
+                (void)hipMemset(reinterpret_cast<uint8_t*>(new_k[l]) + old_bytes, 0, new_bytes - old_bytes);
+                (void)hipMemset(reinterpret_cast<uint8_t*>(new_v[l]) + old_bytes, 0, new_bytes - old_bytes);
+            }
+        }
+        for (size_t l = 0; l < n_layers; ++l) {
+            if (k_buf[l]) (void)hipFree(k_buf[l]);
+            if (v_buf[l]) (void)hipFree(v_buf[l]);
+            k_buf[l] = new_k[l];
+            v_buf[l] = new_v[l];
+        }
+        const size_t total_old = n_layers * 2u * old_bytes;
+        const size_t total_new = n_layers * 2u * new_bytes;
+        if (bytes_allocated >= total_old) bytes_allocated -= total_old;
+        else bytes_allocated = 0;
+        bytes_allocated += total_new;
+        cur_cap = new_cap;
+        grew = true;
+        return true;
+    }
+
+    bool ensure_kv_cap(int needed_pos, bool& grew, std::string& err) {
+        return grow_kv_buffers(k_cache, v_cache, kv_cap, kv_dim, kv_max_ctx, needed_pos, bytes_allocated, stream, grew, err);
+    }
+
+    bool ensure_dspark_kv_cap(int needed_pos, bool& grew, std::string& err) {
+        grew = false;
+        if (!dspark.active) return true;
+        return grow_kv_buffers(dspark.k_cache, dspark.v_cache, dspark.kv_cap, dspark.kv_dim, kv_max_ctx, needed_pos, bytes_allocated, stream, grew, err);
+    }
 
     void* alloc(size_t bytes, std::string& err) {
         if (bytes == 0) return nullptr;
@@ -1748,6 +1827,10 @@ struct Mc5Runner::HipState {
         if (dspark.h_tok_pinned) (void)hipHostFree(dspark.h_tok_pinned);
         lt.destroy();
         if (hipblas) (void)hipblasDestroy(hipblas);
+        for (__half* p : k_cache) if (p) (void)hipFree(p);
+        for (__half* p : v_cache) if (p) (void)hipFree(p);
+        for (__half* p : dspark.k_cache) if (p) (void)hipFree(p);
+        for (__half* p : dspark.v_cache) if (p) (void)hipFree(p);
         for (void* p : owned_allocs) (void)hipFree(p);
         if (stream) (void)hipStreamDestroy(stream);
     }
@@ -1821,11 +1904,8 @@ bool Mc5Runner::init(const Mc5Model& model, const RunnerOptions& opts, std::stri
         auto ds = std::make_unique<Mc5DsparkModel>();
         if (!ds->load(opts.draft_path, model.cfg, err, model.is_mmapped)) return false;
         dspark_ = std::move(ds);
-        ModelConfig ds_kv_cfg = model.cfg;
-        ds_kv_cfg.n_layers = dspark_->cfg.n_layers;
-        ds_kv_cfg.n_head_kv = dspark_->cfg.n_head_kv;
-        ds_kv_cfg.head_dim = dspark_->cfg.head_dim;
-        dspark_cpu_kv_.init(ds_kv_cfg, opts.max_ctx);
+    }
+    if (dspark_) {
         stats_.has_drafter = true;
         stats_.draft_window = opts.draft_window > 0 ? std::min(opts.draft_window, dspark_->cfg.block_size)
                                                     : dspark_->cfg.block_size;
@@ -1836,7 +1916,6 @@ bool Mc5Runner::init(const Mc5Model& model, const RunnerOptions& opts, std::stri
     const int moe_layers = std::max(0, cfg.n_layers - cfg.n_dense_layers);
     stats_.experts_total = moe_layers * cfg.n_expert;
 
-    cpu_kv_.init(cfg, opts.max_ctx);
     limiter_.set_limit_percent(stats_.gpu_usage_limit);
 
     const uint64_t footprint_mib = (model.total_tensor_bytes + (1024 * 1024 - 1)) / (1024 * 1024);
@@ -1890,14 +1969,20 @@ bool Mc5Runner::init(const Mc5Model& model, const RunnerOptions& opts, std::stri
             if (!hip_->d_rope_inv_freq) return false;
             HIP_CHECK(hipMemcpy(hip_->d_rope_inv_freq, h_inv_freq.data(), half_rot * sizeof(float), hipMemcpyHostToDevice));
 
-            // Allocate FP16 KV caches
-            const size_t kv_bytes = static_cast<size_t>(opts.max_ctx) * cfg.n_head_kv * cfg.head_dim * sizeof(__half);
+            // Allocate FP16 KV caches lazily (start at min(max_ctx, 16384), grow on demand in 16384-token chunks)
+            hip_->kv_max_ctx = opts.max_ctx;
+            hip_->kv_dim = cfg.n_head_kv * cfg.head_dim;
+            hip_->kv_cap = std::min(opts.max_ctx, HipState::kKvGrowChunk);
+            const size_t kv_bytes = static_cast<size_t>(hip_->kv_cap) * static_cast<size_t>(hip_->kv_dim) * sizeof(__half);
             hip_->k_cache.resize(cfg.n_layers, nullptr);
             hip_->v_cache.resize(cfg.n_layers, nullptr);
             for (int l = 0; l < cfg.n_layers; ++l) {
-                hip_->k_cache[l] = reinterpret_cast<__half*>(hip_->alloc(kv_bytes, err));
-                hip_->v_cache[l] = reinterpret_cast<__half*>(hip_->alloc(kv_bytes, err));
-                if (!hip_->k_cache[l] || !hip_->v_cache[l]) return false;
+                if (hipMalloc(&hip_->k_cache[l], kv_bytes) != hipSuccess ||
+                    hipMalloc(&hip_->v_cache[l], kv_bytes) != hipSuccess) {
+                    err = "hipMalloc failed allocating initial KV cache (" + std::to_string(hip_->kv_cap) + " tokens)";
+                    return false;
+                }
+                hip_->bytes_allocated += kv_bytes * 2u;
                 HIP_CHECK(hipMemset(hip_->k_cache[l], 0, kv_bytes));
                 HIP_CHECK(hipMemset(hip_->v_cache[l], 0, kv_bytes));
             }
@@ -2145,14 +2230,19 @@ bool Mc5Runner::init(const Mc5Model& model, const RunnerOptions& opts, std::stri
                 if (!ds.d_rope_inv_freq) return false;
                 HIP_CHECK(hipMemcpy(ds.d_rope_inv_freq, ds_inv_freq.data(), ds_half_rot * sizeof(float), hipMemcpyHostToDevice));
 
-                const size_t ds_kv_bytes = static_cast<size_t>(opts.max_ctx) * dc.n_head_kv * dc.head_dim * sizeof(__half);
+                ds.kv_dim = dc.n_head_kv * dc.head_dim;
+                ds.kv_cap = std::min(opts.max_ctx, HipState::kKvGrowChunk);
+                const size_t ds_kv_bytes = static_cast<size_t>(ds.kv_cap) * static_cast<size_t>(ds.kv_dim) * sizeof(__half);
                 ds.k_cache.resize(dc.n_layers, nullptr);
                 ds.v_cache.resize(dc.n_layers, nullptr);
                 ds.layers.resize(dc.n_layers);
                 for (int l = 0; l < dc.n_layers; ++l) {
-                    ds.k_cache[l] = reinterpret_cast<__half*>(hip_->alloc(ds_kv_bytes, err));
-                    ds.v_cache[l] = reinterpret_cast<__half*>(hip_->alloc(ds_kv_bytes, err));
-                    if (!ds.k_cache[l] || !ds.v_cache[l]) return false;
+                    if (hipMalloc(&ds.k_cache[l], ds_kv_bytes) != hipSuccess ||
+                        hipMalloc(&ds.v_cache[l], ds_kv_bytes) != hipSuccess) {
+                        err = "hipMalloc failed allocating initial DSpark KV cache (" + std::to_string(ds.kv_cap) + " tokens)";
+                        return false;
+                    }
+                    hip_->bytes_allocated += ds_kv_bytes * 2u;
                     HIP_CHECK(hipMemset(ds.k_cache[l], 0, ds_kv_bytes));
                     HIP_CHECK(hipMemset(ds.v_cache[l], 0, ds_kv_bytes));
 
@@ -2337,6 +2427,14 @@ bool Mc5Runner::init(const Mc5Model& model, const RunnerOptions& opts, std::stri
 #endif
 
     // CPU fallback
+    cpu_kv_.init(cfg, opts.max_ctx);
+    if (dspark_) {
+        ModelConfig ds_kv_cfg = cfg;
+        ds_kv_cfg.n_layers = dspark_->cfg.n_layers;
+        ds_kv_cfg.n_head_kv = dspark_->cfg.n_head_kv;
+        ds_kv_cfg.head_dim = dspark_->cfg.head_dim;
+        dspark_cpu_kv_.init(ds_kv_cfg, opts.max_ctx);
+    }
     for (const auto& ad : loras_) {
         for (const auto& p : ad.pairs()) {
             if (p.rank > 0) ++stats_.lora_tensors_bound;
@@ -2355,8 +2453,26 @@ bool Mc5Runner::init(const Mc5Model& model, const RunnerOptions& opts, std::stri
 }
 
 void Mc5Runner::reset_kv() {
-    cpu_kv_.init(model_->cfg, opts_.max_ctx);
     cpu_last_taps_.clear();
+#ifdef MC5_ENABLE_HIP
+    if (hip_) {
+        const size_t kv_bytes = static_cast<size_t>(hip_->kv_cap) * static_cast<size_t>(hip_->kv_dim) * sizeof(__half);
+        for (int l = 0; l < model_->cfg.n_layers; ++l) {
+            (void)hipMemset(hip_->k_cache[l], 0, kv_bytes);
+            (void)hipMemset(hip_->v_cache[l], 0, kv_bytes);
+        }
+        if (hip_->dspark.active) {
+            const size_t ds_kv_bytes = static_cast<size_t>(hip_->dspark.kv_cap) * static_cast<size_t>(hip_->dspark.kv_dim) * sizeof(__half);
+            for (int l = 0; l < dspark_->cfg.n_layers; ++l) {
+                (void)hipMemset(hip_->dspark.k_cache[l], 0, ds_kv_bytes);
+                (void)hipMemset(hip_->dspark.v_cache[l], 0, ds_kv_bytes);
+            }
+            hip_->last_forward_ntok = 0;
+        }
+        return;
+    }
+#endif
+    cpu_kv_.init(model_->cfg, opts_.max_ctx);
     if (dspark_) {
         ModelConfig ds_kv_cfg = model_->cfg;
         ds_kv_cfg.n_layers = dspark_->cfg.n_layers;
@@ -2364,23 +2480,6 @@ void Mc5Runner::reset_kv() {
         ds_kv_cfg.head_dim = dspark_->cfg.head_dim;
         dspark_cpu_kv_.init(ds_kv_cfg, opts_.max_ctx);
     }
-#ifdef MC5_ENABLE_HIP
-    if (hip_) {
-        const size_t kv_bytes = static_cast<size_t>(opts_.max_ctx) * model_->cfg.n_head_kv * model_->cfg.head_dim * sizeof(__half);
-        for (int l = 0; l < model_->cfg.n_layers; ++l) {
-            (void)hipMemset(hip_->k_cache[l], 0, kv_bytes);
-            (void)hipMemset(hip_->v_cache[l], 0, kv_bytes);
-        }
-        if (hip_->dspark.active) {
-            const size_t ds_kv_bytes = static_cast<size_t>(opts_.max_ctx) * dspark_->cfg.n_head_kv * dspark_->cfg.head_dim * sizeof(__half);
-            for (int l = 0; l < dspark_->cfg.n_layers; ++l) {
-                (void)hipMemset(hip_->dspark.k_cache[l], 0, ds_kv_bytes);
-                (void)hipMemset(hip_->dspark.v_cache[l], 0, ds_kv_bytes);
-            }
-            hip_->last_forward_ntok = 0;
-        }
-    }
-#endif
 }
 
 bool Mc5Runner::forward_token(int32_t token_id, int pos, std::vector<float>& logits, std::string& err) {
@@ -2395,6 +2494,11 @@ bool Mc5Runner::forward_token(int32_t token_id, int pos, std::vector<float>& log
 
 #ifdef MC5_ENABLE_HIP
     if (hip_) {
+        bool kv_grew = false;
+        if (!hip_->ensure_kv_cap(pos + 1, kv_grew, err)) return false;
+        if (kv_grew) {
+            stats_.vram_used_mib = (hip_->bytes_allocated + (1024 * 1024 - 1)) / (1024 * 1024);
+        }
         const auto& cfg = model_->cfg;
         const int N = cfg.n_embd;
         const int H = cfg.n_head;
@@ -2718,6 +2822,13 @@ bool Mc5Runner::forward_batch_impl(
 
 #ifdef MC5_ENABLE_HIP
     if (hip_) {
+        bool kv_grew = false;
+        bool ds_grew = false;
+        if (!hip_->ensure_kv_cap(start_pos + n_tok, kv_grew, err)) return false;
+        if (hip_->dspark.active && !hip_->ensure_dspark_kv_cap(start_pos + n_tok, ds_grew, err)) return false;
+        if (kv_grew || ds_grew) {
+            stats_.vram_used_mib = (hip_->bytes_allocated + (1024 * 1024 - 1)) / (1024 * 1024);
+        }
         if (n_tok == 1 && !greedy_ids_out) {
             if (!forward_token(tokens[0], start_pos, *logits_out, err)) return false;
             if (!return_all_logits && hip_->dspark.active) {
@@ -3318,6 +3429,12 @@ bool Mc5Runner::dspark_update_from_last_forward(int n_accepted, int start_pos, s
         const int ds_KVDIM = ds_HKV * ds_HD;
         const int taps_cols = static_cast<int>(dc.target_layer_ids.size()) * ds_N;
 
+        bool ds_grew = false;
+        if (!hip_->ensure_dspark_kv_cap(start_pos + n_accepted, ds_grew, err)) return false;
+        if (ds_grew) {
+            stats_.vram_used_mib = (hip_->bytes_allocated + (1024 * 1024 - 1)) / (1024 * 1024);
+        }
+
         if (n_accepted <= 8) {
             launch_matvec_m(ds.fc.ptr, ds.fc.type, ds_N, taps_cols, ds.d_target_taps, n_accepted, ds.d_h,
                             &hip_->lt, hip_->hipblas, hip_->d_x_f16, s);
@@ -3402,6 +3519,11 @@ bool Mc5Runner::dspark_draft(
 
 #ifdef MC5_ENABLE_HIP
     if (hip_ && hip_->dspark.active) {
+        bool ds_grew = false;
+        if (!hip_->ensure_dspark_kv_cap(ctx_len + B, ds_grew, err)) return false;
+        if (ds_grew) {
+            stats_.vram_used_mib = (hip_->bytes_allocated + (1024 * 1024 - 1)) / (1024 * 1024);
+        }
         auto& ds = hip_->dspark;
         hipStream_t s = hip_->stream;
         const int ds_N = dc.n_embd;

@@ -4,7 +4,7 @@
 //! - `tui_store`: persistent `~/.config/strata/presets.json` store
 //! - `tui_catalog`: local GGUF/DSpark/LoRA scan, hardware summary, and curated downloads catalog
 //! - `tui_settings`: the exact 9 configuration menus and recommend-never-force validation
-//! - `tui_monitor`: seamless handoff from launching a preset to the live 4-tab monitor dashboard
+//! - `tui_monitor`: seamless handoff from launching a preset to the live 7-tab monitor dashboard
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -30,6 +30,7 @@ use ratatui::widgets::{
 use ratatui::{Frame, Terminal};
 
 use crate::downloads::{self, Category};
+use crate::serve::resolve_engine;
 use crate::tui_catalog::{
     curated_entries_with_local, detect_hardware_summary, fit_on, format_size, scan_local_assets,
     verdict_for, CuratedEntry, FitVerdict, GpuCard, HardwareSummary, LocalAssets,
@@ -221,6 +222,26 @@ pub struct ModelPickerRow {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreLaunchReport {
+    pub preset_name: String,
+    pub model_path: String,
+    pub engine_path: Option<String>,
+    pub context: u32,
+    pub footprint_mib: Option<u64>,
+    pub vram_budget_mib: Option<u64>,
+    pub vram_reserve_mib: Option<u64>,
+    pub gpu_usage_limit: Option<u8>,
+    pub experts_total: Option<u64>,
+    pub cpu_expert_offload: Option<bool>,
+    pub mmapped: Option<bool>,
+    pub load_ms: Option<String>,
+    pub engine_note: Option<String>,
+    pub notices: Vec<(NoticeLevel, String)>,
+    pub error: Option<String>,
+    pub ready: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppModal {
     None,
     TextEdit {
@@ -250,12 +271,19 @@ pub enum AppModal {
     ConfirmDelete {
         name: String,
     },
+    TestResult {
+        report: PreLaunchReport,
+    },
 }
 
 #[derive(Debug, Clone)]
 pub enum PendingAction {
     None,
     LaunchPreset(Preset),
+    TestPreset {
+        name: String,
+        config: PresetConfig,
+    },
     DownloadEntry { id: String, repo: String },
     DownloadAndSelect {
         id: String,
@@ -1123,6 +1151,13 @@ fn handle_modal_key(state: &mut AppState, key: KeyEvent) -> PendingAction {
             }
             _ => PendingAction::None,
         },
+        AppModal::TestResult { .. } => match key.code {
+            KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Char('t') | KeyCode::Char('T') => {
+                state.modal = AppModal::None;
+                PendingAction::None
+            }
+            _ => PendingAction::None,
+        },
     }
 }
 
@@ -1257,6 +1292,17 @@ fn handle_home_key(state: &mut AppState, key: KeyEvent) -> PendingAction {
             };
             PendingAction::AttachMonitor { url, api_key }
         }
+        KeyCode::Char('t') | KeyCode::Char('T') => {
+            if let Some(preset) = state.selected_preset().cloned() {
+                PendingAction::TestPreset {
+                    name: preset.name,
+                    config: preset.config,
+                }
+            } else {
+                state.set_status("Select or create a preset before running a pre-launch test.", C_AMBER);
+                PendingAction::None
+            }
+        }
         _ => PendingAction::None,
     }
 }
@@ -1378,6 +1424,10 @@ fn handle_editor_key(state: &mut AppState, key: KeyEvent) -> PendingAction {
                 state.set_status(format!("Save failed: {err}"), C_RED);
                 PendingAction::None
             }
+        },
+        KeyCode::Char('t') | KeyCode::Char('T') => PendingAction::TestPreset {
+            name: state.editor_preset_name.clone(),
+            config: state.editor_config.clone(),
         },
         KeyCode::Char(c @ '1'..='9') => {
             let idx = (c as u8 - b'1') as usize;
@@ -1736,6 +1786,240 @@ impl Drop for TerminalGuard {
     }
 }
 
+/// Parse `strata-minicpm5 --show-plan` JSON output into a `PreLaunchReport`.
+pub fn parse_show_plan_json(
+    name: &str,
+    cfg: &PresetConfig,
+    engine_path: Option<String>,
+    stdout: &str,
+) -> PreLaunchReport {
+    let ctx = cfg.context.unwrap_or(32768);
+    let model_path = cfg.model_path.clone().unwrap_or_default();
+    let notices: Vec<(NoticeLevel, String)> = cfg
+        .validate()
+        .into_iter()
+        .map(|n| (n.level, n.line()))
+        .collect();
+    let has_error_notice = notices.iter().any(|(lvl, _)| *lvl == NoticeLevel::Error);
+
+    let json_start = stdout.find('{');
+    let parsed = json_start
+        .and_then(|idx| serde_json::from_str::<serde_json::Value>(&stdout[idx..]).ok());
+    let Some(val) = parsed else {
+        return PreLaunchReport {
+            preset_name: name.to_string(),
+            model_path,
+            engine_path,
+            context: ctx,
+            footprint_mib: None,
+            vram_budget_mib: cfg.vram_mib,
+            vram_reserve_mib: cfg.vram_reserve_mib,
+            gpu_usage_limit: cfg.gpu_usage_limit,
+            experts_total: None,
+            cpu_expert_offload: None,
+            mmapped: None,
+            load_ms: None,
+            engine_note: None,
+            notices,
+            error: Some("Engine --show-plan did not return valid JSON.".to_string()),
+            ready: false,
+        };
+    };
+
+    let layers = val.get("layers").and_then(|v| v.as_u64());
+    let dense = val.get("dense_layers").and_then(|v| v.as_u64()).unwrap_or(0);
+    let experts = val.get("experts").and_then(|v| v.as_u64());
+    let experts_total = match (layers, experts) {
+        (Some(l), Some(e)) => Some(l.saturating_sub(dense) * e),
+        _ => None,
+    };
+    let cpu_offload = val.get("cpu_expert_offload").and_then(|v| v.as_bool());
+    let footprint_mib = val.get("footprint_mib").and_then(|v| v.as_u64());
+    let vram_budget_mib = val.get("vram_budget_mib").and_then(|v| v.as_u64());
+    let vram_reserve_mib = val
+        .get("vram_reserve_mib")
+        .and_then(|v| v.as_u64())
+        .or(cfg.vram_reserve_mib);
+    let gpu_usage_limit = val
+        .get("gpu_usage_limit")
+        .and_then(|v| v.as_u64())
+        .map(|v| v.min(100) as u8)
+        .or(cfg.gpu_usage_limit);
+    let mmapped = val.get("mmapped").and_then(|v| v.as_bool());
+    let load_ms = val
+        .get("load_ms")
+        .and_then(|v| v.as_f64())
+        .map(|m| format!("{m:.1} ms"));
+    let engine_note = val
+        .get("note")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string);
+    let reported_model = val
+        .get("model")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .unwrap_or(model_path);
+
+    let ready = !has_error_notice && cpu_offload != Some(true);
+
+    PreLaunchReport {
+        preset_name: name.to_string(),
+        model_path: reported_model,
+        engine_path,
+        context: ctx,
+        footprint_mib,
+        vram_budget_mib,
+        vram_reserve_mib,
+        gpu_usage_limit,
+        experts_total,
+        cpu_expert_offload: cpu_offload,
+        mmapped,
+        load_ms,
+        engine_note,
+        notices,
+        error: None,
+        ready,
+    }
+}
+
+/// Run the pre-launch `--show-plan` check using `strata-minicpm5` via `serve::resolve_engine`.
+pub fn run_prelaunch_test(name: &str, cfg: &PresetConfig) -> PreLaunchReport {
+    let ctx = cfg.context.unwrap_or(32768);
+    let notices: Vec<(NoticeLevel, String)> = cfg
+        .validate()
+        .into_iter()
+        .map(|n| (n.level, n.line()))
+        .collect();
+    let Some(model_path) = cfg.model_path.clone().filter(|p| !p.trim().is_empty()) else {
+        return PreLaunchReport {
+            preset_name: name.to_string(),
+            model_path: String::new(),
+            engine_path: None,
+            context: ctx,
+            footprint_mib: None,
+            vram_budget_mib: cfg.vram_mib,
+            vram_reserve_mib: cfg.vram_reserve_mib,
+            gpu_usage_limit: cfg.gpu_usage_limit,
+            experts_total: None,
+            cpu_expert_offload: None,
+            mmapped: None,
+            load_ms: None,
+            engine_note: None,
+            notices,
+            error: Some("No model file path configured for this preset.".to_string()),
+            ready: false,
+        };
+    };
+
+    let explicit_engine = cfg.engine_path.as_deref().map(Path::new);
+    let Some(engine) = resolve_engine(explicit_engine) else {
+        return PreLaunchReport {
+            preset_name: name.to_string(),
+            model_path,
+            engine_path: None,
+            context: ctx,
+            footprint_mib: None,
+            vram_budget_mib: cfg.vram_mib,
+            vram_reserve_mib: cfg.vram_reserve_mib,
+            gpu_usage_limit: cfg.gpu_usage_limit,
+            experts_total: None,
+            cpu_expert_offload: None,
+            mmapped: None,
+            load_ms: None,
+            engine_note: None,
+            notices,
+            error: Some("Could not locate strata-minicpm5 binary (set STRATA_MINICPM5_BIN or build engines/strata-minicpm5).".to_string()),
+            ready: false,
+        };
+    };
+
+    let mut args = vec![
+        OsString::from("--model"),
+        OsString::from(&model_path),
+        OsString::from("--ctx"),
+        OsString::from(ctx.to_string()),
+    ];
+    if let Some(res) = cfg.vram_reserve_mib {
+        args.push(OsString::from("--vram-reserve-mib"));
+        args.push(OsString::from(res.to_string()));
+    }
+    if let Some(lim) = cfg.gpu_usage_limit {
+        args.push(OsString::from("--gpu-usage-limit"));
+        args.push(OsString::from(lim.to_string()));
+    }
+    if let Some(cap) = cfg.vram_mib {
+        args.push(OsString::from("--vram-mib"));
+        args.push(OsString::from(cap.to_string()));
+    }
+    if cfg.no_mmap {
+        args.push(OsString::from("--no-mmap"));
+    }
+    if cfg.cpu_only {
+        args.push(OsString::from("--cpu-only"));
+    }
+    args.push(OsString::from("--show-plan"));
+
+    let engine_str = engine.to_string_lossy().to_string();
+    match Command::new(&engine)
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+    {
+        Ok(out) if out.status.success() => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            parse_show_plan_json(name, cfg, Some(engine_str), &stdout)
+        }
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let msg = if stderr.is_empty() {
+                format!("Engine exited with status {}", out.status)
+            } else {
+                stderr
+            };
+            PreLaunchReport {
+                preset_name: name.to_string(),
+                model_path,
+                engine_path: Some(engine_str),
+                context: ctx,
+                footprint_mib: None,
+                vram_budget_mib: cfg.vram_mib,
+                vram_reserve_mib: cfg.vram_reserve_mib,
+                gpu_usage_limit: cfg.gpu_usage_limit,
+                experts_total: None,
+                cpu_expert_offload: None,
+                mmapped: None,
+                load_ms: None,
+                engine_note: None,
+                notices,
+                error: Some(msg),
+                ready: false,
+            }
+        }
+        Err(err) => PreLaunchReport {
+            preset_name: name.to_string(),
+            model_path,
+            engine_path: Some(engine_str),
+            context: ctx,
+            footprint_mib: None,
+            vram_budget_mib: cfg.vram_mib,
+            vram_reserve_mib: cfg.vram_reserve_mib,
+            gpu_usage_limit: cfg.gpu_usage_limit,
+            experts_total: None,
+            cpu_expert_offload: None,
+            mmapped: None,
+            load_ms: None,
+            engine_note: None,
+            notices,
+            error: Some(format!("Failed to run strata-minicpm5: {err}")),
+            ready: false,
+        },
+    }
+}
+
 /// Spawn `strust serve` with piped stdout/stderr and hand off the terminal to the live Monitor TUI.
 pub fn launch_preset_with_monitor(preset: &Preset) -> ExitCode {
     let exe = match std::env::current_exe() {
@@ -1862,6 +2146,25 @@ pub fn run_tui_app() -> ExitCode {
                     color,
                 );
             }
+            PendingAction::TestPreset { name, config } => {
+                let report = run_prelaunch_test(&name, &config);
+                let color = if report.error.is_some() {
+                    C_RED
+                } else if report.ready {
+                    C_ACCENT
+                } else {
+                    C_AMBER
+                };
+                let summary = if report.error.is_some() {
+                    format!("Pre-launch test failed for '{name}'.")
+                } else if report.ready {
+                    format!("Pre-launch test passed — '{name}' is ready to launch.")
+                } else {
+                    format!("Pre-launch test finished with warnings for '{name}'.")
+                };
+                state.modal = AppModal::TestResult { report };
+                state.set_status(summary, color);
+            }
             PendingAction::AttachMonitor { url, api_key } => {
                 let _ = run_tui_monitor(MonitorLaunchConfig {
                     url: url.clone(),
@@ -1923,6 +2226,28 @@ fn run_ui_session(state: &mut AppState) -> PendingAction {
         if let Ok(true) = event::poll(std::time::Duration::from_millis(120)) {
             if let Ok(Event::Key(key)) = event::read() {
                 let next = handle_key_event(state, key);
+                if let PendingAction::TestPreset { name, config } = next {
+                    state.set_status(format!("Running pre-launch check for '{name}'..."), C_CYAN);
+                    let _ = terminal.draw(|f| render_app_frame(f, state));
+                    let report = run_prelaunch_test(&name, &config);
+                    let color = if report.error.is_some() {
+                        C_RED
+                    } else if report.ready {
+                        C_ACCENT
+                    } else {
+                        C_AMBER
+                    };
+                    let summary = if report.error.is_some() {
+                        format!("Pre-launch test failed for '{name}'.")
+                    } else if report.ready {
+                        format!("Pre-launch test passed — '{name}' is ready to launch.")
+                    } else {
+                        format!("Pre-launch test finished with warnings for '{name}'.")
+                    };
+                    state.modal = AppModal::TestResult { report };
+                    state.set_status(summary, color);
+                    continue;
+                }
                 if !matches!(next, PendingAction::None) {
                     break next;
                 }
@@ -2869,13 +3194,13 @@ fn render_catalog(f: &mut Frame, area: Rect, state: &AppState) {
 fn render_footer(f: &mut Frame, area: Rect, state: &AppState) {
     let hotkeys = match state.screen {
         AppScreen::Home => {
-            "Enter Launch · n New · e Edit · u Duplicate · r Rename · d Delete · c Catalog · m Monitor · q Quit"
+            "Enter Launch · t Test · n New · e Edit · u Duplicate · r Rename · d Delete · c Catalog · m Monitor · q Quit"
         }
         AppScreen::PresetEditor => match state.editor_menu_idx {
-            0 => "1..9/Tab Menu · ↑/↓ Field · Enter Model Picker/Edit · ←/→ Cycle · Backspace Reset · Ctrl+S Save · s Launch · Esc Back",
-            7 => "1..9/Tab Menu · ↑/↓ Field · Enter Edit · a Add Flag · x Exp Only · / Filter · Ctrl+S Save · s Launch · Esc Back",
+            0 => "1..9/Tab Menu · ↑/↓ Field · Enter Model Picker/Edit · ←/→ Cycle · Backspace Reset · t Test · Ctrl+S Save · s Launch · Esc Back",
+            7 => "1..9/Tab Menu · ↑/↓ Field · Enter Edit · a Add Flag · x Exp Only · / Filter · t Test · Ctrl+S Save · s Launch · Esc Back",
             8 => "1..9/Tab Menu · ↑/↓ Field · Enter Edit · g New Key · t Toggle Key · Ctrl+S Save · s Launch · Esc Back",
-            _ => "1..9/Tab Menu · ↑/↓ Field · Enter Edit/Toggle · ←/→ Cycle · Backspace Reset · Ctrl+S Save · s Launch · Esc Back",
+            _ => "1..9/Tab Menu · ↑/↓ Field · Enter Edit/Toggle · ←/→ Cycle · Backspace Reset · t Test · Ctrl+S Save · s Launch · Esc Back",
         },
         AppScreen::Catalog => {
             "[a] All · [m] Models · [d] Drafters · [l] LoRAs · [i] Installed · ←/→ Tab · ↑/↓ Select · Enter Download · r Refresh · Esc Back"
@@ -3215,6 +3540,142 @@ fn render_modal(f: &mut Frame, area: Rect, state: &AppState) {
                 centered_rect(50, 24, area),
             );
         }
+        AppModal::TestResult { report } => {
+            let modal_area = centered_rect(76, 62, area);
+            f.render_widget(Clear, modal_area);
+
+            let (verdict_label, verdict_color) = if report.error.is_some() {
+                (" CHECK FAILED ", C_RED)
+            } else if report.ready {
+                (" READY TO LAUNCH ", C_ACCENT)
+            } else {
+                (" WARNING ", C_AMBER)
+            };
+
+            let model_disp = if report.model_path.is_empty() {
+                "(not set)".to_string()
+            } else {
+                basename_str(&report.model_path)
+            };
+            let vram_line = match (report.footprint_mib, report.vram_budget_mib) {
+                (Some(fp), Some(bud)) if bud > 0 => {
+                    format!("{fp} MiB / {bud} MiB ({:.1}%)", fp as f64 / bud as f64 * 100.0)
+                }
+                (Some(fp), _) => format!("{fp} MiB / unknown budget"),
+                _ => "--".to_string(),
+            };
+            let (offload_text, offload_color) = match (report.cpu_expert_offload, report.experts_total) {
+                (Some(false), Some(tot)) => (format!("No ({tot}/{tot} GPU)"), C_ACCENT),
+                (Some(false), None) => ("No (all experts on GPU)".to_string(), C_ACCENT),
+                (Some(true), Some(tot)) => (
+                    format!("Yes — warning: partial CPU offload ({tot} total experts)"),
+                    C_AMBER,
+                ),
+                (Some(true), None) => ("Yes — warning: CPU expert offload enabled".to_string(), C_AMBER),
+                (None, _) => ("--".to_string(), C_MUTED),
+            };
+
+            let mut lines = vec![
+                Line::from(vec![
+                    Span::styled(
+                        verdict_label,
+                        Style::default()
+                            .fg(Color::Black)
+                            .bg(verdict_color)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("  preset: {}", report.preset_name),
+                        Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+                    ),
+                ]),
+                Line::from(""),
+                kv_line("Model", &model_disp, Color::White),
+                kv_line(
+                    "Context",
+                    &format!("{} ({})", report.context, context_label(Some(report.context))),
+                    C_CYAN,
+                ),
+                kv_line("Footprint/VRAM", &vram_line, Color::White),
+                kv_line("CPU offload", &offload_text, offload_color),
+                kv_line(
+                    "Reserve / Limit",
+                    &format!(
+                        "{} MiB reserve · {}% duty limit",
+                        report.vram_reserve_mib.map(|v| v.to_string()).unwrap_or_else(|| "auto".to_string()),
+                        report.gpu_usage_limit.map(|v| v.to_string()).unwrap_or_else(|| "100".to_string()),
+                    ),
+                    C_MUTED,
+                ),
+            ];
+
+            if report.mmapped.is_some() || report.load_ms.is_some() {
+                lines.push(kv_line(
+                    "Load / mmap",
+                    &format!(
+                        "{} · mmap {}",
+                        report.load_ms.as_deref().unwrap_or("--"),
+                        match report.mmapped {
+                            Some(true) => "on",
+                            Some(false) => "off",
+                            None => "--",
+                        }
+                    ),
+                    C_MUTED,
+                ));
+            }
+            if let Some(ref note) = report.engine_note {
+                lines.push(Line::from(""));
+                lines.push(Line::from(vec![
+                    Span::styled("  Note: ", Style::default().fg(C_CYAN).add_modifier(Modifier::BOLD)),
+                    Span::styled(note.as_str(), Style::default().fg(Color::White)),
+                ]));
+            }
+            if let Some(ref err) = report.error {
+                lines.push(Line::from(""));
+                lines.push(Line::from(Span::styled(
+                    format!("  Error: {err}"),
+                    Style::default().fg(C_RED).add_modifier(Modifier::BOLD),
+                )));
+            }
+            if !report.notices.is_empty() {
+                lines.push(Line::from(""));
+                lines.push(Line::from(Span::styled(
+                    "  Validation notices:",
+                    Style::default().fg(C_AMBER).add_modifier(Modifier::BOLD),
+                )));
+                for (lvl, msg) in &report.notices {
+                    let (tag, col) = match lvl {
+                        NoticeLevel::Warn => ("WARN", C_AMBER),
+                        NoticeLevel::Error => ("ERR ", C_RED),
+                    };
+                    lines.push(Line::from(vec![
+                        Span::styled(format!("    [{tag}] "), Style::default().fg(col).add_modifier(Modifier::BOLD)),
+                        Span::styled(msg.as_str(), Style::default().fg(col)),
+                    ]));
+                }
+            }
+
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "  Enter / Esc Close",
+                Style::default().fg(C_BORDER),
+            )));
+
+            let block = Block::default()
+                .title(Span::styled(
+                    " Pre-Launch Test (--show-plan) ",
+                    Style::default().fg(verdict_color).add_modifier(Modifier::BOLD),
+                ))
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(verdict_color))
+                .style(Style::default().bg(C_MODAL_BG));
+            f.render_widget(
+                Paragraph::new(lines).block(block).wrap(Wrap { trim: false }),
+                modal_area,
+            );
+        }
     }
 }
 
@@ -3486,8 +3947,8 @@ mod tests {
         state.open_editor_for_existing(&p);
         assert_eq!(state.editor_menu_idx, 0);
 
-        // Field 1 is `model`, field 2 is `model_path` -> Enter opens ModelPicker.
-        state.editor_field_idx = 1;
+        // Field 0 is `model`, field 1 is `model_path` -> Enter opens ModelPicker.
+        state.editor_field_idx = 0;
         handle_key_event(&mut state, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert!(matches!(state.modal, AppModal::ModelPicker { .. }));
 
@@ -3583,5 +4044,70 @@ mod tests {
         assert_eq!(compute_fit_badge(Some(24.0), &hw, false), FitBadge::Offload);
         assert_eq!(compute_fit_badge(Some(90.0), &hw, true), FitBadge::WontFit);
         assert_eq!(compute_fit_badge(None, &hw, false), FitBadge::Unknown);
+    }
+
+    #[test]
+    fn prelaunch_test_hotkey_and_modal_render() {
+        let mut state = make_state();
+        // Home screen `t` triggers PendingAction::TestPreset.
+        let act = handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE));
+        assert!(matches!(act, PendingAction::TestPreset { .. }));
+
+        // PresetEditor Menu 1 `t` also triggers PendingAction::TestPreset.
+        let p = state.selected_preset().unwrap().clone();
+        state.open_editor_for_existing(&p);
+        let act2 = handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE));
+        assert!(matches!(act2, PendingAction::TestPreset { .. }));
+
+        // Parse READY --show-plan JSON
+        let ready_json = r#"{
+            "model": "/models/MiniCPM5-15B-A2.5B-Q4_K_M.gguf",
+            "layers": 32,
+            "dense_layers": 2,
+            "experts": 144,
+            "mmapped": true,
+            "load_ms": 42.5,
+            "footprint_mib": 9120,
+            "vram_budget_mib": 14512,
+            "vram_reserve_mib": 1792,
+            "cpu_expert_offload": false,
+            "gpu_usage_limit": 85,
+            "note": "All experts fit in VRAM."
+        }"#;
+        let report = parse_show_plan_json(&p.name, &p.config, Some("/engines/strata-minicpm5".into()), ready_json);
+        assert!(report.ready);
+        assert_eq!(report.experts_total, Some(4320));
+        assert_eq!(report.cpu_expert_offload, Some(false));
+
+        state.modal = AppModal::TestResult { report };
+        let backend = TestBackend::new(120, 36);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| render_app_frame(f, &state)).unwrap();
+        let text = buffer_text(&terminal);
+        assert!(text.contains("READY TO LAUNCH"));
+        assert!(text.contains("9120 MiB / 14512 MiB"));
+        assert!(text.contains("No (4320/4320 GPU)"));
+
+        // Dismiss modal with Esc.
+        handle_key_event(&mut state, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(matches!(state.modal, AppModal::None));
+
+        // Parse WARNING --show-plan JSON (CPU expert offload = true).
+        let warn_json = r#"{
+            "model": "/models/MiniCPM5-15B-A2.5B-Q8_0.gguf",
+            "layers": 32,
+            "dense_layers": 2,
+            "experts": 144,
+            "footprint_mib": 16200,
+            "vram_budget_mib": 14512,
+            "cpu_expert_offload": true
+        }"#;
+        let warn_report = parse_show_plan_json(&p.name, &p.config, None, warn_json);
+        assert!(!warn_report.ready);
+        state.modal = AppModal::TestResult { report: warn_report };
+        terminal.draw(|f| render_app_frame(f, &state)).unwrap();
+        let warn_text = buffer_text(&terminal);
+        assert!(warn_text.contains("WARNING"));
+        assert!(warn_text.contains("partial CPU offload"));
     }
 }

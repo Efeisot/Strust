@@ -8,11 +8,14 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -56,6 +59,10 @@ inline std::string escape(const std::string& s) {
     return out;
 }
 
+inline void skip_ws(const std::string& s, size_t& pos) {
+    while (pos < s.size() && (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\r' || s[pos] == '\n')) ++pos;
+}
+
 inline std::string unescape_at(const std::string& body, size_t& pos) {
     std::string out;
     if (pos >= body.size() || body[pos] != '"') return out;
@@ -72,6 +79,30 @@ inline std::string unescape_at(const std::string& body, size_t& pos) {
                 case 't': out.push_back('\t'); break;
                 case 'b': out.push_back('\b'); break;
                 case 'f': out.push_back('\f'); break;
+                case 'u':
+                    if (pos + 4 < body.size()) {
+                        const std::string hex = body.substr(pos + 1, 4);
+                        char* end = nullptr;
+                        unsigned long cp = std::strtoul(hex.c_str(), &end, 16);
+                        if (end == hex.c_str() + 4) {
+                            if (cp < 0x80) {
+                                out.push_back(static_cast<char>(cp));
+                            } else if (cp < 0x800) {
+                                out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+                                out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+                            } else {
+                                out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+                                out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+                                out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+                            }
+                            pos += 4;
+                        } else {
+                            out.push_back('u');
+                        }
+                    } else {
+                        out.push_back('u');
+                    }
+                    break;
                 default: out.push_back(body[pos]); break;
             }
         } else {
@@ -83,85 +114,148 @@ inline std::string unescape_at(const std::string& body, size_t& pos) {
     return out;
 }
 
-inline std::string get_string(const std::string& body, const std::string& key, const std::string& def = "") {
-    const std::string needle = "\"" + key + "\"";
-    size_t pos = body.find(needle);
-    if (pos == std::string::npos) return def;
-    pos = body.find(':', pos + needle.size());
-    if (pos == std::string::npos) return def;
+inline void skip_value(const std::string& s, size_t& pos) {
+    skip_ws(s, pos);
+    if (pos >= s.size()) return;
+    if (s[pos] == '"') {
+        ++pos;
+        while (pos < s.size()) {
+            if (s[pos] == '\\' && pos + 1 < s.size()) {
+                pos += 2;
+                continue;
+            }
+            if (s[pos] == '"') {
+                ++pos;
+                return;
+            }
+            ++pos;
+        }
+        return;
+    }
+    if (s[pos] == '{' || s[pos] == '[') {
+        int depth = 0;
+        bool in_str = false;
+        while (pos < s.size()) {
+            const char c = s[pos++];
+            if (in_str) {
+                if (c == '\\' && pos < s.size()) { ++pos; continue; }
+                if (c == '"') in_str = false;
+            } else {
+                if (c == '"') in_str = true;
+                else if (c == '{' || c == '[') ++depth;
+                else if (c == '}' || c == ']') {
+                    --depth;
+                    if (depth == 0) return;
+                }
+            }
+        }
+        return;
+    }
+    while (pos < s.size() && s[pos] != ',' && s[pos] != '}' && s[pos] != ']' &&
+           s[pos] != ' ' && s[pos] != '\t' && s[pos] != '\r' && s[pos] != '\n') {
+        ++pos;
+    }
+}
+
+/// Finds the value offset for a top-level key in a JSON object (ignores nested keys & strings).
+inline size_t find_key_value_pos(const std::string& obj, const std::string& key) {
+    size_t pos = 0;
+    skip_ws(obj, pos);
+    if (pos >= obj.size() || obj[pos] != '{') return std::string::npos;
     ++pos;
-    while (pos < body.size() && (body[pos] == ' ' || body[pos] == '\t' || body[pos] == '\r' || body[pos] == '\n')) ++pos;
-    if (pos >= body.size() || body[pos] != '"') return def;
+    while (pos < obj.size()) {
+        skip_ws(obj, pos);
+        if (pos >= obj.size() || obj[pos] == '}') return std::string::npos;
+        if (obj[pos] == ',') { ++pos; continue; }
+        if (obj[pos] != '"') return std::string::npos;
+        const std::string cur_key = unescape_at(obj, pos);
+        skip_ws(obj, pos);
+        if (pos >= obj.size() || obj[pos] != ':') return std::string::npos;
+        ++pos;
+        skip_ws(obj, pos);
+        if (cur_key == key) return pos;
+        skip_value(obj, pos);
+    }
+    return std::string::npos;
+}
+
+inline std::string get_string(const std::string& body, const std::string& key, const std::string& def = "") {
+    size_t pos = find_key_value_pos(body, key);
+    if (pos == std::string::npos || pos >= body.size() || body[pos] != '"') return def;
     return unescape_at(body, pos);
 }
 
 inline double get_number(const std::string& body, const std::string& key, double def) {
-    const std::string needle = "\"" + key + "\"";
-    size_t pos = body.find(needle);
-    if (pos == std::string::npos) return def;
-    pos = body.find(':', pos + needle.size());
-    if (pos == std::string::npos) return def;
-    ++pos;
-    while (pos < body.size() && (body[pos] == ' ' || body[pos] == '\t')) ++pos;
+    size_t pos = find_key_value_pos(body, key);
+    if (pos == std::string::npos || pos >= body.size()) return def;
     char* end = nullptr;
     const double v = std::strtod(body.c_str() + pos, &end);
     return end != body.c_str() + pos ? v : def;
 }
 
 inline bool get_bool(const std::string& body, const std::string& key, bool def) {
-    const std::string needle = "\"" + key + "\"";
-    size_t pos = body.find(needle);
-    if (pos == std::string::npos) return def;
-    pos = body.find(':', pos + needle.size());
-    if (pos == std::string::npos) return def;
-    ++pos;
-    while (pos < body.size() && (body[pos] == ' ' || body[pos] == '\t')) ++pos;
+    size_t pos = find_key_value_pos(body, key);
+    if (pos == std::string::npos || pos >= body.size()) return def;
     if (body.compare(pos, 4, "true") == 0) return true;
     if (body.compare(pos, 5, "false") == 0) return false;
     return def;
 }
 
+inline std::string extract_content_value(const std::string& msg_obj) {
+    size_t pos = find_key_value_pos(msg_obj, "content");
+    if (pos == std::string::npos || pos >= msg_obj.size()) return "";
+    if (msg_obj[pos] == '"') {
+        return unescape_at(msg_obj, pos);
+    }
+    if (msg_obj[pos] == '[') {
+        std::string combined;
+        ++pos;
+        while (pos < msg_obj.size()) {
+            skip_ws(msg_obj, pos);
+            if (pos >= msg_obj.size() || msg_obj[pos] == ']') break;
+            if (msg_obj[pos] == ',') { ++pos; continue; }
+            if (msg_obj[pos] == '{') {
+                const size_t part_start = pos;
+                skip_value(msg_obj, pos);
+                const std::string part = msg_obj.substr(part_start, pos - part_start);
+                const std::string type = get_string(part, "type", "");
+                if (type.empty() || type == "text") {
+                    const std::string text = get_string(part, "text", "");
+                    if (!text.empty()) {
+                        combined += text;
+                    }
+                }
+            } else {
+                skip_value(msg_obj, pos);
+            }
+        }
+        return combined;
+    }
+    return "";
+}
+
 inline std::vector<ChatMessage> extract_messages(const std::string& body) {
     std::vector<ChatMessage> msgs;
-    size_t arr = body.find("\"messages\"");
-    if (arr == std::string::npos) {
-        msgs.push_back({"user", get_string(body, "prompt", "Hello")});
-        return msgs;
-    }
-    arr = body.find('[', arr);
-    if (arr == std::string::npos) {
+    size_t arr = find_key_value_pos(body, "messages");
+    if (arr == std::string::npos || arr >= body.size() || body[arr] != '[') {
         msgs.push_back({"user", get_string(body, "prompt", "Hello")});
         return msgs;
     }
     size_t pos = arr + 1;
     while (pos < body.size()) {
-        size_t obj_start = body.find('{', pos);
-        size_t arr_end = body.find(']', pos);
-        if (obj_start == std::string::npos || (arr_end != std::string::npos && arr_end < obj_start)) break;
-        int depth = 0;
-        size_t obj_end = obj_start;
-        bool in_str = false;
-        while (obj_end < body.size()) {
-            char c = body[obj_end];
-            if (in_str) {
-                if (c == '\\' && obj_end + 1 < body.size()) { obj_end += 2; continue; }
-                if (c == '"') in_str = false;
-            } else {
-                if (c == '"') in_str = true;
-                else if (c == '{') ++depth;
-                else if (c == '}') {
-                    --depth;
-                    if (depth == 0) break;
-                }
-            }
-            ++obj_end;
+        skip_ws(body, pos);
+        if (pos >= body.size() || body[pos] == ']') break;
+        if (body[pos] == ',') { ++pos; continue; }
+        if (body[pos] != '{') {
+            skip_value(body, pos);
+            continue;
         }
-        if (obj_end >= body.size()) break;
-        std::string obj = body.substr(obj_start, obj_end - obj_start + 1);
+        const size_t obj_start = pos;
+        skip_value(body, pos);
+        std::string obj = body.substr(obj_start, pos - obj_start);
         std::string role = get_string(obj, "role", "user");
-        std::string content = get_string(obj, "content", "");
+        std::string content = extract_content_value(obj);
         if (!content.empty()) msgs.push_back({std::move(role), std::move(content)});
-        pos = obj_end + 1;
     }
     if (msgs.empty()) msgs.push_back({"user", "Hello"});
     return msgs;
@@ -331,6 +425,8 @@ public:
             socklen_t clen = sizeof(cli);
             int fd = accept(srv, reinterpret_cast<sockaddr*>(&cli), &clen);
             if (fd < 0) continue;
+            int nodelay = 1;
+            setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
             handle_client(fd);
             close(fd);
         }
@@ -474,10 +570,16 @@ private:
         while (activity_.size() > 64) activity_.pop_front();
     }
 
+    static constexpr const char* kCorsHeaders =
+        "Access-Control-Allow-Origin: *\r\n"
+        "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+        "Access-Control-Allow-Headers: Content-Type, Authorization\r\n";
+
     static bool send_all(int fd, const std::string& data) {
         size_t sent = 0;
         while (sent < data.size()) {
             ssize_t n = send(fd, data.data() + sent, data.size() - sent, MSG_NOSIGNAL);
+            if (n < 0 && errno == EINTR) continue;
             if (n <= 0) return false;
             sent += (size_t)n;
         }
@@ -487,8 +589,8 @@ private:
     static void send_json(int fd, int status, const std::string& status_text, const std::string& body) {
         std::ostringstream oss;
         oss << "HTTP/1.1 " << status << " " << status_text << "\r\n"
-            << "Content-Type: application/json\r\n"
-            << "Access-Control-Allow-Origin: *\r\n"
+            << "Content-Type: application/json; charset=utf-8\r\n"
+            << kCorsHeaders
             << "Content-Length: " << body.size() << "\r\n"
             << "Connection: close\r\n\r\n"
             << body;
@@ -542,25 +644,44 @@ private:
         const size_t q = path.find('?');
         if (q != std::string::npos) path.resize(q);
 
-        const bool is_chunked = headers.find("Transfer-Encoding: chunked") != std::string::npos ||
-                                headers.find("transfer-encoding: chunked") != std::string::npos;
+        std::string expect_val = extract_header_value(headers, "expect");
+        std::transform(expect_val.begin(), expect_val.end(), expect_val.begin(),
+                       [](unsigned char c) { return (char)std::tolower(c); });
+        if (expect_val == "100-continue") {
+            send_all(fd, "HTTP/1.1 100 Continue\r\n\r\n");
+        }
+
+        std::string te_val = extract_header_value(headers, "transfer-encoding");
+        std::transform(te_val.begin(), te_val.end(), te_val.begin(),
+                       [](unsigned char c) { return (char)std::tolower(c); });
+        const bool is_chunked = te_val.find("chunked") != std::string::npos;
         if (is_chunked) {
-            while (body.find("0\r\n\r\n") == std::string::npos && body.size() < 4 * 1024 * 1024) {
-                ssize_t n = recv(fd, tmp, sizeof(tmp), 0);
-                if (n <= 0) break;
-                body.append(tmp, (size_t)n);
-            }
             std::string decoded;
             size_t p = 0;
-            while (p < body.size()) {
-                size_t crlf = body.find("\r\n", p);
-                if (crlf == std::string::npos) break;
-                const unsigned long len = std::strtoul(body.substr(p, crlf - p).c_str(), nullptr, 16);
-                if (len == 0) break;
-                p = crlf + 2;
-                if (p + len > body.size()) break;
-                decoded.append(body, p, len);
-                p += len + 2;
+            bool done = false;
+            while (!done && body.size() < 4 * 1024 * 1024) {
+                while (true) {
+                    const size_t crlf = body.find("\r\n", p);
+                    if (crlf == std::string::npos) break;
+                    const std::string size_line = body.substr(p, crlf - p);
+                    const size_t semi = size_line.find(';');
+                    const unsigned long len = std::strtoul(
+                        (semi == std::string::npos ? size_line : size_line.substr(0, semi)).c_str(),
+                        nullptr, 16);
+                    if (len == 0) {
+                        done = true;
+                        break;
+                    }
+                    const size_t data_start = crlf + 2;
+                    if (data_start + len + 2 > body.size()) break;
+                    decoded.append(body, data_start, len);
+                    p = data_start + len + 2;
+                }
+                if (done) break;
+                ssize_t n = recv(fd, tmp, sizeof(tmp), 0);
+                if (n < 0 && errno == EINTR) continue;
+                if (n <= 0) break;
+                body.append(tmp, (size_t)n);
             }
             body = std::move(decoded);
         } else {
@@ -571,6 +692,7 @@ private:
             }
             while (body.size() < content_length && body.size() < 4 * 1024 * 1024) {
                 ssize_t n = recv(fd, tmp, sizeof(tmp), 0);
+                if (n < 0 && errno == EINTR) continue;
                 if (n <= 0) break;
                 body.append(tmp, (size_t)n);
             }
@@ -583,12 +705,11 @@ private:
         if (!read_request(fd, method, path, headers, body)) return;
 
         if (method == "OPTIONS") {
-            send_all(fd,
-                     "HTTP/1.1 204 No Content\r\n"
-                     "Access-Control-Allow-Origin: *\r\n"
-                     "Access-Control-Allow-Headers: *\r\n"
-                     "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-                     "Connection: close\r\n\r\n");
+            std::string preflight =
+                std::string("HTTP/1.1 204 No Content\r\n") +
+                kCorsHeaders +
+                "Connection: close\r\n\r\n";
+            send_all(fd, preflight);
             return;
         }
         if (path == "/health") {
@@ -608,9 +729,11 @@ private:
             return;
         }
         if (path == "/v1/models") {
+            const int64_t created_ts = static_cast<int64_t>(std::time(nullptr));
             std::ostringstream oss;
             oss << "{\"object\":\"list\",\"data\":[{\"id\":\"" << json_mini::escape(cfg_.served_model_name)
-                << "\",\"object\":\"model\",\"owned_by\":\"strust\"}]}";
+                << "\",\"object\":\"model\",\"created\":" << created_ts
+                << ",\"owned_by\":\"strust\"}]}";
             send_json(fd, 200, "OK", oss.str());
             return;
         }
@@ -693,7 +816,11 @@ private:
     void handle_chat(int fd, const std::string& body) {
         const std::string prompt = json_mini::extract_prompt(body);
         const bool stream = json_mini::get_bool(body, "stream", false);
-        int max_tokens = (int)json_mini::get_number(body, "max_tokens", cfg_.default_max_tokens);
+        double max_tok_num = json_mini::get_number(body, "max_tokens", -1.0);
+        if (max_tok_num < 0.0) {
+            max_tok_num = json_mini::get_number(body, "max_completion_tokens", (double)cfg_.default_max_tokens);
+        }
+        int max_tokens = (int)max_tok_num;
         max_tokens = std::clamp(max_tokens, 1, std::max(1, runner_.max_ctx() - 2));
 
         SamplingParams sp;
@@ -710,6 +837,8 @@ private:
             slot_state_ = "decode";
         }
         const std::string rid = "req-" + std::to_string(req_id_num);
+        const std::string comp_id = "chatcmpl-" + rid;
+        const int64_t created_ts = static_cast<int64_t>(std::time(nullptr));
         record_event(rid, "started");
 
         std::vector<int32_t> tokens = model_.encode_text(prompt);
@@ -736,12 +865,22 @@ private:
         const double pp_tok_s = (double)tokens.size() * 1000.0 / pp_ms;
 
         if (stream) {
-            if (!send_all(fd,
-                          "HTTP/1.1 200 OK\r\n"
-                          "Content-Type: text/event-stream\r\n"
-                          "Cache-Control: no-cache\r\n"
-                          "Access-Control-Allow-Origin: *\r\n"
-                          "Connection: close\r\n\r\n")) {
+            std::string sse_hdr =
+                std::string("HTTP/1.1 200 OK\r\n"
+                            "Content-Type: text/event-stream; charset=utf-8\r\n"
+                            "Cache-Control: no-cache\r\n"
+                            "X-Accel-Buffering: no\r\n") +
+                kCorsHeaders +
+                "Connection: close\r\n\r\n";
+            bool ok = send_all(fd, sse_hdr);
+            if (ok) {
+                std::ostringstream c0;
+                c0 << "data: {\"id\":\"" << comp_id << "\",\"object\":\"chat.completion.chunk\",\"created\":"
+                   << created_ts << ",\"model\":\"" << json_mini::escape(cfg_.served_model_name)
+                   << "\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n";
+                ok = send_all(fd, c0.str());
+            }
+            if (!ok) {
                 std::lock_guard<std::mutex> lk(mu_);
                 slot_state_ = "idle";
                 record_event(rid, "aborted", "disconnect");
@@ -762,7 +901,8 @@ private:
         auto emit_sse_delta = [&](const std::string& content, const std::string& reasoning) -> bool {
             if (content.empty() && reasoning.empty()) return true;
             std::ostringstream ev;
-            ev << "data: {\"id\":\"" << rid << "\",\"object\":\"chat.completion.chunk\",\"model\":\""
+            ev << "data: {\"id\":\"" << comp_id << "\",\"object\":\"chat.completion.chunk\",\"created\":"
+               << created_ts << ",\"model\":\""
                << json_mini::escape(cfg_.served_model_name) << "\",\"choices\":[{\"index\":0,\"delta\":{";
             bool comma = false;
             if (!reasoning.empty()) {
@@ -925,7 +1065,8 @@ private:
         if (stream) {
             if (!disconnected) {
                 std::ostringstream tail;
-                tail << "data: {\"id\":\"" << rid << "\",\"object\":\"chat.completion.chunk\",\"model\":\""
+                tail << "data: {\"id\":\"" << comp_id << "\",\"object\":\"chat.completion.chunk\",\"created\":"
+                     << created_ts << ",\"model\":\""
                      << json_mini::escape(cfg_.served_model_name) << "\",\"choices\":[{\"index\":0,\"delta\":{},"
                      << "\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":" << tokens.size()
                      << ",\"completion_tokens\":" << generated
@@ -935,7 +1076,8 @@ private:
             }
         } else {
             std::ostringstream resp;
-            resp << "{\"id\":\"" << rid << "\",\"object\":\"chat.completion\",\"model\":\""
+            resp << "{\"id\":\"" << comp_id << "\",\"object\":\"chat.completion\",\"created\":"
+                 << created_ts << ",\"model\":\""
                  << json_mini::escape(cfg_.served_model_name)
                  << "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\""
                  << json_mini::escape(full_content) << "\"";
