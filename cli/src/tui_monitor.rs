@@ -45,6 +45,19 @@ const C_MUTED: Color = Color::Rgb(142, 151, 159); // #8e979f
 const C_BORDER: Color = Color::Rgb(89, 99, 107); // #59636b
 const C_TRACK: Color = Color::Rgb(45, 52, 58);
 
+const MONITOR_HARNESSES: &[(&str, &str, &str)] = &[
+    ("opencode", "OpenCode", "~/.config/opencode/opencode.json"),
+    ("pi", "pi (pi.dev)", "~/.pi/agent/models.json"),
+    ("claude-code", "Claude Code", "~/.claude/settings.json"),
+    ("codex", "Codex CLI", "~/.codex/config.toml"),
+    ("continue", "Continue", "~/.continue/config.json"),
+    ("cline", "Cline", "~/.cline/strata-provider.json"),
+    ("roo-code", "Roo Code", "~/.roo-code/strata-provider.json"),
+    ("aider", "Aider", "~/.aider.conf.yml"),
+    ("cursor", "Cursor", "~/.cursor/strata-provider.json"),
+    ("openai", "OpenAI-compatible", "~/.config/strust/openai.json"),
+];
+
 const MAX_LOG_LINES: usize = 2000;
 const HISTORY_LEN: usize = 60;
 const LOADING_POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -137,7 +150,7 @@ impl MonitorTab {
             MonitorTab::Hardware => "Hardware",
             MonitorTab::Tuning => "Tuning",
             MonitorTab::Logs => "Logs",
-            MonitorTab::Qr => "QR",
+            MonitorTab::Qr => "Connect",
         }
     }
 }
@@ -393,6 +406,8 @@ pub struct MonitorState {
     pub has_child: bool,
     pub qr_cached_payload: Option<String>,
     pub qr_cached_matrix: Option<String>,
+    pub connect_harness_idx: usize,
+    pub connect_status: Option<(String, bool)>,
     child: Option<Child>,
     log_rx: Option<Receiver<String>>,
 }
@@ -448,6 +463,8 @@ impl MonitorState {
             has_child,
             qr_cached_payload: None,
             qr_cached_matrix: None,
+            connect_harness_idx: 0,
+            connect_status: None,
             child: cfg.child,
             log_rx: cfg.log_rx,
         };
@@ -950,7 +967,34 @@ pub fn handle_key_event(state: &mut MonitorState, key: KeyEvent) -> QuitAction {
             }
             QuitAction::None
         }
+        KeyCode::Char('j') | KeyCode::Char('J') | KeyCode::Char('n') | KeyCode::Char('N') => {
+            if state.tab == MonitorTab::Qr {
+                state.connect_harness_idx =
+                    (state.connect_harness_idx + 1) % MONITOR_HARNESSES.len();
+            }
+            QuitAction::None
+        }
+        KeyCode::Char('h') | KeyCode::Char('H') => {
+            if state.tab == MonitorTab::Qr {
+                state.connect_harness_idx =
+                    (state.connect_harness_idx + MONITOR_HARNESSES.len() - 1)
+                        % MONITOR_HARNESSES.len();
+            }
+            QuitAction::None
+        }
+        KeyCode::Char('a') | KeyCode::Char('A') | KeyCode::Enter => {
+            if state.tab == MonitorTab::Qr {
+                apply_selected_harness(state);
+            }
+            QuitAction::None
+        }
         KeyCode::Up => {
+            if state.tab == MonitorTab::Qr {
+                state.connect_harness_idx =
+                    (state.connect_harness_idx + MONITOR_HARNESSES.len() - 1)
+                        % MONITOR_HARNESSES.len();
+                return QuitAction::None;
+            }
             match state.phase {
                 MonitorPhase::Loading | MonitorPhase::Exited(_) => {
                     state.log_auto_scroll = false;
@@ -978,6 +1022,11 @@ pub fn handle_key_event(state: &mut MonitorState, key: KeyEvent) -> QuitAction {
             QuitAction::None
         }
         KeyCode::Down => {
+            if state.tab == MonitorTab::Qr {
+                state.connect_harness_idx =
+                    (state.connect_harness_idx + 1) % MONITOR_HARNESSES.len();
+                return QuitAction::None;
+            }
             match state.phase {
                 MonitorPhase::Loading | MonitorPhase::Exited(_) => {
                     let max = state.logs.len();
@@ -1226,6 +1275,10 @@ fn render_footer(f: &mut Frame, area: Rect, state: &MonitorState) {
             hints.push(Span::styled(" scroll  ", Style::default().fg(C_MUTED)));
         }
         MonitorTab::Qr => {
+            hints.push(Span::styled("↑/↓/j/h/n", Style::default().fg(C_ACCENT).add_modifier(Modifier::BOLD)));
+            hints.push(Span::styled(" harness  ", Style::default().fg(C_MUTED)));
+            hints.push(Span::styled("a/Enter", Style::default().fg(C_ACCENT).add_modifier(Modifier::BOLD)));
+            hints.push(Span::styled(" apply  ", Style::default().fg(C_MUTED)));
             hints.push(Span::styled("k", Style::default().fg(C_ACCENT).add_modifier(Modifier::BOLD)));
             hints.push(Span::styled(
                 if state.show_api_key { " hide key  " } else { " show key  " },
@@ -3089,41 +3142,76 @@ fn render_log_pane(f: &mut Frame, area: Rect, state: &MonitorState, title: &str,
 // Tab 7: Mobile QR Pairing (reuses crate::qr::build_payload)
 // ---------------------------------------------------------------------------
 
-fn render_qr_tab(f: &mut Frame, area: Rect, state: &MonitorState) {
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
-        .split(area);
-
-    let qr_text = if let Some(ref matrix) = state.qr_cached_matrix {
-        matrix.clone()
-    } else {
-        "(install `qrencode` to render the terminal QR matrix)\n\nYou can still enter the LAN URL or JSON payload manually in the mobile app.".to_string()
-    };
-
-    f.render_widget(
-        Paragraph::new(qr_text)
-            .alignment(Alignment::Center)
-            .block(
-                Block::default()
-                    .title(Span::styled(
-                        " Scan with Strust Mobile App ",
-                        Style::default().fg(C_ACCENT).add_modifier(Modifier::BOLD),
-                    ))
-                    .borders(Borders::ALL)
-                    .border_type(BorderType::Rounded)
-                    .border_style(Style::default().fg(C_ACCENT)),
-            ),
-        cols[0],
-    );
-
-    let model = state
+fn monitor_connect_model_id(state: &MonitorState) -> &str {
+    state
         .view
         .model_id
         .as_deref()
         .or(state.loading.model_hint.as_deref())
         .or(state.preset_name.as_deref())
-        .unwrap_or("(auto)");
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("minicpm5-15b-a2.5b")
+}
+
+fn apply_selected_harness(state: &mut MonitorState) {
+    let idx = state.connect_harness_idx % MONITOR_HARNESSES.len();
+    let (harness_id, _, _) = MONITOR_HARNESSES[idx];
+    let model_id = monitor_connect_model_id(state).to_string();
+    match crate::connect::apply_harness_config(
+        harness_id,
+        &state.url,
+        &model_id,
+        state.api_key.as_deref(),
+    ) {
+        Ok(path) => {
+            state.connect_status = Some((
+                format!("Applied {harness_id} -> {}", path.display()),
+                false,
+            ));
+        }
+        Err(err) => {
+            state.connect_status = Some((format!("Error ({harness_id}): {err}"), true));
+        }
+    }
+}
+
+fn render_qr_tab(f: &mut Frame, area: Rect, state: &MonitorState) {
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(48), Constraint::Percentage(52)])
+        .split(area);
+
+    // Left pane: Mobile QR Pairing
+    let left_block = Block::default()
+        .title(Span::styled(
+            " Mobile QR Pairing ",
+            Style::default().fg(C_ACCENT).add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(C_ACCENT));
+    let left_inner = left_block.inner(cols[0]);
+    f.render_widget(left_block, cols[0]);
+
+    let left_rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(4), Constraint::Length(9)])
+        .split(left_inner);
+
+    let qr_text = if let Some(ref matrix) = state.qr_cached_matrix {
+        matrix.clone()
+    } else {
+        "(install `qrencode` to render the terminal QR matrix)\n\nEnter the LAN URL or payload manually in the mobile app.".to_string()
+    };
+    f.render_widget(
+        Paragraph::new(qr_text)
+            .alignment(Alignment::Center)
+            .wrap(Wrap { trim: false }),
+        left_rows[0],
+    );
+
+    let model = monitor_connect_model_id(state);
     let key_display = match &state.api_key {
         Some(k) if state.show_api_key => k.clone(),
         Some(k) => mask_secret(k),
@@ -3140,28 +3228,30 @@ fn render_qr_tab(f: &mut Frame, area: Rect, state: &MonitorState) {
             "Pairing Details",
             Style::default().fg(C_CYAN).add_modifier(Modifier::BOLD),
         )),
-        Line::from(""),
         Line::from(vec![
-            Span::styled("LAN URL:  ", Style::default().fg(C_MUTED)),
-            Span::styled(&state.lan_url, Style::default().fg(C_ACCENT).add_modifier(Modifier::BOLD)),
+            Span::styled("LAN URL: ", Style::default().fg(C_MUTED)),
+            Span::styled(
+                &state.lan_url,
+                Style::default().fg(C_ACCENT).add_modifier(Modifier::BOLD),
+            ),
         ]),
         Line::from(vec![
-            Span::styled("Local:    ", Style::default().fg(C_MUTED)),
+            Span::styled("Local:   ", Style::default().fg(C_MUTED)),
             Span::styled(&state.url, Style::default().fg(Color::White)),
         ]),
         Line::from(vec![
-            Span::styled("Model:    ", Style::default().fg(C_MUTED)),
+            Span::styled("Model:   ", Style::default().fg(C_MUTED)),
             Span::styled(model, Style::default().fg(Color::White)),
         ]),
         Line::from(vec![
-            Span::styled("API Key:  ", Style::default().fg(C_MUTED)),
+            Span::styled("API Key: ", Style::default().fg(C_MUTED)),
             Span::styled(key_display, Style::default().fg(C_AMBER)),
-            Span::styled("  (press k to toggle)", Style::default().fg(C_MUTED)),
+            Span::styled("  (k toggle)", Style::default().fg(C_MUTED)),
         ]),
-        Line::from(""),
-        Line::from(Span::styled("Payload:", Style::default().fg(C_MUTED))),
-        Line::from(Span::styled(payload_display, Style::default().fg(C_CYAN))),
-        Line::from(""),
+        Line::from(vec![
+            Span::styled("Payload: ", Style::default().fg(C_MUTED)),
+            Span::styled(payload_display, Style::default().fg(C_CYAN)),
+        ]),
         Line::from(Span::styled(
             "CLI fallback: strust qr --url <LAN_URL>",
             Style::default().fg(C_MUTED),
@@ -3169,17 +3259,102 @@ fn render_qr_tab(f: &mut Frame, area: Rect, state: &MonitorState) {
     ];
 
     f.render_widget(
-        Paragraph::new(info_lines)
+        Paragraph::new(info_lines).wrap(Wrap { trim: false }),
+        left_rows[1],
+    );
+
+    // Right pane: Connect Coding Harness (Live)
+    let selected_idx = state.connect_harness_idx % MONITOR_HARNESSES.len();
+    let (_, selected_label, selected_path) = MONITOR_HARNESSES[selected_idx];
+
+    let mut connect_lines: Vec<Line> = Vec::with_capacity(MONITOR_HARNESSES.len() + 10);
+    connect_lines.push(Line::from(Span::styled(
+        "Switch or apply a harness anytime while running:",
+        Style::default().fg(C_MUTED),
+    )));
+    connect_lines.push(Line::from(""));
+
+    for (idx, (id, label, path)) in MONITOR_HARNESSES.iter().enumerate() {
+        let is_selected = idx == selected_idx;
+        if is_selected {
+            connect_lines.push(Line::from(vec![
+                Span::styled(
+                    format!(" ▸ {id:<12} "),
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(C_ACCENT)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("{label:<18}"),
+                    Style::default()
+                        .fg(C_ACCENT)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(*path, Style::default().fg(Color::White)),
+            ]));
+        } else {
+            connect_lines.push(Line::from(vec![
+                Span::styled(format!("   {id:<12} "), Style::default().fg(Color::White)),
+                Span::styled(format!("{label:<18}"), Style::default().fg(C_MUTED)),
+                Span::styled(*path, Style::default().fg(C_BORDER)),
+            ]));
+        }
+    }
+
+    connect_lines.push(Line::from(""));
+    connect_lines.push(Line::from(vec![
+        Span::styled("URL:    ", Style::default().fg(C_MUTED)),
+        Span::styled(&state.url, Style::default().fg(C_CYAN)),
+    ]));
+    connect_lines.push(Line::from(vec![
+        Span::styled("Model:  ", Style::default().fg(C_MUTED)),
+        Span::styled(model, Style::default().fg(Color::White)),
+    ]));
+    connect_lines.push(Line::from(vec![
+        Span::styled("Target: ", Style::default().fg(C_MUTED)),
+        Span::styled(
+            format!("{selected_label} -> {selected_path}"),
+            Style::default().fg(C_AMBER),
+        ),
+    ]));
+    connect_lines.push(Line::from(""));
+    connect_lines.push(Line::from(vec![
+        Span::styled(
+            "[a / Enter] Apply Config",
+            Style::default().fg(C_ACCENT).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            " (backs up .strust.bak)",
+            Style::default().fg(C_MUTED),
+        ),
+    ]));
+
+    if let Some((ref msg, is_error)) = state.connect_status {
+        connect_lines.push(Line::from(""));
+        let (prefix, color) = if is_error {
+            ("✗ ", C_RED)
+        } else {
+            ("✓ ", C_ACCENT)
+        };
+        connect_lines.push(Line::from(vec![
+            Span::styled(prefix, Style::default().fg(color).add_modifier(Modifier::BOLD)),
+            Span::styled(msg.as_str(), Style::default().fg(color)),
+        ]));
+    }
+
+    f.render_widget(
+        Paragraph::new(connect_lines)
             .wrap(Wrap { trim: false })
             .block(
                 Block::default()
                     .title(Span::styled(
-                        " Connection Info ",
+                        " Connect Coding Harness (Live) ",
                         Style::default().fg(C_CYAN).add_modifier(Modifier::BOLD),
                     ))
                     .borders(Borders::ALL)
                     .border_type(BorderType::Rounded)
-                    .border_style(Style::default().fg(C_BORDER)),
+                    .border_style(Style::default().fg(C_CYAN)),
             ),
         cols[1],
     );
@@ -4768,6 +4943,72 @@ mod tests {
         assert_eq!(h.decode_tok_s.len(), 60);
         assert_eq!(h.decode_tok_s.front().copied(), Some(25.0));
         assert_eq!(h.decode_tok_s.back().copied(), Some(84.0));
+    }
+
+    #[test]
+    fn renders_connect_tab_with_qr_and_harness_cycling() {
+        let mut state = make_state(false);
+        state.apply_telemetry(sample_telemetry());
+        assert_eq!(MonitorTab::Qr.label(), "Connect");
+        assert_eq!(state.connect_harness_idx, 0);
+        assert_eq!(MONITOR_HARNESSES[0].0, "opencode");
+
+        handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('7'), KeyModifiers::NONE));
+        assert_eq!(state.tab, MonitorTab::Qr);
+
+        let backend = TestBackend::new(120, 34);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| render_monitor_frame(f, &state)).unwrap();
+        let text = buffer_text(&terminal);
+        assert!(text.contains("[7] Connect"));
+        assert!(text.contains("Mobile QR Pairing"));
+        assert!(text.contains("Pairing Details"));
+        assert!(text.contains("Connect Coding Harness (Live)"));
+        assert!(text.contains("opencode"));
+        assert!(text.contains("claude-code"));
+        assert!(text.contains("codex"));
+        assert!(text.contains("openai"));
+        assert!(text.contains("[a / Enter] Apply Config"));
+        assert!(text.contains("~/.config/opencode/opencode.json"));
+
+        // Cycle down with Down, j, n
+        handle_key_event(&mut state, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(state.connect_harness_idx, 1);
+        assert_eq!(MONITOR_HARNESSES[state.connect_harness_idx].0, "pi");
+        handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        assert_eq!(state.connect_harness_idx, 2);
+        assert_eq!(MONITOR_HARNESSES[state.connect_harness_idx].0, "claude-code");
+        handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+        assert_eq!(state.connect_harness_idx, 3);
+        assert_eq!(MONITOR_HARNESSES[state.connect_harness_idx].0, "codex");
+
+        // Cycle up with Up and h
+        handle_key_event(&mut state, KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(state.connect_harness_idx, 2);
+        handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('h'), KeyModifiers::NONE));
+        assert_eq!(state.connect_harness_idx, 1);
+
+        // Wrap around from 0 backwards
+        handle_key_event(&mut state, KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(state.connect_harness_idx, 0);
+        handle_key_event(&mut state, KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(state.connect_harness_idx, MONITOR_HARNESSES.len() - 1);
+        assert_eq!(MONITOR_HARNESSES[state.connect_harness_idx].0, "openai");
+
+        // Wrap around forward
+        handle_key_event(&mut state, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(state.connect_harness_idx, 0);
+
+        // Status banner renders cleanly
+        state.connect_status = Some(("Applied opencode -> /tmp/opencode.json".to_string(), false));
+        terminal.draw(|f| render_monitor_frame(f, &state)).unwrap();
+        let updated = buffer_text(&terminal);
+        assert!(updated.contains("Applied opencode -> /tmp/opencode.json"));
+
+        // API key toggle still works on 'k'
+        assert!(!state.show_api_key);
+        handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE));
+        assert!(state.show_api_key);
     }
 
     #[test]
