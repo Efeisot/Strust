@@ -26,4 +26,5 @@ pub mod tui_catalog;
 pub mod tui_monitor;
 pub mod tui_settings;
 pub mod tui_store;
+pub mod tune;
 pub mod update;

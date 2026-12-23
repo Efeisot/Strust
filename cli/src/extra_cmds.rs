@@ -1,21 +1,28 @@
-//! Native Rust implementations of `scan`, `bench`, `drafting`, and `split`.
+//! Native Rust implementations of `scan`, `bench`, `drafting`, `split`, `doctor`, `components`,
+//! and `models explain`.
 //!
-//! Reference Python commands: `terminal/strata_cli/{scan_cmd.py,bench.py,drafting_cmd.py,split_cmd.py}`.
+//! Reference Python commands: `terminal/strata_cli/{scan_cmd.py,bench.py,bench_standard.py,drafting_cmd.py,split_cmd.py,models_explain.py}`.
 
 use std::collections::HashSet;
+use std::env;
 use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::downloads::{self, Category};
 use crate::families;
 use crate::serve;
 use crate::tui_catalog::{self, FitEstimate, HardwareSummary};
+use crate::tui_store;
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 // ---------------------------------------------------------------------------
 // Shared helpers
@@ -65,6 +72,142 @@ fn round1(n: f64) -> f64 {
 
 fn bytes_to_gb(bytes: u64) -> f64 {
     round1(bytes as f64 / 1e9)
+}
+
+fn home_dir() -> Option<PathBuf> {
+    env::var_os("HOME")
+        .or_else(|| env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+}
+
+/// Default Strata config directory (`~/.config/strata` on Unix, `%APPDATA%/Strata` on Windows).
+pub fn default_config_dir() -> PathBuf {
+    if cfg!(windows) {
+        let base = env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .or_else(|| home_dir().map(|h| h.join("AppData").join("Roaming")))
+            .unwrap_or_default();
+        base.join("Strata")
+    } else {
+        let base = env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| home_dir().map(|h| h.join(".config")))
+            .unwrap_or_default();
+        base.join("strata")
+    }
+}
+
+/// Howard Hinnant's civil-from-days algorithm (UTC calendar without external crate).
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    (year, m as u32, d as u32)
+}
+
+fn utc_parts() -> (i64, u32, u32, u64, u64, u64) {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let (year, month, day) = civil_from_days(days);
+    (year, month, day, rem / 3600, (rem % 3600) / 60, rem % 60)
+}
+
+/// Filename-safe UTC timestamp slug (`YYYYMMDD-HHMMSS`).
+pub fn timestamp_slug() -> String {
+    let (y, mo, d, h, mi, s) = utc_parts();
+    format!("{y:04}{mo:02}{d:02}-{h:02}{mi:02}{s:02}")
+}
+
+/// ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`).
+pub fn timestamp_iso() -> String {
+    let (y, mo, d, h, mi, s) = utc_parts();
+    format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}Z")
+}
+
+/// Atomically write bytes to `path` with `0o600` permissions on Unix.
+pub fn atomic_write_private(path: &Path, payload: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| {
+                format!("cannot create directory '{}': {e}", parent.display())
+            })?;
+        }
+    }
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let tmp = path.with_file_name(format!(".strust-{}-{fname}-{seq}.tmp", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut fh = File::create(&tmp)?;
+        fh.write_all(payload)?;
+        fh.sync_all()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        }
+        fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("cannot write '{}': {e}", path.display()));
+    }
+    Ok(())
+}
+
+/// Directory for saved `strust bench` JSON reports (`$STRATA_BENCH_RUNS_DIR` or `~/.config/strata/bench-runs`).
+pub fn bench_runs_dir() -> PathBuf {
+    if let Some(explicit) = env::var_os("STRATA_BENCH_RUNS_DIR") {
+        let p = PathBuf::from(explicit);
+        if !p.as_os_str().is_empty() {
+            return p;
+        }
+    }
+    default_config_dir().join("bench-runs")
+}
+
+pub(crate) fn parse_draft_window(raw: &str) -> Result<u8, String> {
+    let v: u8 = raw
+        .parse()
+        .map_err(|_| format!("invalid --draft-window '{raw}' (expected 1..7)"))?;
+    if !(1..=7).contains(&v) {
+        return Err("--draft-window must be between 1 and 7".to_string());
+    }
+    Ok(v)
+}
+
+pub(crate) fn parse_draft_conf(raw: &str) -> Result<f64, String> {
+    let v: f64 = raw
+        .parse()
+        .map_err(|_| format!("invalid --draft-conf '{raw}' (expected float 0..1)"))?;
+    if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+        return Err("--draft-conf must be between 0.0 and 1.0".to_string());
+    }
+    Ok(v)
+}
+
+pub(crate) fn parse_gpu_limit(raw: &str) -> Result<u8, String> {
+    let v: u8 = raw
+        .parse()
+        .map_err(|_| format!("invalid --gpu-usage-limit '{raw}' (expected 1..100)"))?;
+    if !(1..=100).contains(&v) {
+        return Err("--gpu-usage-limit must be between 1 and 100".to_string());
+    }
+    Ok(v)
 }
 
 // ---------------------------------------------------------------------------
@@ -571,43 +714,252 @@ pub fn run_scan(args: &[OsString]) -> Option<ExitCode> {
 }
 
 // ---------------------------------------------------------------------------
-// 2. `strust bench [--model PATH] [--draft PATH] [--prompt-tokens N] [--gen N] [--ctx N] [--gpu-usage-limit N] [--dry-run] [--help]`
+// 2. `strust bench [run|report <file>|compare <a.json> <b.json>] [OPTIONS]`
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DSparkStats {
+    pub rounds: u64,
+    pub accepted: u64,
+    pub total: u64,
+    pub draft_per_step: f64,
+    pub tok_per_step: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BenchMetrics {
+    pub pp_tokens: u64,
+    pub pp_tok_s: f64,
+    pub tg_tokens: u64,
+    pub tg_tok_s: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dspark: Option<DSparkStats>,
+    pub raw_line: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BenchReport {
+    pub schema_version: u32,
+    pub created_at: String,
+    pub model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub draft: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub draft_window: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub draft_conf: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gen: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ctx: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpu_usage_limit: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
+    pub metrics: BenchMetrics,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpu_name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct BenchComparison {
+    pub a_label: String,
+    pub b_label: String,
+    pub a_pp_tok_s: f64,
+    pub b_pp_tok_s: f64,
+    pub pp_delta_tok_s: f64,
+    pub pp_delta_pct: Option<f64>,
+    pub a_tg_tok_s: f64,
+    pub b_tg_tok_s: f64,
+    pub tg_delta_tok_s: f64,
+    pub tg_delta_pct: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub a_tok_per_step: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub b_tok_per_step: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SaveTarget {
+    None,
+    Auto,
+    Path(PathBuf),
+}
+
+impl Default for SaveTarget {
+    fn default() -> Self {
+        SaveTarget::None
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct BenchConfig {
     pub model: Option<PathBuf>,
     pub draft: Option<PathBuf>,
+    pub draft_window: Option<u8>,
+    pub draft_conf: Option<f64>,
     pub engine: Option<PathBuf>,
     pub prompt_tokens: Option<u32>,
     pub gen: Option<u32>,
     pub ctx: Option<u32>,
     pub gpu_usage_limit: Option<u8>,
+    pub save: SaveTarget,
     pub dry_run: bool,
+    pub json: bool,
+}
+
+impl Default for BenchConfig {
+    fn default() -> Self {
+        Self {
+            model: None,
+            draft: None,
+            draft_window: None,
+            draft_conf: None,
+            engine: None,
+            prompt_tokens: None,
+            gen: None,
+            ctx: None,
+            gpu_usage_limit: None,
+            save: SaveTarget::None,
+            dry_run: false,
+            json: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum BenchCmd {
+    Run(BenchConfig),
+    Report { file: PathBuf, json: bool },
+    Compare { a: PathBuf, b: PathBuf, json: bool },
 }
 
 fn print_bench_help() {
     println!(
-        "strust bench — run a prefill/decode benchmark via strata-minicpm5 --bench\n\n\
+        "strust bench — run, inspect, and compare prefill/decode benchmarks via strata-minicpm5 --bench\n\n\
          USAGE:\n\
-           strust bench [OPTIONS]\n\n\
+           strust bench [run] [OPTIONS]\n\
+           strust bench report <file.json> [--json]\n\
+           strust bench compare <a.json> <b.json> [--json]\n\n\
+         SUBCOMMANDS:\n\
+           run                       Execute strata-minicpm5 --bench (default)\n\
+           report <file>             Print a summary table for a saved JSON report\n\
+           compare <a.json> <b.json> Print side-by-side pp/tg tok/s and speedup delta\n\n\
          OPTIONS:\n\
            --model, -m PATH          Model GGUF path (default: first local GGUF model)\n\
            --draft PATH              Optional DSpark/draft GGUF path\n\
+           --draft-window N          DSpark draft window 1..7\n\
+           --draft-conf F            DSpark confidence threshold 0.0..1.0\n\
            --engine PATH             Explicit path to strata-minicpm5 binary\n\
            --prompt-tokens N         Synthetic prompt tokens for prefill benchmark\n\
            --gen N                   Number of tokens to generate\n\
            --ctx N                   Context window size\n\
            --gpu-usage-limit 1..100  GPU duty-cycle limit percent\n\
+           --save [PATH]             Save JSON report (default: ~/.config/strata/bench-runs/bench-<ts>.json)\n\
            --dry-run                 Print the resolved command without running it\n\
+           --json                    Emit machine-readable JSON output\n\
+           --output human|json       Output format (default: human)\n\
            -h, --help                Show this help"
     );
 }
 
 fn parse_bench_args(args: &[OsString]) -> Result<Option<BenchConfig>, String> {
+    match parse_bench_cmd(args)? {
+        Some(BenchCmd::Run(cfg)) => Ok(Some(cfg)),
+        None => Ok(None),
+        Some(other) => Err(format!("expected run arguments, got {other:?}")),
+    }
+}
+
+fn parse_bench_cmd(args: &[OsString]) -> Result<Option<BenchCmd>, String> {
     let words = to_utf8_words(args)?;
+    if words.is_empty() {
+        return Ok(Some(BenchCmd::Run(BenchConfig::default())));
+    }
+    match words[0] {
+        "-h" | "--help" | "help" => {
+            print_bench_help();
+            return Ok(None);
+        }
+        "report" => {
+            let mut file: Option<PathBuf> = None;
+            let mut json = false;
+            let mut i = 1;
+            while i < words.len() {
+                match words[i] {
+                    "-h" | "--help" => {
+                        print_bench_help();
+                        return Ok(None);
+                    }
+                    "--json" => json = true,
+                    "--output" => {
+                        i += 1;
+                        match words.get(i).copied() {
+                            Some("human") => json = false,
+                            Some("json") => json = true,
+                            Some(other) => {
+                                return Err(format!(
+                                    "invalid --output '{other}' (expected human or json)"
+                                ))
+                            }
+                            None => return Err("missing value for --output".to_string()),
+                        }
+                    }
+                    arg if arg.starts_with('-') => return Err(format!("unknown option '{arg}'")),
+                    pos if file.is_none() => file = Some(PathBuf::from(pos)),
+                    extra => return Err(format!("unexpected argument '{extra}'")),
+                }
+                i += 1;
+            }
+            let file = file.ok_or("usage: strust bench report <file.json> [--json]")?;
+            return Ok(Some(BenchCmd::Report { file, json }));
+        }
+        "compare" => {
+            let mut pos_args: Vec<PathBuf> = Vec::new();
+            let mut json = false;
+            let mut i = 1;
+            while i < words.len() {
+                match words[i] {
+                    "-h" | "--help" => {
+                        print_bench_help();
+                        return Ok(None);
+                    }
+                    "--json" => json = true,
+                    "--output" => {
+                        i += 1;
+                        match words.get(i).copied() {
+                            Some("human") => json = false,
+                            Some("json") => json = true,
+                            Some(other) => {
+                                return Err(format!(
+                                    "invalid --output '{other}' (expected human or json)"
+                                ))
+                            }
+                            None => return Err("missing value for --output".to_string()),
+                        }
+                    }
+                    arg if arg.starts_with('-') => return Err(format!("unknown option '{arg}'")),
+                    pos => pos_args.push(PathBuf::from(pos)),
+                }
+                i += 1;
+            }
+            if pos_args.len() != 2 {
+                return Err("usage: strust bench compare <a.json> <b.json> [--json]".to_string());
+            }
+            return Ok(Some(BenchCmd::Compare {
+                a: pos_args.remove(0),
+                b: pos_args.remove(0),
+                json,
+            }));
+        }
+        _ => {}
+    }
+
+    let start = if words[0] == "run" { 1 } else { 0 };
     let mut cfg = BenchConfig::default();
-    let mut i = 0;
+    let mut i = start;
     while i < words.len() {
         let arg = words[i];
         let next = |idx: &mut usize, flag: &str| -> Result<&str, String> {
@@ -628,6 +980,12 @@ fn parse_bench_args(args: &[OsString]) -> Result<Option<BenchConfig>, String> {
             "--draft" | "--draft-model" => {
                 cfg.draft = Some(PathBuf::from(next(&mut i, arg)?));
             }
+            "--draft-window" => {
+                cfg.draft_window = Some(parse_draft_window(next(&mut i, arg)?)?);
+            }
+            "--draft-conf" => {
+                cfg.draft_conf = Some(parse_draft_conf(next(&mut i, arg)?)?);
+            }
             "--engine" => {
                 cfg.engine = Some(PathBuf::from(next(&mut i, arg)?));
             }
@@ -641,21 +999,36 @@ fn parse_bench_args(args: &[OsString]) -> Result<Option<BenchConfig>, String> {
                 cfg.ctx = Some(parse_u32_pos(next(&mut i, arg)?, "--ctx")?);
             }
             "--gpu-usage-limit" => {
-                let raw = next(&mut i, arg)?;
-                let v: u8 = raw
-                    .parse()
-                    .map_err(|_| format!("invalid --gpu-usage-limit '{raw}' (expected 1..100)"))?;
-                if !(1..=100).contains(&v) {
-                    return Err("--gpu-usage-limit must be between 1 and 100".to_string());
+                cfg.gpu_usage_limit = Some(parse_gpu_limit(next(&mut i, arg)?)?);
+            }
+            "--save" => {
+                if let Some(val) = words.get(i + 1).copied() {
+                    if !val.starts_with('-') {
+                        cfg.save = SaveTarget::Path(PathBuf::from(val));
+                        i += 1;
+                    } else {
+                        cfg.save = SaveTarget::Auto;
+                    }
+                } else {
+                    cfg.save = SaveTarget::Auto;
                 }
-                cfg.gpu_usage_limit = Some(v);
             }
             "--dry-run" => cfg.dry_run = true,
+            "--json" => cfg.json = true,
+            "--output" => match next(&mut i, arg)? {
+                "human" => cfg.json = false,
+                "json" => cfg.json = true,
+                other => {
+                    return Err(format!(
+                        "invalid --output '{other}' (expected human or json)"
+                    ))
+                }
+            },
             other => return Err(format!("unknown option '{other}'")),
         }
         i += 1;
     }
-    Ok(Some(cfg))
+    Ok(Some(BenchCmd::Run(cfg)))
 }
 
 pub fn build_bench_args(cfg: &BenchConfig, model: &Path) -> Vec<OsString> {
@@ -667,6 +1040,14 @@ pub fn build_bench_args(cfg: &BenchConfig, model: &Path) -> Vec<OsString> {
     if let Some(ref draft) = cfg.draft {
         out.push(OsString::from("--draft"));
         out.push(draft.as_os_str().to_os_string());
+    }
+    if let Some(w) = cfg.draft_window {
+        out.push(OsString::from("--draft-window"));
+        out.push(OsString::from(w.to_string()));
+    }
+    if let Some(conf) = cfg.draft_conf {
+        out.push(OsString::from("--draft-conf"));
+        out.push(OsString::from(format!("{conf}")));
     }
     if let Some(n) = cfg.prompt_tokens {
         out.push(OsString::from("--prompt-tokens"));
@@ -685,6 +1066,251 @@ pub fn build_bench_args(cfg: &BenchConfig, model: &Path) -> Vec<OsString> {
         out.push(OsString::from(pct.to_string()));
     }
     out
+}
+
+fn parse_tok_segment(seg: &str, prefix: &str) -> Option<(u64, f64)> {
+    let body = seg.trim().strip_prefix(prefix)?.trim();
+    // Expected: "<count> tok (<rate> tok/s)"
+    let (count_str, rest) = body.split_once("tok")?;
+    let count: u64 = count_str.trim().parse().ok()?;
+    let open = rest.find('(')?;
+    let close = rest[open + 1..].find(')')?;
+    let inner = rest[open + 1..open + 1 + close].trim();
+    let rate_str = inner.strip_suffix("tok/s")?.trim();
+    let rate: f64 = rate_str.parse().ok()?;
+    if !rate.is_finite() || rate < 0.0 {
+        return None;
+    }
+    Some((count, rate))
+}
+
+fn parse_dspark_segment(seg: &str) -> Option<DSparkStats> {
+    let body = seg.trim().strip_prefix("dspark:")?.trim();
+    let mut rounds: Option<u64> = None;
+    let mut accepted: Option<u64> = None;
+    let mut total: Option<u64> = None;
+    for part in body.split_whitespace() {
+        if let Some(v) = part.strip_prefix("rounds=") {
+            rounds = v.parse().ok();
+        } else if let Some(v) = part.strip_prefix("accepted=") {
+            if let Some((a, t)) = v.split_once('/') {
+                accepted = a.parse().ok();
+                total = t.parse().ok();
+            }
+        }
+    }
+    let mut draft_per_step = 0.0;
+    let mut tok_per_step = 0.0;
+    if let (Some(open), Some(close)) = (body.find('('), body.rfind(')')) {
+        if close > open {
+            for item in body[open + 1..close].split(',') {
+                let it = item.trim();
+                if let Some(v) = it.strip_suffix("draft/step") {
+                    if let Ok(n) = v.trim().parse::<f64>() {
+                        draft_per_step = n;
+                    }
+                } else if let Some(v) = it.strip_suffix("tok/step") {
+                    if let Ok(n) = v.trim().parse::<f64>() {
+                        tok_per_step = n;
+                    }
+                }
+            }
+        }
+    }
+    Some(DSparkStats {
+        rounds: rounds?,
+        accepted: accepted?,
+        total: total?,
+        draft_per_step,
+        tok_per_step,
+    })
+}
+
+/// Parse `strata-minicpm5 --bench` output line:
+/// `pp: 512 tok (3468.7 tok/s) | tg: 128 tok (147.9 tok/s)`
+/// optionally followed by `| dspark: rounds=38 accepted=92/266 (2.42 draft/step, 3.42 tok/step)`.
+pub fn parse_bench_output(text: &str) -> Option<BenchMetrics> {
+    for line in text.lines().rev() {
+        let trimmed = line.trim();
+        if !trimmed.contains("pp:") || !trimmed.contains("tg:") {
+            continue;
+        }
+        let segments: Vec<&str> = trimmed.split('|').map(str::trim).collect();
+        let pp_seg = segments.iter().find(|s| s.starts_with("pp:"))?;
+        let tg_seg = segments.iter().find(|s| s.starts_with("tg:"))?;
+        let (pp_tokens, pp_tok_s) = parse_tok_segment(pp_seg, "pp:")?;
+        let (tg_tokens, tg_tok_s) = parse_tok_segment(tg_seg, "tg:")?;
+        let dspark = segments
+            .iter()
+            .find(|s| s.starts_with("dspark:"))
+            .and_then(|s| parse_dspark_segment(s));
+        return Some(BenchMetrics {
+            pp_tokens,
+            pp_tok_s,
+            tg_tokens,
+            tg_tok_s,
+            dspark,
+            raw_line: trimmed.to_string(),
+        });
+    }
+    None
+}
+
+fn load_bench_report(path: &Path) -> Result<BenchReport, String> {
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("cannot read bench report '{}': {e}", path.display()))?;
+    serde_json::from_str(&raw)
+        .map_err(|e| format!("cannot parse bench report '{}': {e}", path.display()))
+}
+
+fn save_bench_report(report: &BenchReport, target: &SaveTarget) -> Result<Option<PathBuf>, String> {
+    let path = match target {
+        SaveTarget::None => return Ok(None),
+        SaveTarget::Auto => bench_runs_dir().join(format!("bench-{}.json", timestamp_slug())),
+        SaveTarget::Path(p) => p.clone(),
+    };
+    let mut bytes = serde_json::to_vec_pretty(report)
+        .map_err(|e| format!("cannot serialize bench report: {e}"))?;
+    bytes.push(b'\n');
+    atomic_write_private(&path, &bytes)?;
+    Ok(Some(path))
+}
+
+fn delta_pct(base: f64, next: f64) -> Option<f64> {
+    if !base.is_finite() || base <= 0.0 {
+        return None;
+    }
+    Some(round1(((next - base) / base) * 100.0))
+}
+
+pub fn compare_bench_reports(
+    a_label: &str,
+    a: &BenchReport,
+    b_label: &str,
+    b: &BenchReport,
+) -> BenchComparison {
+    BenchComparison {
+        a_label: a_label.to_string(),
+        b_label: b_label.to_string(),
+        a_pp_tok_s: a.metrics.pp_tok_s,
+        b_pp_tok_s: b.metrics.pp_tok_s,
+        pp_delta_tok_s: round1(b.metrics.pp_tok_s - a.metrics.pp_tok_s),
+        pp_delta_pct: delta_pct(a.metrics.pp_tok_s, b.metrics.pp_tok_s),
+        a_tg_tok_s: a.metrics.tg_tok_s,
+        b_tg_tok_s: b.metrics.tg_tok_s,
+        tg_delta_tok_s: round1(b.metrics.tg_tok_s - a.metrics.tg_tok_s),
+        tg_delta_pct: delta_pct(a.metrics.tg_tok_s, b.metrics.tg_tok_s),
+        a_tok_per_step: a.metrics.dspark.as_ref().map(|d| d.tok_per_step),
+        b_tok_per_step: b.metrics.dspark.as_ref().map(|d| d.tok_per_step),
+    }
+}
+
+fn format_bench_report_human(report: &BenchReport, saved_path: Option<&Path>) -> String {
+    let mut lines = Vec::new();
+    let model_name = Path::new(&report.model)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(&report.model);
+    lines.push(format!("Benchmark report — {model_name}"));
+    lines.push(format!("  Created: {}", report.created_at));
+    if let Some(ref gpu) = report.gpu_name {
+        lines.push(format!("  GPU:     {gpu}"));
+    }
+    if let Some(ref draft) = report.draft {
+        let dname = Path::new(draft)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(draft);
+        let win = report
+            .draft_window
+            .map(|w| format!("win={w}"))
+            .unwrap_or_else(|| "win=default".to_string());
+        let conf = report
+            .draft_conf
+            .map(|c| format!("conf={c:.2}"))
+            .unwrap_or_else(|| "conf=default".to_string());
+        lines.push(format!("  Draft:   {dname} ({win}, {conf})"));
+    } else {
+        lines.push("  Draft:   none (baseline)".to_string());
+    }
+    if let Some(pct) = report.gpu_usage_limit {
+        lines.push(format!("  Limit:   {pct}% GPU usage"));
+    }
+    lines.push(String::new());
+    lines.push(format!(
+        "  {:<12} {:>10} {:>14}",
+        "METRIC", "TOKENS", "THROUGHPUT"
+    ));
+    lines.push(format!("  {}", "-".repeat(40)));
+    lines.push(format!(
+        "  {:<12} {:>10} {:>10.1} tok/s",
+        "prefill (pp)", report.metrics.pp_tokens, report.metrics.pp_tok_s
+    ));
+    lines.push(format!(
+        "  {:<12} {:>10} {:>10.1} tok/s",
+        "decode (tg)", report.metrics.tg_tokens, report.metrics.tg_tok_s
+    ));
+    if let Some(ref ds) = report.metrics.dspark {
+        lines.push(format!(
+            "  {:<12} {:>10} {:>10.2} tok/step ({}/{} accepted, {:.2} draft/step)",
+            "dspark", ds.rounds, ds.tok_per_step, ds.accepted, ds.total, ds.draft_per_step
+        ));
+    }
+    if let Some(p) = saved_path {
+        lines.push(format!("\nSaved report: {}", p.display()));
+    }
+    lines.join("\n")
+}
+
+fn format_pct_delta(pct: Option<f64>) -> String {
+    match pct {
+        Some(p) => format!("{p:+.1}%"),
+        None => "—".to_string(),
+    }
+}
+
+fn format_comparison_human(cmp: &BenchComparison) -> String {
+    let mut lines = Vec::new();
+    lines.push(format!(
+        "Benchmark comparison: {} vs {}",
+        cmp.a_label, cmp.b_label
+    ));
+    lines.push(format!(
+        "  {:<14} {:>13} {:>13} {:>12} {:>9}",
+        "METRIC", "A (base)", "B (candidate)", "DELTA", "SPEEDUP"
+    ));
+    lines.push(format!("  {}", "-".repeat(66)));
+    lines.push(format!(
+        "  {:<14} {:>9.1} t/s {:>9.1} t/s {:>+9.1} t/s {:>9}",
+        "prefill (pp)",
+        cmp.a_pp_tok_s,
+        cmp.b_pp_tok_s,
+        cmp.pp_delta_tok_s,
+        format_pct_delta(cmp.pp_delta_pct)
+    ));
+    lines.push(format!(
+        "  {:<14} {:>9.1} t/s {:>9.1} t/s {:>+9.1} t/s {:>9}",
+        "decode (tg)",
+        cmp.a_tg_tok_s,
+        cmp.b_tg_tok_s,
+        cmp.tg_delta_tok_s,
+        format_pct_delta(cmp.tg_delta_pct)
+    ));
+    if cmp.a_tok_per_step.is_some() || cmp.b_tok_per_step.is_some() {
+        let a_s = cmp
+            .a_tok_per_step
+            .map(|v| format!("{v:.2}"))
+            .unwrap_or_else(|| "—".to_string());
+        let b_s = cmp
+            .b_tok_per_step
+            .map(|v| format!("{v:.2}"))
+            .unwrap_or_else(|| "—".to_string());
+        lines.push(format!(
+            "  {:<14} {:>13} {:>13}",
+            "dspark tok/st", a_s, b_s
+        ));
+    }
+    lines.join("\n")
 }
 
 fn resolve_bench_model(cfg: &BenchConfig, local_models: &[PathBuf]) -> Result<PathBuf, String> {
@@ -715,7 +1341,7 @@ fn resolve_bench_command_line(
 }
 
 pub fn run_bench(args: &[OsString]) -> Option<ExitCode> {
-    let cfg = match parse_bench_args(args) {
+    let cmd = match parse_bench_cmd(args) {
         Ok(Some(c)) => c,
         Ok(None) => return Some(ExitCode::SUCCESS),
         Err(msg) => {
@@ -724,6 +1350,83 @@ pub fn run_bench(args: &[OsString]) -> Option<ExitCode> {
         }
     };
 
+    match cmd {
+        BenchCmd::Report { file, json } => {
+            let report = match load_bench_report(&file) {
+                Ok(r) => r,
+                Err(msg) => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
+                                "schema_version": 1,
+                                "ok": false,
+                                "error": { "code": "report_read_failed", "message": msg }
+                            }))
+                            .unwrap_or_default()
+                        );
+                    } else {
+                        eprintln!("strust bench report: {msg}");
+                    }
+                    return Some(ExitCode::from(5));
+                }
+            };
+            if json {
+                let payload = json!({
+                    "schema_version": 1,
+                    "ok": true,
+                    "file": file.display().to_string(),
+                    "report": report,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload).unwrap_or_default());
+            } else {
+                println!("{}", format_bench_report_human(&report, None));
+            }
+            Some(ExitCode::SUCCESS)
+        }
+        BenchCmd::Compare { a, b, json } => {
+            let rep_a = match load_bench_report(&a) {
+                Ok(r) => r,
+                Err(msg) => {
+                    eprintln!("strust bench compare: {msg}");
+                    return Some(ExitCode::from(5));
+                }
+            };
+            let rep_b = match load_bench_report(&b) {
+                Ok(r) => r,
+                Err(msg) => {
+                    eprintln!("strust bench compare: {msg}");
+                    return Some(ExitCode::from(5));
+                }
+            };
+            let a_label = a
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("A");
+            let b_label = b
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("B");
+            let cmp = compare_bench_reports(a_label, &rep_a, b_label, &rep_b);
+            if json {
+                let payload = json!({
+                    "schema_version": 1,
+                    "ok": true,
+                    "comparison": cmp,
+                    "a": rep_a,
+                    "b": rep_b,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload).unwrap_or_default());
+            } else {
+                println!("{}", format_comparison_human(&cmp));
+            }
+            Some(ExitCode::SUCCESS)
+        }
+        BenchCmd::Run(cfg) => run_bench_exec(&cfg),
+    }
+}
+
+fn run_bench_exec(cfg: &BenchConfig) -> Option<ExitCode> {
     let local_models: Vec<PathBuf> = if cfg.model.is_none() {
         tui_catalog::scan_local_assets()
             .models
@@ -735,34 +1438,163 @@ pub fn run_bench(args: &[OsString]) -> Option<ExitCode> {
     };
 
     let engine_path = serve::resolve_engine(cfg.engine.as_deref());
-    let (_model, engine_args, cmd_line) =
-        match resolve_bench_command_line(&cfg, &local_models, engine_path.as_deref()) {
+    let (model, engine_args, cmd_line) =
+        match resolve_bench_command_line(cfg, &local_models, engine_path.as_deref()) {
             Ok(res) => res,
             Err(msg) => {
-                eprintln!("strust bench: {msg}");
+                if cfg.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "schema_version": 1,
+                            "ok": false,
+                            "error": { "code": "bench_setup_failed", "message": msg }
+                        }))
+                        .unwrap_or_default()
+                    );
+                } else {
+                    eprintln!("strust bench: {msg}");
+                }
                 return Some(ExitCode::from(5));
             }
         };
 
     if cfg.dry_run {
-        println!("{cmd_line}");
+        if cfg.json {
+            let payload = json!({
+                "schema_version": 1,
+                "ok": true,
+                "dry_run": true,
+                "command": cmd_line,
+                "model": model.display().to_string(),
+                "draft": cfg.draft.as_ref().map(|p| p.display().to_string()),
+                "draft_window": cfg.draft_window,
+                "draft_conf": cfg.draft_conf,
+                "prompt_tokens": cfg.prompt_tokens,
+                "gen": cfg.gen,
+                "ctx": cfg.ctx,
+                "gpu_usage_limit": cfg.gpu_usage_limit,
+            });
+            println!("{}", serde_json::to_string_pretty(&payload).unwrap_or_default());
+        } else {
+            println!("{cmd_line}");
+        }
         return Some(ExitCode::SUCCESS);
     }
 
     let Some(exe) = engine_path else {
-        eprintln!(
-            "strust bench: could not locate `strata-minicpm5` (set --engine PATH or $STRATA_MINICPM5_BIN)"
-        );
+        let msg = "could not locate `strata-minicpm5` (set --engine PATH or $STRATA_MINICPM5_BIN)";
+        if cfg.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "schema_version": 1,
+                    "ok": false,
+                    "error": { "code": "engine_not_found", "message": msg }
+                }))
+                .unwrap_or_default()
+            );
+        } else {
+            eprintln!("strust bench: {msg}");
+        }
         return Some(ExitCode::from(5));
     };
 
-    match Command::new(&exe).args(&engine_args).status() {
-        Ok(status) => Some(ExitCode::from(status.code().unwrap_or(1) as u8)),
+    let output = match Command::new(&exe).args(&engine_args).output() {
+        Ok(o) => o,
         Err(err) => {
             eprintln!("strust bench: failed to launch '{}': {err}", exe.display());
-            Some(ExitCode::from(5))
+            return Some(ExitCode::from(5));
         }
+    };
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() {
+        let code = output.status.code().unwrap_or(1) as u8;
+        if cfg.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "schema_version": 1,
+                    "ok": false,
+                    "exit_code": code,
+                    "stderr": stderr.trim(),
+                    "stdout": stdout.trim(),
+                }))
+                .unwrap_or_default()
+            );
+        } else {
+            if !stdout.trim().is_empty() {
+                print!("{stdout}");
+            }
+            if !stderr.trim().is_empty() {
+                eprint!("{stderr}");
+            }
+        }
+        return Some(ExitCode::from(code));
     }
+
+    let combined = format!("{stdout}\n{stderr}");
+    let Some(metrics) = parse_bench_output(&combined) else {
+        if cfg.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "schema_version": 1,
+                    "ok": true,
+                    "metrics": Value::Null,
+                    "raw_stdout": stdout.trim(),
+                    "raw_stderr": stderr.trim(),
+                }))
+                .unwrap_or_default()
+            );
+        } else {
+            print!("{stdout}");
+            if !stderr.trim().is_empty() {
+                eprint!("{stderr}");
+            }
+        }
+        return Some(ExitCode::SUCCESS);
+    };
+
+    let hw = tui_catalog::detect_hardware_summary();
+    let report = BenchReport {
+        schema_version: 1,
+        created_at: timestamp_iso(),
+        model: model.display().to_string(),
+        draft: cfg.draft.as_ref().map(|p| p.display().to_string()),
+        draft_window: cfg.draft_window,
+        draft_conf: cfg.draft_conf,
+        prompt_tokens: cfg.prompt_tokens,
+        gen: cfg.gen,
+        ctx: cfg.ctx,
+        gpu_usage_limit: cfg.gpu_usage_limit,
+        engine: Some(exe.display().to_string()),
+        metrics,
+        gpu_name: Some(hw.gpu_name),
+    };
+
+    let saved_path = match save_bench_report(&report, &cfg.save) {
+        Ok(p) => p,
+        Err(msg) => {
+            eprintln!("strust bench: warning: {msg}");
+            None
+        }
+    };
+
+    if cfg.json {
+        let payload = json!({
+            "schema_version": 1,
+            "ok": true,
+            "saved_path": saved_path.as_ref().map(|p| p.display().to_string()),
+            "report": report,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload).unwrap_or_default());
+    } else {
+        println!("{}", format_bench_report_human(&report, saved_path.as_deref()));
+    }
+    Some(ExitCode::SUCCESS)
 }
 
 // ---------------------------------------------------------------------------
@@ -1427,6 +2259,798 @@ pub fn run_split(args: &[OsString]) -> Option<ExitCode> {
 }
 
 // ---------------------------------------------------------------------------
+// 5. `strust doctor [--json]` & `strust components [--json]`
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DoctorCheck {
+    pub id: String,
+    pub name: String,
+    pub status: String, // "ok" | "warn" | "miss"
+    pub detail: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fix: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ComponentStatus {
+    pub name: String,
+    pub kind: String, // "engine" | "helper" | "shim"
+    pub required: bool,
+    pub found: bool,
+    pub executable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub symlink_target: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DoctorReport {
+    pub schema_version: u32,
+    pub ok: bool,
+    pub hardware: HardwareSummary,
+    pub components: Vec<ComponentStatus>,
+    pub checks: Vec<DoctorCheck>,
+    pub models_count: usize,
+    pub drafters_count: usize,
+    pub loras_count: usize,
+    pub ok_count: usize,
+    pub warn_count: usize,
+    pub miss_count: usize,
+}
+
+fn is_executable(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path)
+            .map(|m| m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn find_sibling_or_path_binary(name: &str, engine_dir: Option<&Path>) -> Option<PathBuf> {
+    if let Some(dir) = engine_dir {
+        let cand = dir.join(name);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    if let Ok(exe) = env::current_exe() {
+        for anc in exe.ancestors().skip(1).take(6) {
+            let cand = anc.join("engines").join(name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    let cwd_cand = PathBuf::from("engines").join(name);
+    if cwd_cand.is_file() {
+        return Some(cwd_cand);
+    }
+    if let Some(path_var) = env::var_os("PATH") {
+        for dir in env::split_paths(&path_var) {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+fn inspect_shim(name: &str) -> ComponentStatus {
+    let shim_path = home_dir().map(|h| h.join(".local").join("bin").join(name));
+    let Some(path) = shim_path else {
+        return ComponentStatus {
+            name: name.to_string(),
+            kind: "shim".to_string(),
+            required: false,
+            found: false,
+            executable: false,
+            path: None,
+            symlink_target: None,
+        };
+    };
+    let meta = fs::symlink_metadata(&path).ok();
+    let symlink_target = if meta.as_ref().is_some_and(|m| m.file_type().is_symlink()) {
+        fs::read_link(&path)
+            .ok()
+            .map(|t| t.display().to_string())
+    } else {
+        None
+    };
+    let found = path.is_file();
+    let executable = is_executable(&path);
+    ComponentStatus {
+        name: name.to_string(),
+        kind: "shim".to_string(),
+        required: false,
+        found,
+        executable,
+        path: Some(path.display().to_string()),
+        symlink_target,
+    }
+}
+
+pub fn build_doctor_report() -> DoctorReport {
+    let minicpm = serve::resolve_engine(None);
+    let engine_dir = minicpm.as_deref().and_then(Path::parent);
+    let mut components = Vec::new();
+    let mut checks = Vec::new();
+
+    // 1. Primary engine & sibling components
+    let minicpm_exec = minicpm.as_deref().is_some_and(is_executable);
+    components.push(ComponentStatus {
+        name: "strata-minicpm5".to_string(),
+        kind: "engine".to_string(),
+        required: true,
+        found: minicpm.is_some(),
+        executable: minicpm_exec,
+        path: minicpm.as_ref().map(|p| p.display().to_string()),
+        symlink_target: None,
+    });
+    if let Some(ref p) = minicpm {
+        let status = if minicpm_exec { "ok" } else { "warn" };
+        checks.push(DoctorCheck {
+            id: "engine.minicpm5".to_string(),
+            name: "strata-minicpm5".to_string(),
+            status: status.to_string(),
+            detail: if minicpm_exec {
+                p.display().to_string()
+            } else {
+                format!("found at {} but not executable", p.display())
+            },
+            fix: if minicpm_exec {
+                None
+            } else {
+                Some(format!("chmod +x '{}'", p.display()))
+            },
+        });
+    } else {
+        checks.push(DoctorCheck {
+            id: "engine.minicpm5".to_string(),
+            name: "strata-minicpm5".to_string(),
+            status: "miss".to_string(),
+            detail: "binary not found in engines/, $STRATA_MINICPM5_BIN, or PATH".to_string(),
+            fix: Some("Install/build engines/strata-minicpm5 or set $STRATA_MINICPM5_BIN".to_string()),
+        });
+    }
+
+    for helper in ["strata", "strata-device", "strata-gguf", "strata-topo"] {
+        let found = find_sibling_or_path_binary(helper, engine_dir);
+        let executable = found.as_deref().is_some_and(is_executable);
+        components.push(ComponentStatus {
+            name: helper.to_string(),
+            kind: "helper".to_string(),
+            required: false,
+            found: found.is_some(),
+            executable,
+            path: found.as_ref().map(|p| p.display().to_string()),
+            symlink_target: None,
+        });
+    }
+
+    // 2. CLI shims (~/.local/bin/{strust,strata})
+    for shim_name in ["strust", "strata"] {
+        let st = inspect_shim(shim_name);
+        let (status, detail, fix) = match (st.found, st.executable, &st.symlink_target, &st.path) {
+            (true, true, Some(target), Some(p)) => (
+                "ok",
+                format!("{p} -> {target}"),
+                None,
+            ),
+            (true, true, None, Some(p)) => ("ok", p.clone(), None),
+            (true, false, _, Some(p)) => (
+                "warn",
+                format!("{p} exists but is not executable"),
+                Some(format!("chmod +x '{p}'")),
+            ),
+            (false, _, Some(target), Some(p)) => (
+                "warn",
+                format!("{p} is a broken symlink -> {target}"),
+                Some("Run `strust install` or recreate the symlink".to_string()),
+            ),
+            (false, _, None, Some(p)) => (
+                "warn",
+                format!("{p} not installed"),
+                Some("Run `strust install` to link ~/.local/bin/strust and strata".to_string()),
+            ),
+            _ => (
+                "warn",
+                format!("~/.local/bin/{shim_name} could not be resolved"),
+                None,
+            ),
+        };
+        checks.push(DoctorCheck {
+            id: format!("shim.{shim_name}"),
+            name: format!("~/.local/bin/{shim_name}"),
+            status: status.to_string(),
+            detail,
+            fix,
+        });
+        components.push(st);
+    }
+
+    // 3. Hardware (GPU / VRAM / RAM / disk)
+    let hw = tui_catalog::detect_hardware_summary();
+    if !hw.gpus.is_empty() {
+        checks.push(DoctorCheck {
+            id: "hardware.gpu".to_string(),
+            name: "GPU".to_string(),
+            status: "ok".to_string(),
+            detail: hw.one_line(),
+            fix: None,
+        });
+    } else {
+        checks.push(DoctorCheck {
+            id: "hardware.gpu".to_string(),
+            name: "GPU".to_string(),
+            status: "warn".to_string(),
+            detail: format!("no discrete GPU detected ({})", hw.one_line()),
+            fix: Some("CPU fallback will be used; install ROCm/CUDA drivers for GPU acceleration".to_string()),
+        });
+    }
+    checks.push(DoctorCheck {
+        id: "hardware.ram".to_string(),
+        name: "System RAM".to_string(),
+        status: if hw.ram_mib >= 16 * 1024 {
+            "ok".to_string()
+        } else if hw.ram_mib > 0 {
+            "warn".to_string()
+        } else {
+            "warn".to_string()
+        },
+        detail: if hw.ram_mib > 0 {
+            format!("{:.1} GiB ({} MiB) · AVX2={}", hw.ram_gb(), hw.ram_mib, hw.avx2)
+        } else {
+            format!("RAM unknown · AVX2={}", hw.avx2)
+        },
+        fix: None,
+    });
+
+    // 4. Local assets (models, drafters, LoRAs)
+    let assets = tui_catalog::scan_local_assets();
+    let models_count = assets.models.len();
+    let drafters_count = assets.drafters.len();
+    let loras_count = assets.loras.len();
+    checks.push(DoctorCheck {
+        id: "assets.models".to_string(),
+        name: "Local models".to_string(),
+        status: if models_count > 0 { "ok" } else { "warn" }.to_string(),
+        detail: if models_count > 0 {
+            let first = &assets.models[0];
+            format!(
+                "{models_count} model(s) found (e.g. {}, {})",
+                first.name,
+                tui_catalog::format_size(first.bytes)
+            )
+        } else {
+            "no local GGUF models found".to_string()
+        },
+        fix: if models_count > 0 {
+            None
+        } else {
+            Some("strust downloads get minicpm5-q4".to_string())
+        },
+    });
+    checks.push(DoctorCheck {
+        id: "assets.drafters".to_string(),
+        name: "Local drafters".to_string(),
+        status: if drafters_count > 0 { "ok" } else { "warn" }.to_string(),
+        detail: if drafters_count > 0 {
+            format!("{drafters_count} drafter(s) found (e.g. {})", assets.drafters[0].name)
+        } else {
+            "no DSpark/draft GGUF found (optional)".to_string()
+        },
+        fix: if drafters_count > 0 {
+            None
+        } else {
+            Some("strust downloads get minicpm5-dspark".to_string())
+        },
+    });
+    checks.push(DoctorCheck {
+        id: "assets.loras".to_string(),
+        name: "Local LoRAs".to_string(),
+        status: "ok".to_string(),
+        detail: format!("{loras_count} LoRA adapter(s) found"),
+        fix: None,
+    });
+
+    // 5. Config & store paths
+    let presets_file = tui_store::presets_path();
+    checks.push(DoctorCheck {
+        id: "config.presets".to_string(),
+        name: "Presets store".to_string(),
+        status: "ok".to_string(),
+        detail: format!(
+            "{} ({})",
+            presets_file.display(),
+            if presets_file.is_file() { "present" } else { "will be created on save" }
+        ),
+        fix: None,
+    });
+
+    let ok_count = checks.iter().filter(|c| c.status == "ok").count();
+    let warn_count = checks.iter().filter(|c| c.status == "warn").count();
+    let miss_count = checks.iter().filter(|c| c.status == "miss").count();
+    let ok = miss_count == 0;
+
+    DoctorReport {
+        schema_version: 1,
+        ok,
+        hardware: hw,
+        components,
+        checks,
+        models_count,
+        drafters_count,
+        loras_count,
+        ok_count,
+        warn_count,
+        miss_count,
+    }
+}
+
+fn print_doctor_help() {
+    println!(
+        "strust doctor / components — inspect engine binaries, GPU/RAM, models, and CLI shims\n\n\
+         USAGE:\n\
+           strust doctor [--json] [--output human|json] [--help]\n\
+           strust components [--json] [--output human|json] [--help]\n\n\
+         OPTIONS:\n\
+           --json                Emit machine-readable JSON output\n\
+           --output human|json   Output format (default: human)\n\
+           -h, --help            Show this help"
+    );
+}
+
+fn format_doctor_human(report: &DoctorReport) -> String {
+    let mut lines = Vec::new();
+    lines.push("Strust Doctor — local environment checklist".to_string());
+    lines.push(String::new());
+    for c in &report.checks {
+        let badge = match c.status.as_str() {
+            "ok" => "[OK]  ",
+            "warn" => "[WARN]",
+            _ => "[MISS]",
+        };
+        lines.push(format!("  {badge} {:<24} {}", c.name, c.detail));
+        if let Some(ref fix) = c.fix {
+            lines.push(format!("         fix: {fix}"));
+        }
+    }
+    lines.push(String::new());
+    lines.push(format!(
+        "Summary: {} ok · {} warn · {} missing · {} model(s), {} drafter(s), {} LoRA(s)",
+        report.ok_count,
+        report.warn_count,
+        report.miss_count,
+        report.models_count,
+        report.drafters_count,
+        report.loras_count
+    ));
+    lines.join("\n")
+}
+
+fn format_components_human(report: &DoctorReport) -> String {
+    let mut lines = Vec::new();
+    lines.push(format!(
+        "{:<18} {:<8} {:<10} {:<8} {}",
+        "COMPONENT", "KIND", "STATUS", "EXEC", "PATH"
+    ));
+    lines.push("-".repeat(76));
+    for c in &report.components {
+        let status = if c.found {
+            "found"
+        } else if c.required {
+            "missing"
+        } else {
+            "optional"
+        };
+        let path_str = match (&c.path, &c.symlink_target) {
+            (Some(p), Some(t)) => format!("{p} -> {t}"),
+            (Some(p), None) => p.clone(),
+            (None, _) => "—".to_string(),
+        };
+        lines.push(format!(
+            "{:<18} {:<8} {:<10} {:<8} {}",
+            c.name,
+            c.kind,
+            status,
+            if c.executable { "yes" } else { "no" },
+            path_str
+        ));
+    }
+    lines.join("\n")
+}
+
+pub fn run_doctor(args: &[OsString]) -> Option<ExitCode> {
+    let words = match to_utf8_words(args) {
+        Ok(w) => w,
+        Err(msg) => {
+            eprintln!("strust doctor: {msg}");
+            return Some(ExitCode::from(2));
+        }
+    };
+    let mut json = false;
+    let mut components_mode = false;
+    let mut i = 0;
+    while i < words.len() {
+        match words[i] {
+            "-h" | "--help" | "help" => {
+                print_doctor_help();
+                return Some(ExitCode::SUCCESS);
+            }
+            "components" if i == 0 => components_mode = true,
+            "--components" => components_mode = true,
+            "--json" => json = true,
+            "--output" => {
+                i += 1;
+                match words.get(i).copied() {
+                    Some("human") => json = false,
+                    Some("json") => json = true,
+                    Some(other) => {
+                        eprintln!("strust doctor: invalid --output '{other}' (expected human or json)");
+                        return Some(ExitCode::from(2));
+                    }
+                    None => {
+                        eprintln!("strust doctor: missing value for --output");
+                        return Some(ExitCode::from(2));
+                    }
+                }
+            }
+            other => {
+                eprintln!("strust doctor: unknown argument '{other}'");
+                return Some(ExitCode::from(2));
+            }
+        }
+        i += 1;
+    }
+
+    let report = build_doctor_report();
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
+    } else if components_mode {
+        println!("{}", format_components_human(&report));
+    } else {
+        println!("{}", format_doctor_human(&report));
+    }
+    Some(ExitCode::SUCCESS)
+}
+
+pub fn run_components(args: &[OsString]) -> Option<ExitCode> {
+    let mut forwarded = Vec::with_capacity(args.len() + 1);
+    forwarded.push(OsString::from("--components"));
+    forwarded.extend(args.iter().cloned());
+    run_doctor(&forwarded)
+}
+
+// ---------------------------------------------------------------------------
+// 6. `strust models explain [MODEL] [--json]`
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ExplainedSearchDir {
+    pub path: String,
+    pub rule: String,
+    pub exists: bool,
+    pub is_primary_launch_root: bool,
+    pub files: Vec<ScannedEntry>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ModelsExplainReport {
+    pub schema_version: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    pub primary_root: Option<String>,
+    pub search_dirs: Vec<ExplainedSearchDir>,
+    pub found: bool,
+    pub matches: Vec<ScannedEntry>,
+    pub suggestions: Vec<String>,
+}
+
+fn collect_launch_search_candidates() -> Vec<(PathBuf, String)> {
+    let mut out = Vec::new();
+    if let Some(dir) = env::var_os("STRATA_MODELS_DIR") {
+        let p = PathBuf::from(dir);
+        if !p.as_os_str().is_empty() {
+            out.push((p, "env $STRATA_MODELS_DIR".to_string()));
+        }
+    }
+    if let Ok(cwd) = env::current_dir() {
+        out.push((cwd.join("models"), "cwd ./models".to_string()));
+        out.push((
+            cwd.join("Strust").join("models"),
+            "cwd ./Strust/models".to_string(),
+        ));
+    }
+    if let Ok(exe) = env::current_exe() {
+        let canon = fs::canonicalize(&exe).unwrap_or(exe);
+        for (idx, anc) in canon.ancestors().skip(1).take(6).enumerate() {
+            let cand = anc.join("models");
+            if cand.is_dir() || idx == 0 {
+                out.push((cand, format!("exe ancestor +{} models/", idx + 1)));
+            }
+        }
+    }
+    if let Some(manifest_models) = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .map(|p| p.join("models"))
+    {
+        out.push((manifest_models, "source checkout models/".to_string()));
+    }
+    if let Some(hub_dir) = env::var_os("STRATA_HUB_DIR") {
+        let p = PathBuf::from(hub_dir);
+        if !p.as_os_str().is_empty() {
+            out.push((p, "env $STRATA_HUB_DIR".to_string()));
+        }
+    }
+    // Deduplicate while preserving search order.
+    let mut seen = HashSet::new();
+    let mut deduped = Vec::new();
+    for (path, rule) in out {
+        let key = if path.exists() {
+            fs::canonicalize(&path).unwrap_or_else(|_| path.clone())
+        } else {
+            path.clone()
+        };
+        if seen.insert(key) {
+            deduped.push((path, rule));
+        }
+    }
+    deduped
+}
+
+fn entry_matches_query(entry: &ScannedEntry, query_low: &str) -> bool {
+    let q_norm = query_low.replace('/', "-");
+    let name_low = entry.name.to_ascii_lowercase();
+    let path_low = entry.path.to_ascii_lowercase();
+    name_low.contains(query_low)
+        || name_low.contains(&q_norm)
+        || path_low.contains(query_low)
+        || path_low.contains(&q_norm)
+}
+
+pub fn build_models_explain_report_with_dirs(
+    query: Option<&str>,
+    candidates: &[(PathBuf, String)],
+    primary_root: Option<&Path>,
+) -> ModelsExplainReport {
+    let primary_canon = primary_root.map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+    let mut search_dirs = Vec::new();
+    let mut all_entries = Vec::new();
+    let mut seen_entry_paths = HashSet::new();
+
+    for (dir, rule) in candidates {
+        let exists = dir.is_dir();
+        let is_primary = primary_canon.as_ref().is_some_and(|pc| {
+            let dc = if exists {
+                fs::canonicalize(dir).unwrap_or_else(|_| dir.clone())
+            } else {
+                dir.clone()
+            };
+            &dc == pc
+        });
+        let files = if exists {
+            scan_paths(&[dir.clone()]).entries
+        } else {
+            Vec::new()
+        };
+        for f in &files {
+            let key = fs::canonicalize(&f.path)
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|_| f.path.clone());
+            if seen_entry_paths.insert(key) {
+                all_entries.push(f.clone());
+            }
+        }
+        search_dirs.push(ExplainedSearchDir {
+            path: dir.display().to_string(),
+            rule: rule.clone(),
+            exists,
+            is_primary_launch_root: is_primary,
+            files,
+        });
+    }
+
+    let (found, matches, suggestions) = if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty())
+    {
+        let ql = q.to_ascii_lowercase();
+        let hits: Vec<ScannedEntry> = all_entries
+            .iter()
+            .filter(|e| entry_matches_query(e, &ql))
+            .cloned()
+            .collect();
+        let found = !hits.is_empty();
+        let suggestions = if found {
+            Vec::new()
+        } else {
+            let mut names: Vec<String> = all_entries.iter().map(|e| e.name.clone()).collect();
+            names.sort();
+            names.dedup();
+            names.into_iter().take(10).collect()
+        };
+        (found, hits, suggestions)
+    } else {
+        (!all_entries.is_empty(), all_entries, Vec::new())
+    };
+
+    ModelsExplainReport {
+        schema_version: 1,
+        query: query
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
+        primary_root: primary_root.map(|p| p.display().to_string()),
+        search_dirs,
+        found,
+        matches,
+        suggestions,
+    }
+}
+
+pub fn build_models_explain_report(query: Option<&str>) -> ModelsExplainReport {
+    let candidates = collect_launch_search_candidates();
+    let primary = tui_catalog::find_models_root();
+    build_models_explain_report_with_dirs(query, &candidates, primary.as_deref())
+}
+
+fn print_models_explain_help() {
+    println!(
+        "strust models explain — show every directory `strust launch` checks and what files it finds\n\n\
+         USAGE:\n\
+           strust models explain [MODEL] [--json] [--output human|json] [--help]\n\n\
+         OPTIONS:\n\
+           --json                Emit machine-readable JSON output\n\
+           --output human|json   Output format (default: human)\n\
+           -h, --help            Show this help\n\n\
+         Read-only: nothing is downloaded, moved, or written."
+    );
+}
+
+fn format_models_explain_human(report: &ModelsExplainReport) -> String {
+    let mut lines = Vec::new();
+    match &report.query {
+        Some(q) => lines.push(format!("Model lookup for '{q}'")),
+        None => lines.push("Model search paths checked by `strust launch`".to_string()),
+    }
+    if let Some(ref primary) = report.primary_root {
+        lines.push(format!("Primary launch root: {primary}"));
+    } else {
+        lines.push("Primary launch root: (none found)".to_string());
+    }
+    lines.push(String::new());
+    lines.push("Checked directories:".to_string());
+    for d in &report.search_dirs {
+        let state = if d.exists { "exists" } else { "missing" };
+        let star = if d.is_primary_launch_root { " *" } else { "" };
+        lines.push(format!("  [{state:<7}]{star} {}  ({})", d.path, d.rule));
+        if d.exists {
+            if d.files.is_empty() {
+                lines.push("              (no GGUF or PEFT LoRA files found)".to_string());
+            } else {
+                for f in &d.files {
+                    let marker = if report
+                        .query
+                        .as_deref()
+                        .is_some_and(|q| entry_matches_query(f, &q.to_ascii_lowercase()))
+                    {
+                        " [MATCH]"
+                    } else {
+                        ""
+                    };
+                    lines.push(format!(
+                        "              - [{}] {} ({}){marker}",
+                        f.role,
+                        f.name,
+                        tui_catalog::format_size(f.bytes)
+                    ));
+                }
+            }
+        }
+    }
+    lines.push(String::new());
+    if let Some(ref q) = report.query {
+        if report.found {
+            lines.push(format!("Found {} matching file(s) for '{q}':", report.matches.len()));
+            for m in &report.matches {
+                lines.push(format!(
+                    "  {} ({}, {})",
+                    m.path,
+                    m.role,
+                    tui_catalog::format_size(m.bytes)
+                ));
+            }
+        } else {
+            lines.push(format!("Not found: no local model matches '{q}'."));
+            if !report.suggestions.is_empty() {
+                lines.push(format!(
+                    "Available local files: {}",
+                    report.suggestions.join(", ")
+                ));
+            }
+        }
+    } else {
+        lines.push(format!(
+            "Total unique local files discovered: {}",
+            report.matches.len()
+        ));
+    }
+    lines.join("\n")
+}
+
+pub fn run_models_explain(args: &[OsString]) -> Option<ExitCode> {
+    let words = match to_utf8_words(args) {
+        Ok(w) => w,
+        Err(msg) => {
+            eprintln!("strust models explain: {msg}");
+            return Some(ExitCode::from(2));
+        }
+    };
+    let start = if words.first().copied() == Some("explain") {
+        1
+    } else {
+        0
+    };
+    let mut query: Option<String> = None;
+    let mut json = false;
+    let mut i = start;
+    while i < words.len() {
+        match words[i] {
+            "-h" | "--help" | "help" => {
+                print_models_explain_help();
+                return Some(ExitCode::SUCCESS);
+            }
+            "--json" => json = true,
+            "--output" => {
+                i += 1;
+                match words.get(i).copied() {
+                    Some("human") => json = false,
+                    Some("json") => json = true,
+                    Some(other) => {
+                        eprintln!(
+                            "strust models explain: invalid --output '{other}' (expected human or json)"
+                        );
+                        return Some(ExitCode::from(2));
+                    }
+                    None => {
+                        eprintln!("strust models explain: missing value for --output");
+                        return Some(ExitCode::from(2));
+                    }
+                }
+            }
+            arg if arg.starts_with('-') => {
+                eprintln!("strust models explain: unknown option '{arg}'");
+                return Some(ExitCode::from(2));
+            }
+            pos if query.is_none() => query = Some(pos.to_string()),
+            extra => {
+                eprintln!("strust models explain: unexpected argument '{extra}'");
+                return Some(ExitCode::from(2));
+            }
+        }
+        i += 1;
+    }
+
+    let report = build_models_explain_report(query.as_deref());
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
+    } else {
+        println!("{}", format_models_explain_human(&report));
+    }
+    Some(ExitCode::SUCCESS)
+}
+
+// ---------------------------------------------------------------------------
 // Unit tests
 // ---------------------------------------------------------------------------
 
@@ -1640,5 +3264,189 @@ mod tests {
             .is_some());
         assert!(parse_split_args(&os(&["--vram-mib", "abc"])).is_err());
         assert!(parse_split_args(&os(&["--help"])).unwrap().is_none());
+    }
+
+    #[test]
+    fn parses_strata_minicpm5_bench_output() {
+        let baseline = "loading weights...\npp: 512 tok (3468.7 tok/s) | tg: 128 tok (121.5 tok/s)\n";
+        let m = parse_bench_output(baseline).unwrap();
+        assert_eq!(m.pp_tokens, 512);
+        assert!((m.pp_tok_s - 3468.7).abs() < 1e-6);
+        assert_eq!(m.tg_tokens, 128);
+        assert!((m.tg_tok_s - 121.5).abs() < 1e-6);
+        assert!(m.dspark.is_none());
+
+        let dspark =
+            "pp: 2048 tok (3361.7 tok/s) | tg: 128 tok (147.9 tok/s) | dspark: rounds=38 accepted=92/266 (2.42 draft/step, 3.42 tok/step)";
+        let m2 = parse_bench_output(dspark).unwrap();
+        assert_eq!(m2.pp_tokens, 2048);
+        assert!((m2.tg_tok_s - 147.9).abs() < 1e-6);
+        let ds = m2.dspark.unwrap();
+        assert_eq!(ds.rounds, 38);
+        assert_eq!(ds.accepted, 92);
+        assert_eq!(ds.total, 266);
+        assert!((ds.draft_per_step - 2.42).abs() < 1e-6);
+        assert!((ds.tok_per_step - 3.42).abs() < 1e-6);
+
+        assert!(parse_bench_output("no metrics here").is_none());
+    }
+
+    #[test]
+    fn bench_subcommands_report_and_compare() {
+        let dir = temp_dir("bench_cmp");
+        let a_path = dir.join("base.json");
+        let b_path = dir.join("dspark.json");
+
+        let rep_a = BenchReport {
+            schema_version: 1,
+            created_at: "2026-12-23T07:00:00Z".to_string(),
+            model: "/models/MiniCPM5-Q4.gguf".to_string(),
+            draft: None,
+            draft_window: None,
+            draft_conf: None,
+            prompt_tokens: Some(512),
+            gen: Some(128),
+            ctx: Some(2048),
+            gpu_usage_limit: Some(100),
+            engine: Some("strata-minicpm5".to_string()),
+            metrics: BenchMetrics {
+                pp_tokens: 512,
+                pp_tok_s: 3400.0,
+                tg_tokens: 128,
+                tg_tok_s: 120.0,
+                dspark: None,
+                raw_line: "pp: 512 tok (3400.0 tok/s) | tg: 128 tok (120.0 tok/s)".to_string(),
+            },
+            gpu_name: Some("Test GPU".to_string()),
+        };
+        let rep_b = BenchReport {
+            draft: Some("/models/DSpark.gguf".to_string()),
+            draft_window: Some(7),
+            draft_conf: Some(0.5),
+            metrics: BenchMetrics {
+                pp_tokens: 512,
+                pp_tok_s: 3230.0,
+                tg_tokens: 128,
+                tg_tok_s: 150.0,
+                dspark: Some(DSparkStats {
+                    rounds: 35,
+                    accepted: 90,
+                    total: 245,
+                    draft_per_step: 2.57,
+                    tok_per_step: 3.57,
+                }),
+                raw_line: "pp: 512 tok (3230.0 tok/s) | tg: 128 tok (150.0 tok/s)".to_string(),
+            },
+            ..rep_a.clone()
+        };
+
+        save_bench_report(&rep_a, &SaveTarget::Path(a_path.clone())).unwrap();
+        save_bench_report(&rep_b, &SaveTarget::Path(b_path.clone())).unwrap();
+
+        let loaded = load_bench_report(&b_path).unwrap();
+        let human = format_bench_report_human(&loaded, Some(&b_path));
+        assert!(human.contains("150.0 tok/s"));
+        assert!(human.contains("3.57 tok/step"));
+        assert!(human.contains("win=7"));
+
+        let cmp = compare_bench_reports("base.json", &rep_a, "dspark.json", &rep_b);
+        assert_eq!(cmp.tg_delta_pct, Some(25.0));
+        assert_eq!(cmp.pp_delta_pct, Some(-5.0));
+        let cmp_txt = format_comparison_human(&cmp);
+        assert!(cmp_txt.contains("+25.0%"));
+        assert!(cmp_txt.contains("-5.0%"));
+
+        // Parse compare & report subcommands
+        let parsed_rep = parse_bench_cmd(&os(&["report", a_path.to_str().unwrap(), "--json"]))
+            .unwrap()
+            .unwrap();
+        assert!(matches!(parsed_rep, BenchCmd::Report { json: true, .. }));
+        let parsed_cmp = parse_bench_cmd(&os(&[
+            "compare",
+            a_path.to_str().unwrap(),
+            b_path.to_str().unwrap(),
+        ]))
+        .unwrap()
+        .unwrap();
+        assert!(matches!(parsed_cmp, BenchCmd::Compare { json: false, .. }));
+        let parsed_run = parse_bench_cmd(&os(&[
+            "run",
+            "--draft-window",
+            "4",
+            "--draft-conf",
+            "0.5",
+            "--save",
+            "--json",
+        ]))
+        .unwrap()
+        .unwrap();
+        match parsed_run {
+            BenchCmd::Run(c) => {
+                assert_eq!(c.draft_window, Some(4));
+                assert_eq!(c.draft_conf, Some(0.5));
+                assert_eq!(c.save, SaveTarget::Auto);
+                assert!(c.json);
+            }
+            _ => panic!("expected Run"),
+        }
+
+        // Zero-baseline division safety
+        let mut zero_a = rep_a.clone();
+        zero_a.metrics.tg_tok_s = 0.0;
+        let cmp_zero = compare_bench_reports("z", &zero_a, "b", &rep_b);
+        assert_eq!(cmp_zero.tg_delta_pct, None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn doctor_report_has_expected_checks_and_components() {
+        let rep = build_doctor_report();
+        assert_eq!(rep.schema_version, 1);
+        assert!(rep.components.iter().any(|c| c.name == "strata-minicpm5" && c.required));
+        assert!(rep.components.iter().any(|c| c.name == "strust" && c.kind == "shim"));
+        assert!(rep.components.iter().any(|c| c.name == "strata" && c.kind == "shim"));
+        assert!(rep.checks.iter().any(|c| c.id == "hardware.gpu"));
+        assert!(rep.checks.iter().any(|c| c.id == "assets.models"));
+        let txt = format_doctor_human(&rep);
+        assert!(txt.contains("Strust Doctor"));
+        let comp_txt = format_components_human(&rep);
+        assert!(comp_txt.contains("strata-minicpm5"));
+    }
+
+    #[test]
+    fn models_explain_lists_dirs_matches_and_suggestions() {
+        let dir = temp_dir("explain");
+        let existing = dir.join("models");
+        let missing = dir.join("nope");
+        fs::create_dir_all(&existing).unwrap();
+        write_synthetic_gguf_v3(&existing.join("MiniCPM5-15B-Q4_K_M.gguf"), 10, 2);
+        write_synthetic_gguf_v3(&existing.join("MiniCPM5-DSpark.gguf"), 5, 1);
+
+        let cands = vec![
+            (existing.clone(), "test primary".to_string()),
+            (missing.clone(), "test missing".to_string()),
+        ];
+
+        let rep_all = build_models_explain_report_with_dirs(None, &cands, Some(&existing));
+        assert!(rep_all.found);
+        assert_eq!(rep_all.search_dirs.len(), 2);
+        assert!(rep_all.search_dirs[0].is_primary_launch_root);
+        assert!(!rep_all.search_dirs[1].exists);
+        assert_eq!(rep_all.matches.len(), 2);
+
+        let rep_hit =
+            build_models_explain_report_with_dirs(Some("q4_k_m"), &cands, Some(&existing));
+        assert!(rep_hit.found);
+        assert_eq!(rep_hit.matches.len(), 1);
+        assert!(format_models_explain_human(&rep_hit).contains("[MATCH]"));
+
+        let rep_miss =
+            build_models_explain_report_with_dirs(Some("nonexistent-model"), &cands, Some(&existing));
+        assert!(!rep_miss.found);
+        assert!(!rep_miss.suggestions.is_empty());
+        assert!(format_models_explain_human(&rep_miss).contains("Not found"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

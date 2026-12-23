@@ -20,7 +20,7 @@ use std::process::ExitCode;
 use strata_cli::{
     app, chat, completion, connect, connection, downloads, estimate, extra_cmds, families,
     gpu_flags, hub, install, launch, logs, models, monitor, presets, qr, serve, status, topo,
-    update,
+    tune, update,
 };
 
 const PRODUCT_VERSION: &str = env!("STRATA_PRODUCT_VERSION");
@@ -47,7 +47,9 @@ fn print_main_help() {
            logs [--url URL] [--json]      Fetch recent server activity logs\n\n\
          TOOLS & CONFIGURATION:\n\
            scan [--dir PATH] [--json]     Scan local GGUF models, drafters & PEFT LoRAs\n\
-           bench [--model PATH] [OPTIONS] Run prefill/decode benchmark on local model\n\
+           bench [run|report|compare]     Run speed test, inspect or compare saved bench runs\n\
+           tune [plan|run|apply|rollback] Bounded runtime auto-tuning with preset apply/rollback\n\
+           doctor / components [--json]   Check engines, GPU/ROCm, models, and PATH health\n\
            drafting [status|list]         Show DSpark / speculative drafting status & presets\n\
            split [plan|info] [--model P]  Show multi-GPU / hybrid VRAM+RAM split plan\n\
            families [NAME] [--json]       List supported model families (minicpm5, qwen4, glimmer, nemochonk)\n\
@@ -126,7 +128,18 @@ fn main() -> ExitCode {
         Some("status") => status::run(&args[1..]).unwrap_or_else(|| app::fallback(&args)),
         Some("monitor") => monitor::run(&args[1..]).unwrap_or_else(|| app::fallback(&args)),
         Some("logs") => logs::run(&args[1..]).unwrap_or_else(|| app::fallback(&args)),
-        Some("models") => models::run(&args[1..]).unwrap_or_else(|| app::fallback(&args)),
+        Some("models") => {
+            if args.get(1).and_then(|a| a.to_str()) == Some("explain") {
+                extra_cmds::run_models_explain(&args[2..]).unwrap_or_else(|| app::fallback(&args))
+            } else {
+                models::run(&args[1..]).unwrap_or_else(|| app::fallback(&args))
+            }
+        }
+        Some("tune") => tune::run(&args[1..]).unwrap_or_else(|| app::fallback(&args)),
+        Some("doctor") => extra_cmds::run_doctor(&args[1..]).unwrap_or_else(|| app::fallback(&args)),
+        Some("components") => {
+            extra_cmds::run_components(&args[1..]).unwrap_or_else(|| app::fallback(&args))
+        }
         Some("scan") => extra_cmds::run_scan(&args[1..]).unwrap_or_else(|| app::fallback(&args)),
         Some("bench") => extra_cmds::run_bench(&args[1..]).unwrap_or_else(|| app::fallback(&args)),
         Some("drafting") => {

@@ -60,6 +60,204 @@ const C_SEL_BG: Color = Color::Rgb(30, 58, 70);
 const C_MODAL_BG: Color = Color::Rgb(20, 26, 32);
 
 // ---------------------------------------------------------------------------
+// Selectable TUI Color Themes (matching mobile StrustColorPalette)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThemePalette {
+    pub bg: Color,
+    pub fg: Color,
+    pub accent: Color,
+    pub highlight: Color,
+    pub success: Color,
+    pub border: Color,
+    pub sel_bg: Color,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TuiTheme {
+    StrataCyan,
+    ObsidianCopper,
+    OceanBlue,
+    EmeraldForest,
+    AmethystPurple,
+    CrimsonRose,
+    MonochromeSlate,
+    Amoled,
+    Gruvbox,
+}
+
+impl TuiTheme {
+    pub const ALL: &[TuiTheme] = &[
+        TuiTheme::StrataCyan,
+        TuiTheme::ObsidianCopper,
+        TuiTheme::OceanBlue,
+        TuiTheme::EmeraldForest,
+        TuiTheme::AmethystPurple,
+        TuiTheme::CrimsonRose,
+        TuiTheme::MonochromeSlate,
+        TuiTheme::Amoled,
+        TuiTheme::Gruvbox,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            TuiTheme::StrataCyan => "Strata Cyan",
+            TuiTheme::ObsidianCopper => "Obsidian Copper",
+            TuiTheme::OceanBlue => "Ocean Blue",
+            TuiTheme::EmeraldForest => "Emerald Forest",
+            TuiTheme::AmethystPurple => "Amethyst Purple",
+            TuiTheme::CrimsonRose => "Crimson Rose",
+            TuiTheme::MonochromeSlate => "Monochrome Slate",
+            TuiTheme::Amoled => "AMOLED",
+            TuiTheme::Gruvbox => "Gruvbox",
+        }
+    }
+
+    pub fn from_name(raw: &str) -> Option<Self> {
+        let key = raw.trim().to_ascii_lowercase();
+        match key.as_str() {
+            "strata cyan" | "strata-cyan" | "cyan" => Some(TuiTheme::StrataCyan),
+            "obsidian copper" | "obsidian-copper" | "copper" | "dynamic" => {
+                Some(TuiTheme::ObsidianCopper)
+            }
+            "ocean blue" | "ocean-blue" | "ocean" => Some(TuiTheme::OceanBlue),
+            "emerald forest" | "emerald-forest" | "emerald" => Some(TuiTheme::EmeraldForest),
+            "amethyst purple" | "amethyst-purple" | "amethyst" => Some(TuiTheme::AmethystPurple),
+            "crimson rose" | "crimson-rose" | "crimson" => Some(TuiTheme::CrimsonRose),
+            "monochrome slate" | "monochrome-slate" | "slate" => Some(TuiTheme::MonochromeSlate),
+            "amoled" | "amoled-black" | "black" => Some(TuiTheme::Amoled),
+            "gruvbox" | "gruvbox-dark" | "gruvbox dark" => Some(TuiTheme::Gruvbox),
+            _ => None,
+        }
+    }
+
+    pub fn next(self) -> Self {
+        let idx = Self::ALL.iter().position(|&t| t == self).unwrap_or(0);
+        Self::ALL[(idx + 1) % Self::ALL.len()]
+    }
+
+    pub fn palette(self) -> ThemePalette {
+        match self {
+            TuiTheme::StrataCyan => ThemePalette {
+                bg: Color::Reset,
+                fg: Color::White,
+                accent: Color::Rgb(34, 211, 238),    // #22d3ee
+                highlight: Color::Rgb(90, 169, 255), // #5aa9ff
+                success: Color::Rgb(52, 211, 153),   // #34d399
+                border: Color::Rgb(89, 99, 107),     // #59636b
+                sel_bg: Color::Rgb(30, 58, 70),
+            },
+            TuiTheme::ObsidianCopper => ThemePalette {
+                bg: Color::Reset,
+                fg: Color::White,
+                accent: Color::Rgb(217, 119, 69),     // #d97745
+                highlight: Color::Rgb(245, 176, 122), // #f5b07a
+                success: Color::Rgb(52, 211, 153),    // #34d399
+                border: Color::Rgb(110, 90, 79),      // #6e5a4f
+                sel_bg: Color::Rgb(60, 38, 28),
+            },
+            TuiTheme::OceanBlue => ThemePalette {
+                bg: Color::Reset,
+                fg: Color::White,
+                accent: Color::Rgb(59, 130, 246),    // #3b82f6
+                highlight: Color::Rgb(96, 165, 250), // #60a5fa
+                success: Color::Rgb(52, 211, 153),   // #34d399
+                border: Color::Rgb(75, 92, 120),     // #4b5c78
+                sel_bg: Color::Rgb(26, 44, 74),
+            },
+            TuiTheme::EmeraldForest => ThemePalette {
+                bg: Color::Reset,
+                fg: Color::White,
+                accent: Color::Rgb(16, 185, 129),    // #10b981
+                highlight: Color::Rgb(52, 211, 153), // #34d399
+                success: Color::Rgb(74, 222, 128),   // #4ade80
+                border: Color::Rgb(71, 99, 89),      // #476359
+                sel_bg: Color::Rgb(22, 56, 44),
+            },
+            TuiTheme::AmethystPurple => ThemePalette {
+                bg: Color::Reset,
+                fg: Color::White,
+                accent: Color::Rgb(139, 92, 246),     // #8b5cf6
+                highlight: Color::Rgb(196, 181, 253), // #c4b5fd
+                success: Color::Rgb(52, 211, 153),    // #34d399
+                border: Color::Rgb(93, 80, 120),      // #5d5078
+                sel_bg: Color::Rgb(46, 32, 74),
+            },
+            TuiTheme::CrimsonRose => ThemePalette {
+                bg: Color::Reset,
+                fg: Color::White,
+                accent: Color::Rgb(225, 29, 72),      // #e11d48
+                highlight: Color::Rgb(251, 113, 133), // #fb7185
+                success: Color::Rgb(52, 211, 153),    // #34d399
+                border: Color::Rgb(115, 73, 84),      // #734954
+                sel_bg: Color::Rgb(68, 26, 38),
+            },
+            TuiTheme::MonochromeSlate => ThemePalette {
+                bg: Color::Reset,
+                fg: Color::White,
+                accent: Color::Rgb(203, 213, 225),    // #cbd5e1
+                highlight: Color::Rgb(148, 163, 184), // #94a3b8
+                success: Color::Rgb(163, 230, 53),    // #a3e635
+                border: Color::Rgb(100, 116, 139),    // #64748b
+                sel_bg: Color::Rgb(45, 55, 68),
+            },
+            TuiTheme::Amoled => ThemePalette {
+                bg: Color::Rgb(0, 0, 0),             // pure black
+                fg: Color::Rgb(255, 255, 255),       // crisp white
+                accent: Color::Rgb(0, 229, 255),     // high-contrast cyan
+                highlight: Color::Rgb(255, 202, 40), // amber highlight
+                success: Color::Rgb(0, 230, 118),    // vivid emerald
+                border: Color::Rgb(66, 66, 66),      // subtle crisp gray
+                sel_bg: Color::Rgb(18, 42, 48),
+            },
+            TuiTheme::Gruvbox => ThemePalette {
+                bg: Color::Rgb(40, 40, 40),          // #282828 bg
+                fg: Color::Rgb(235, 219, 178),       // #ebdbb2 fg
+                accent: Color::Rgb(250, 189, 47),    // #fabd2f yellow
+                highlight: Color::Rgb(254, 128, 25), // #fe8019 orange
+                success: Color::Rgb(184, 187, 38),   // #b8bb26 green
+                border: Color::Rgb(131, 165, 152),   // #83a598 aqua
+                sel_bg: Color::Rgb(60, 56, 54),      // #3c3836 bg1
+            },
+        }
+    }
+}
+
+pub fn theme_config_path() -> Option<std::path::PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    if home.is_empty() {
+        return None;
+    }
+    Some(
+        std::path::PathBuf::from(home)
+            .join(".config")
+            .join("strata")
+            .join("tui_theme"),
+    )
+}
+
+pub fn load_tui_theme() -> TuiTheme {
+    let Some(path) = theme_config_path() else {
+        return TuiTheme::StrataCyan;
+    };
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| TuiTheme::from_name(&s))
+        .unwrap_or(TuiTheme::StrataCyan)
+}
+
+pub fn save_tui_theme(theme: TuiTheme) {
+    let Some(path) = theme_config_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, format!("{}\n", theme.name()));
+}
+
+// ---------------------------------------------------------------------------
 // Public screen & state types
 // ---------------------------------------------------------------------------
 
@@ -327,6 +525,17 @@ pub enum PendingAction {
         name: String,
         config: PresetConfig,
     },
+    RunBench {
+        model_path: String,
+        preset_name: String,
+        ctx: Option<u32>,
+        draft_model: Option<String>,
+        gpu_usage_limit: Option<u8>,
+    },
+    RunTune {
+        model_path: String,
+        preset_name: String,
+    },
     DownloadEntry { id: String, repo: String },
     DownloadAndSelect {
         id: String,
@@ -378,6 +587,7 @@ pub struct AppState {
     // Shared modal & status banner
     pub modal: AppModal,
     pub status_msg: Option<(String, Color)>,
+    pub theme: TuiTheme,
 }
 
 impl AppState {
@@ -416,6 +626,7 @@ impl AppState {
             catalog_filter: CatalogFilter::All,
             modal: AppModal::None,
             status_msg: None,
+            theme: TuiTheme::StrataCyan,
         };
         state.sync_presets_from_store(None);
         state
@@ -424,16 +635,20 @@ impl AppState {
     pub fn load_live() -> Self {
         let hardware = detect_hardware_summary();
         let local = scan_local_assets();
+        let theme = load_tui_theme();
         let store = match PresetStore::load() {
             Ok(s) => s,
             Err(err) => {
                 let path = crate::tui_store::presets_path();
                 let mut state = Self::new(PresetStore::empty(path), hardware, local);
+                state.theme = theme;
                 state.set_status(format!("Preset store warning: {err}"), C_AMBER);
                 return state;
             }
         };
-        Self::new(store, hardware, local)
+        let mut state = Self::new(store, hardware, local);
+        state.theme = theme;
+        state
     }
 
     pub fn refresh_local_inventory(&mut self) {
@@ -1758,7 +1973,7 @@ fn handle_home_key(state: &mut AppState, key: KeyEvent) -> PendingAction {
             };
             PendingAction::AttachMonitor { url, api_key }
         }
-        KeyCode::Char('t') | KeyCode::Char('T') => {
+        KeyCode::Char('t') => {
             if let Some(preset) = state.selected_preset().cloned() {
                 PendingAction::TestPreset {
                     name: preset.name,
@@ -1768,6 +1983,61 @@ fn handle_home_key(state: &mut AppState, key: KeyEvent) -> PendingAction {
                 state.set_status("Select or create a preset before running a pre-launch test.", C_AMBER);
                 PendingAction::None
             }
+        }
+        KeyCode::Char('B') => {
+            if let Some(preset) = state.selected_preset().cloned() {
+                let model_path = preset
+                    .config
+                    .model_path
+                    .clone()
+                    .or_else(|| preset.config.model.clone())
+                    .filter(|s| !s.trim().is_empty());
+                if let Some(path) = model_path {
+                    PendingAction::RunBench {
+                        model_path: path,
+                        preset_name: preset.name,
+                        ctx: preset.config.context,
+                        draft_model: preset.config.draft_model,
+                        gpu_usage_limit: preset.config.gpu_usage_limit,
+                    }
+                } else {
+                    state.set_status("Selected preset has no model path to benchmark.", C_AMBER);
+                    PendingAction::None
+                }
+            } else {
+                state.set_status("Select or create a preset before running benchmark.", C_AMBER);
+                PendingAction::None
+            }
+        }
+        KeyCode::Char('T') => {
+            if let Some(preset) = state.selected_preset().cloned() {
+                let model_path = preset
+                    .config
+                    .model_path
+                    .clone()
+                    .or_else(|| preset.config.model.clone())
+                    .filter(|s| !s.trim().is_empty());
+                if let Some(path) = model_path {
+                    PendingAction::RunTune {
+                        model_path: path,
+                        preset_name: preset.name,
+                    }
+                } else {
+                    state.set_status("Selected preset has no model path to auto-tune.", C_AMBER);
+                    PendingAction::None
+                }
+            } else {
+                state.set_status("Select or create a preset before running auto-tune.", C_AMBER);
+                PendingAction::None
+            }
+        }
+        KeyCode::Char('p') | KeyCode::Char('P') => {
+            state.theme = state.theme.next();
+            save_tui_theme(state.theme);
+            let accent = state.theme.palette().accent;
+            let tname = state.theme.name();
+            state.set_status(format!("Theme switched to {tname}."), accent);
+            PendingAction::None
         }
         _ => PendingAction::None,
     }
@@ -1967,7 +2237,49 @@ fn handle_editor_key(state: &mut AppState, key: KeyEvent) -> PendingAction {
         }
     }
 
-    // Menu 9 (Access) API key hotkeys (`g` generate, `t` toggle on/off).
+    // Menu 7 (Tuning) hotkeys: `B` speed test (bench), `T` auto-tune (tune run).
+    if state.editor_menu_idx == 6 {
+        match key.code {
+            KeyCode::Char('B') => {
+                let model_path = state
+                    .editor_config
+                    .model_path
+                    .clone()
+                    .or_else(|| state.editor_config.model.clone())
+                    .filter(|s| !s.trim().is_empty());
+                if let Some(path) = model_path {
+                    return PendingAction::RunBench {
+                        model_path: path,
+                        preset_name: state.editor_preset_name.clone(),
+                        ctx: state.editor_config.context,
+                        draft_model: state.editor_config.draft_model.clone(),
+                        gpu_usage_limit: state.editor_config.gpu_usage_limit,
+                    };
+                }
+                state.set_status("Preset has no model path to benchmark.", C_AMBER);
+                return PendingAction::None;
+            }
+            KeyCode::Char('T') => {
+                let model_path = state
+                    .editor_config
+                    .model_path
+                    .clone()
+                    .or_else(|| state.editor_config.model.clone())
+                    .filter(|s| !s.trim().is_empty());
+                if let Some(path) = model_path {
+                    return PendingAction::RunTune {
+                        model_path: path,
+                        preset_name: state.editor_preset_name.clone(),
+                    };
+                }
+                state.set_status("Preset has no model path to auto-tune.", C_AMBER);
+                return PendingAction::None;
+            }
+            _ => {}
+        }
+    }
+
+    // Menu 9 (Access) API key hotkeys (`g` generate, `t` toggle on/off) and `a` apply harness config.
     if state.editor_menu_idx == 8 {
         match key.code {
             KeyCode::Char('g') | KeyCode::Char('G') => {
@@ -1994,6 +2306,42 @@ fn handle_editor_key(state: &mut AppState, key: KeyEvent) -> PendingAction {
                     state.editor_config.no_key = false;
                     state.editor_dirty = true;
                     state.set_status("API key enabled.", C_ACCENT);
+                }
+                return PendingAction::None;
+            }
+            KeyCode::Char('a') | KeyCode::Char('A') => {
+                let cfg = &state.editor_config;
+                let harness = cfg
+                    .harness
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("auto"))
+                    .unwrap_or("openai");
+                let url_root = monitor_url_for_config(cfg);
+                let model_name = cfg
+                    .served_model_name
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .or(cfg.model.as_deref())
+                    .unwrap_or("strata");
+                let api_key = if cfg.no_key {
+                    None
+                } else {
+                    cfg.api_key.as_deref()
+                };
+                match crate::connect::apply_harness_config(harness, &url_root, model_name, api_key)
+                {
+                    Ok(written_path) => {
+                        state.set_status(
+                            format!(
+                                "Applied {harness} config -> {}",
+                                written_path.display()
+                            ),
+                            C_ACCENT,
+                        );
+                    }
+                    Err(err) => {
+                        state.set_status(format!("Apply harness config failed: {err}"), C_RED);
+                    }
                 }
                 return PendingAction::None;
             }
@@ -2735,6 +3083,86 @@ fn run_extras_download_batch(addons: &[ExtraAddon]) {
     let _ = io::stdin().read_line(&mut buf);
 }
 
+fn run_bench_subprocess(
+    model_path: &str,
+    ctx: Option<u32>,
+    draft_model: Option<&str>,
+    gpu_usage_limit: Option<u8>,
+) -> Result<std::process::ExitStatus, String> {
+    let mut stdout = io::stdout();
+    let _ = execute!(stdout, crossterm::cursor::Show);
+    println!("Strust Bench — Speed test for '{model_path}'\n");
+    let _ = stdout.flush();
+
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("failed to resolve current executable: {e}"))?;
+    let mut cmd = Command::new(&exe);
+    cmd.args(["bench", "--model", model_path]);
+    if let Some(c) = ctx {
+        cmd.args(["--ctx", &c.to_string()]);
+    }
+    if let Some(d) = draft_model.filter(|s| !s.trim().is_empty()) {
+        cmd.args(["--draft", d]);
+    }
+    if let Some(lim) = gpu_usage_limit {
+        cmd.args(["--gpu-usage-limit", &lim.to_string()]);
+    }
+    let res = cmd
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status()
+        .map_err(|e| format!("failed to run '{} bench': {e}", exe.display()));
+
+    match &res {
+        Ok(st) => println!(
+            "\nBenchmark finished (exit {:?}). Press Enter to return to Strust Launcher...",
+            st.code()
+        ),
+        Err(err) => println!(
+            "\nBenchmark failed: {err}\nPress Enter to return to Strust Launcher..."
+        ),
+    }
+    let _ = stdout.flush();
+    let mut buf = String::new();
+    let _ = io::stdin().read_line(&mut buf);
+    res
+}
+
+fn run_tune_subprocess(
+    model_path: &str,
+    preset_name: &str,
+) -> Result<std::process::ExitStatus, String> {
+    let mut stdout = io::stdout();
+    let _ = execute!(stdout, crossterm::cursor::Show);
+    println!("Strust Auto-Tune — Tuning '{preset_name}' ({model_path})\n");
+    let _ = stdout.flush();
+
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("failed to resolve current executable: {e}"))?;
+    let res = Command::new(&exe)
+        .args(["tune", "run", "--model", model_path, "--preset", preset_name])
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status()
+        .map_err(|e| format!("failed to run '{} tune run': {e}", exe.display()));
+
+    match &res {
+        Ok(st) => println!(
+            "\nAuto-tune finished (exit {:?}). Press Enter to return to Strust Launcher...",
+            st.code()
+        ),
+        Err(err) => println!(
+            "\nAuto-tune failed: {err}\nPress Enter to return to Strust Launcher..."
+        ),
+    }
+    let _ = stdout.flush();
+    let mut buf = String::new();
+    let _ = io::stdin().read_line(&mut buf);
+    res
+}
+
 #[cfg(unix)]
 fn is_tty() -> bool {
     unsafe { libc::isatty(libc::STDIN_FILENO) != 0 && libc::isatty(libc::STDOUT_FILENO) != 0 }
@@ -2793,6 +3221,75 @@ pub fn run_tui_app() -> ExitCode {
                 };
                 state.modal = AppModal::TestResult { report };
                 state.set_status(summary, color);
+            }
+            PendingAction::RunBench {
+                model_path,
+                preset_name,
+                ctx,
+                draft_model,
+                gpu_usage_limit,
+            } => {
+                match run_bench_subprocess(
+                    &model_path,
+                    ctx,
+                    draft_model.as_deref(),
+                    gpu_usage_limit,
+                ) {
+                    Ok(st) if st.success() => {
+                        state.set_status(
+                            format!("Benchmark completed for '{preset_name}'."),
+                            state.theme.palette().success,
+                        );
+                    }
+                    Ok(st) => {
+                        state.set_status(
+                            format!(
+                                "Benchmark exited with status {:?} for '{preset_name}'.",
+                                st.code()
+                            ),
+                            C_AMBER,
+                        );
+                    }
+                    Err(err) => {
+                        state.set_status(format!("Benchmark error: {err}"), C_RED);
+                    }
+                }
+            }
+            PendingAction::RunTune {
+                model_path,
+                preset_name,
+            } => {
+                let res = run_tune_subprocess(&model_path, &preset_name);
+                if let Ok(reloaded) = PresetStore::load() {
+                    state.store = reloaded;
+                    state.sync_presets_from_store(Some(&preset_name));
+                    if state.screen == AppScreen::PresetEditor {
+                        if let Some(updated) = state.store.get(&preset_name).cloned() {
+                            state.editor_config = updated.config;
+                            state.editor_dirty = false;
+                        }
+                    }
+                }
+                match res {
+                    Ok(st) if st.success() => {
+                        state.set_status(
+                            format!("Auto-tune completed and reloaded presets for '{preset_name}'."),
+                            state.theme.palette().success,
+                        );
+                    }
+                    Ok(st) => {
+                        state.set_status(
+                            format!(
+                                "Auto-tune exited with status {:?} for '{preset_name}'.",
+                                st.code()
+                            ),
+                            C_AMBER,
+                        );
+                    }
+                    Err(err) => {
+                        state.set_status(format!("Auto-tune error: {err}"), C_RED);
+                    }
+                }
             }
             PendingAction::AttachMonitor { url, api_key } => {
                 let _ = run_tui_monitor(MonitorLaunchConfig {
@@ -2982,6 +3479,13 @@ fn run_ui_session(state: &mut AppState) -> PendingAction {
 
 pub fn render_app_frame(f: &mut Frame, state: &AppState) {
     let area = f.area();
+    let pal = state.theme.palette();
+    if pal.bg != Color::Reset {
+        f.render_widget(
+            Block::default().style(Style::default().bg(pal.bg).fg(pal.fg)),
+            area,
+        );
+    }
     let outer = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -3007,16 +3511,20 @@ pub fn render_app_frame(f: &mut Frame, state: &AppState) {
 }
 
 fn render_header(f: &mut Frame, area: Rect, state: &AppState) {
+    let pal = state.theme.palette();
     let screen_tag = match state.screen {
         AppScreen::Home => "PRESETS",
         AppScreen::PresetEditor => "EDITOR · 9 MENUS",
         AppScreen::Catalog => "CATALOG & DOWNLOADS",
     };
 
-    let title_line = Line::from(vec![
+    let mut title_spans = vec![
         Span::styled(
             format!(" Strust v{} ", state.version),
-            Style::default().fg(Color::Black).bg(C_ACCENT).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(Color::Black)
+                .bg(pal.success)
+                .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
             " — Native Rust Launcher  ",
@@ -3024,9 +3532,16 @@ fn render_header(f: &mut Frame, area: Rect, state: &AppState) {
         ),
         Span::styled(
             format!("[{screen_tag}]"),
-            Style::default().fg(C_CYAN).add_modifier(Modifier::BOLD),
+            Style::default().fg(pal.accent).add_modifier(Modifier::BOLD),
         ),
-    ]);
+    ];
+    if state.screen == AppScreen::Home {
+        title_spans.push(Span::styled(
+            format!("  [Theme: {}]", state.theme.name()),
+            Style::default().fg(pal.highlight),
+        ));
+    }
+    let title_line = Line::from(title_spans);
 
     let hw_line = Line::from(vec![
         Span::styled(" ", Style::default()),
@@ -3038,20 +3553,21 @@ fn render_header(f: &mut Frame, area: Rect, state: &AppState) {
                 state.local.drafters.len(),
                 state.local.loras.len()
             ),
-            Style::default().fg(C_BORDER),
+            Style::default().fg(pal.border),
         ),
     ]);
 
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(C_BORDER));
+        .border_style(Style::default().fg(pal.border));
 
     let para = Paragraph::new(vec![title_line, hw_line]).block(block);
     f.render_widget(para, area);
 }
 
 fn render_home(f: &mut Frame, area: Rect, state: &AppState) {
+    let pal = state.theme.palette();
     let cols = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(36), Constraint::Percentage(64)])
@@ -3094,18 +3610,21 @@ fn render_home(f: &mut Frame, area: Rect, state: &AppState) {
 
     let list_block = Block::default()
         .title(Line::from(vec![
-            Span::styled(" Saved Presets ", Style::default().fg(C_CYAN).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                " Saved Presets ",
+                Style::default().fg(pal.accent).add_modifier(Modifier::BOLD),
+            ),
             Span::styled(format!("({}) ", state.presets.len()), Style::default().fg(C_MUTED)),
         ]))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(C_CYAN));
+        .border_style(Style::default().fg(pal.accent));
 
     let list = List::new(items)
         .block(list_block)
         .highlight_style(
             Style::default()
-                .bg(C_SEL_BG)
+                .bg(pal.sel_bg)
                 .fg(Color::White)
                 .add_modifier(Modifier::BOLD),
         )
@@ -3121,11 +3640,11 @@ fn render_home(f: &mut Frame, area: Rect, state: &AppState) {
     let detail_block = Block::default()
         .title(Span::styled(
             " Preset Summary ",
-            Style::default().fg(C_ACCENT).add_modifier(Modifier::BOLD),
+            Style::default().fg(pal.success).add_modifier(Modifier::BOLD),
         ))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(C_BORDER));
+        .border_style(Style::default().fg(pal.border));
 
     let Some(preset) = state.selected_preset() else {
         let empty = Paragraph::new(vec![
@@ -3659,6 +4178,7 @@ fn render_harness_snippet_box(f: &mut Frame, area: Rect, state: &AppState) {
 }
 
 fn render_preset_editor(f: &mut Frame, area: Rect, state: &AppState) {
+    let pal = state.theme.palette();
     let vert = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Min(8), Constraint::Length(5)])
@@ -3684,18 +4204,18 @@ fn render_preset_editor(f: &mut Frame, area: Rect, state: &AppState) {
         .title(Span::styled(
             " 9 Menus ",
             Style::default()
-                .fg(if sidebar_active { C_CYAN } else { C_MUTED })
+                .fg(if sidebar_active { pal.accent } else { C_MUTED })
                 .add_modifier(Modifier::BOLD),
         ))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(if sidebar_active { C_CYAN } else { C_BORDER }));
+        .border_style(Style::default().fg(if sidebar_active { pal.accent } else { pal.border }));
 
     let sidebar = List::new(menu_items)
         .block(sidebar_block)
         .highlight_style(
             Style::default()
-                .bg(C_SEL_BG)
+                .bg(pal.sel_bg)
                 .fg(Color::White)
                 .add_modifier(Modifier::BOLD),
         )
@@ -3714,7 +4234,7 @@ fn render_preset_editor(f: &mut Frame, area: Rect, state: &AppState) {
             Span::styled(
                 format!(" {}. {} ", state.editor_menu_idx + 1, section.title),
                 Style::default()
-                    .fg(if fields_active { C_ACCENT } else { Color::White })
+                    .fg(if fields_active { pal.success } else { Color::White })
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
@@ -3724,7 +4244,7 @@ fn render_preset_editor(f: &mut Frame, area: Rect, state: &AppState) {
         ]))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(if fields_active { C_ACCENT } else { C_BORDER }));
+        .border_style(Style::default().fg(if fields_active { pal.success } else { pal.border }));
 
     let inner_area = fields_block.inner(cols[1]);
     f.render_widget(fields_block, cols[1]);
@@ -3962,6 +4482,7 @@ fn render_preset_editor(f: &mut Frame, area: Rect, state: &AppState) {
 }
 
 fn render_catalog(f: &mut Frame, area: Rect, state: &AppState) {
+    let pal = state.theme.palette();
     let layout = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(3), Constraint::Min(6)])
@@ -3978,7 +4499,7 @@ fn render_catalog(f: &mut Frame, area: Rect, state: &AppState) {
         let style = if flt == state.catalog_filter {
             Style::default()
                 .fg(Color::Black)
-                .bg(C_ACCENT)
+                .bg(pal.success)
                 .add_modifier(Modifier::BOLD)
         } else {
             Style::default().fg(C_MUTED)
@@ -3990,7 +4511,7 @@ fn render_catalog(f: &mut Frame, area: Rect, state: &AppState) {
         .title(Line::from(vec![
             Span::styled(
                 " Curated Models, DSpark Drafters & Harness LoRAs ",
-                Style::default().fg(C_CYAN).add_modifier(Modifier::BOLD),
+                Style::default().fg(pal.accent).add_modifier(Modifier::BOLD),
             ),
             Span::styled(
                 format!(
@@ -4002,7 +4523,7 @@ fn render_catalog(f: &mut Frame, area: Rect, state: &AppState) {
         ]))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(C_CYAN));
+        .border_style(Style::default().fg(pal.accent));
     f.render_widget(Paragraph::new(Line::from(tab_spans)).block(tabs_block), layout[0]);
 
     let filtered = state.filtered_catalog();
@@ -4082,13 +4603,14 @@ fn render_catalog(f: &mut Frame, area: Rect, state: &AppState) {
 fn render_footer(f: &mut Frame, area: Rect, state: &AppState) {
     let hotkeys = match state.screen {
         AppScreen::Home => {
-            "Enter Launch · t Test · n New · e Edit · u Duplicate · r Rename · d Delete · c Catalog · m Monitor · q Quit"
+            "Enter Launch · t Test · B Bench · T Tune · p Theme · n New · e Edit · u Dup · r Ren · d Del · c Catalog · m Mon · q Quit"
         }
         AppScreen::PresetEditor => match state.editor_menu_idx {
             0 => "1..9/Tab Menu · ↑/↓ Field · Enter Model Picker/Edit · ←/→ Cycle · Backspace Reset · t Test · Ctrl+S Save · s Launch · Esc Back",
             4 => "1..9/Tab Menu · ↑/↓ Move · c Focus Checklist · Space/Enter Tick [✓] · f HF LoRAs · d Download · D Download Ticked · Ctrl+S Save · Esc Back",
+            6 => "1..9/Tab Menu · ↑/↓ Field · Enter Edit/Toggle · ←/→ Cycle · B Bench · T Tune · t Test · Ctrl+S Save · s Launch · Esc Back",
             7 => "1..9/Tab Menu · ↑/↓ Field · Enter Edit · a Add Flag · x Exp Only · / Filter · t Test · Ctrl+S Save · s Launch · Esc Back",
-            8 => "1..9/Tab Menu · ↑/↓ Field · Enter Edit · g New Key · t Toggle Key · Ctrl+S Save · s Launch · Esc Back",
+            8 => "1..9/Tab Menu · ↑/↓ Field · Enter Edit · a Apply Config · g New Key · t Toggle Key · Ctrl+S Save · s Launch · Esc Back",
             _ => "1..9/Tab Menu · ↑/↓ Field · Enter Edit/Toggle · ←/→ Cycle · Backspace Reset · t Test · Ctrl+S Save · s Launch · Esc Back",
         },
         AppScreen::Catalog => {
@@ -5125,5 +5647,55 @@ mod tests {
         let resolved = apply_downloaded_extra(&mut state.editor_config, &local_after, hf_addon);
         assert_eq!(resolved.as_deref(), Some("/models/Qwen4-Coding-LoRA"));
         assert_eq!(state.editor_config.lora.as_deref(), Some("/models/Qwen4-Coding-LoRA"));
+    }
+
+    #[test]
+    fn home_and_tuning_bench_tune_and_theme_hotkeys() {
+        let mut state = make_state();
+        assert_eq!(state.theme, TuiTheme::StrataCyan);
+
+        // Home `B` triggers RunBench, `T` triggers RunTune, lowercase `t` stays TestPreset.
+        let bench_act = handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('B'), KeyModifiers::SHIFT));
+        assert!(matches!(bench_act, PendingAction::RunBench { .. }));
+        let tune_act = handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('T'), KeyModifiers::SHIFT));
+        assert!(matches!(tune_act, PendingAction::RunTune { .. }));
+        let test_act = handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE));
+        assert!(matches!(test_act, PendingAction::TestPreset { .. }));
+
+        // Home `p` cycles through all 9 themes and wraps back to Strata Cyan.
+        let mut seen = Vec::new();
+        for _ in 0..TuiTheme::ALL.len() {
+            handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+            seen.push(state.theme);
+        }
+        assert_eq!(seen.len(), 9);
+        assert!(seen.contains(&TuiTheme::Amoled));
+        assert!(seen.contains(&TuiTheme::Gruvbox));
+        assert_eq!(state.theme, TuiTheme::StrataCyan);
+
+        // Render Home header and confirm theme badge appears.
+        let backend = TestBackend::new(140, 36);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| render_app_frame(f, &state)).unwrap();
+        let home_text = buffer_text(&terminal);
+        assert!(home_text.contains("[Theme: Strata Cyan]"));
+        assert!(home_text.contains("B Bench"));
+        assert!(home_text.contains("T Tune"));
+        assert!(home_text.contains("p Theme"));
+
+        // Menu 7 (Tuning): `B` and `T` trigger RunBench and RunTune.
+        let p = state.selected_preset().unwrap().clone();
+        state.open_editor_for_existing(&p);
+        handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('7'), KeyModifiers::NONE));
+        let m7_bench = handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('B'), KeyModifiers::SHIFT));
+        assert!(matches!(m7_bench, PendingAction::RunBench { .. }));
+        let m7_tune = handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('T'), KeyModifiers::SHIFT));
+        assert!(matches!(m7_tune, PendingAction::RunTune { .. }));
+
+        // Menu 9 (Access): footer shows `a Apply Config`.
+        handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('9'), KeyModifiers::NONE));
+        terminal.draw(|f| render_app_frame(f, &state)).unwrap();
+        let m9_text = buffer_text(&terminal);
+        assert!(m9_text.contains("a Apply Config"));
     }
 }
