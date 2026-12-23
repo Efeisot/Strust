@@ -278,6 +278,7 @@ pub enum EditorFocus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExtraKind {
     Mmproj,
+    Sidecar,
     Drafter,
     Lora,
 }
@@ -286,6 +287,7 @@ impl ExtraKind {
     pub fn label(self) -> &'static str {
         match self {
             ExtraKind::Mmproj => "mmproj",
+            ExtraKind::Sidecar => "sidecar",
             ExtraKind::Drafter => "drafter",
             ExtraKind::Lora => "lora",
         }
@@ -294,6 +296,7 @@ impl ExtraKind {
     pub fn color(self) -> Color {
         match self {
             ExtraKind::Mmproj => C_CYAN,
+            ExtraKind::Sidecar => C_AMBER,
             ExtraKind::Drafter => C_BLUE,
             ExtraKind::Lora => C_VIOLET,
         }
@@ -1036,6 +1039,27 @@ pub fn is_mmproj_entry(entry: &CuratedEntry) -> bool {
     })
 }
 
+/// Returns `true` for non-standalone sidecar shards (vision/mmproj, engram, and PLE tables)
+/// that belong in Menu 5 (`Extras`) rather than Menu 1's Model Tree Picker.
+pub fn is_sidecar_addon(entry: &CuratedEntry) -> bool {
+    if is_mmproj_entry(entry) {
+        return true;
+    }
+    let id_low = entry.id.to_ascii_lowercase();
+    id_low.contains("engram") || id_low.contains("-ple-")
+}
+
+fn sidecar_extra_key(addon: &ExtraAddon) -> &'static str {
+    let id_low = addon.download_id.to_ascii_lowercase();
+    if id_low.contains("-ple-") {
+        "--ple-gguf"
+    } else if id_low.contains("engram") {
+        "--engram"
+    } else {
+        "--sidecar"
+    }
+}
+
 fn family_matches_extra(active: &str, entry_family: &str) -> bool {
     let a = active.trim().to_ascii_lowercase();
     let e = entry_family.trim().to_ascii_lowercase();
@@ -1067,6 +1091,7 @@ pub fn extra_target_value(addon: &ExtraAddon) -> String {
 pub fn is_extra_ticked(cfg: &PresetConfig, addon: &ExtraAddon) -> bool {
     let active = match addon.kind {
         ExtraKind::Mmproj => cfg.vision_mmproj.as_deref(),
+        ExtraKind::Sidecar => cfg.extra.get(sidecar_extra_key(addon)).map(String::as_str),
         ExtraKind::Drafter => cfg.draft_model.as_deref(),
         ExtraKind::Lora => cfg.lora.as_deref(),
     };
@@ -1077,6 +1102,11 @@ pub fn is_extra_ticked(cfg: &PresetConfig, addon: &ExtraAddon) -> bool {
         if val == lp {
             return true;
         }
+    }
+    if addon.kind == ExtraKind::Sidecar {
+        let hf_id_ref = format!("hf:{}", addon.download_id);
+        return val.eq_ignore_ascii_case(&addon.download_id)
+            || val.eq_ignore_ascii_case(&hf_id_ref);
     }
     let hf_ref = format!("hf:{}", addon.repo);
     val.eq_ignore_ascii_case(&hf_ref)
@@ -1093,6 +1123,9 @@ pub fn toggle_extra_addon(cfg: &mut PresetConfig, addon: &ExtraAddon) -> bool {
                 cfg.vision_mmproj = None;
                 cfg.vision = None;
             }
+            ExtraKind::Sidecar => {
+                cfg.extra.remove(sidecar_extra_key(addon));
+            }
             ExtraKind::Drafter => {
                 cfg.draft_model = None;
                 cfg.drafting = None;
@@ -1103,11 +1136,23 @@ pub fn toggle_extra_addon(cfg: &mut PresetConfig, addon: &ExtraAddon) -> bool {
         }
         false
     } else {
-        let target = extra_target_value(addon);
+        let target = if addon.kind == ExtraKind::Sidecar {
+            addon
+                .installed
+                .then(|| addon.local_path.clone())
+                .flatten()
+                .unwrap_or_else(|| format!("hf:{}", addon.download_id))
+        } else {
+            extra_target_value(addon)
+        };
         match addon.kind {
             ExtraKind::Mmproj => {
                 cfg.vision = Some("on".to_string());
                 cfg.vision_mmproj = Some(target);
+            }
+            ExtraKind::Sidecar => {
+                cfg.extra
+                    .insert(sidecar_extra_key(addon).to_string(), target);
             }
             ExtraKind::Drafter => {
                 cfg.draft_model = Some(target);
@@ -1133,6 +1178,10 @@ pub fn apply_downloaded_extra(
             cfg.vision = Some("on".to_string());
             cfg.vision_mmproj = Some(lp.clone());
         }
+        ExtraKind::Sidecar => {
+            cfg.extra
+                .insert(sidecar_extra_key(addon).to_string(), lp.clone());
+        }
         ExtraKind::Drafter => {
             cfg.draft_model = Some(lp.clone());
             cfg.drafting = Some("on".to_string());
@@ -1145,8 +1194,9 @@ pub fn apply_downloaded_extra(
 }
 
 /// Build the Extras Add-ons Checklist for Menu 5 (`Extras`).
-/// Combines `mmproj` / vision shards, `Category::Drafters`, `Category::Loras`,
-/// unmatched local drafters/LoRAs, and any live Hugging Face community LoRAs fetched via `f`.
+/// Combines `mmproj` / vision shards, engram & PLE sidecars, `Category::Drafters`,
+/// `Category::Loras`, unmatched local drafters/LoRAs, and any live Hugging Face community LoRAs
+/// fetched via `f`.
 pub fn build_extras_addons(
     catalog: &[CuratedEntry],
     local: &LocalAssets,
@@ -1157,6 +1207,8 @@ pub fn build_extras_addons(
     for entry in catalog {
         if is_mmproj_entry(entry) {
             curated_candidates.push((entry, ExtraKind::Mmproj));
+        } else if is_sidecar_addon(entry) {
+            curated_candidates.push((entry, ExtraKind::Sidecar));
         } else if entry.category == Category::Drafters {
             curated_candidates.push((entry, ExtraKind::Drafter));
         } else if entry.category == Category::Loras {
@@ -1183,12 +1235,13 @@ pub fn build_extras_addons(
         curated_candidates
     };
 
-    // Stable grouping order: mmproj -> drafters -> loras.
+    // Stable grouping order: mmproj -> sidecars (engram/PLE) -> drafters -> loras.
     chosen.sort_by_key(|(e, kind)| {
         let ord = match kind {
             ExtraKind::Mmproj => 0,
-            ExtraKind::Drafter => 1,
-            ExtraKind::Lora => 2,
+            ExtraKind::Sidecar => 1,
+            ExtraKind::Drafter => 2,
+            ExtraKind::Lora => 3,
         };
         (ord, e.id)
     });
@@ -1375,6 +1428,9 @@ pub fn build_model_picker_rows(
         let installed = entry.installed || local_path.is_some();
         if let Some(ref lp) = local_path {
             matched_local_paths.insert(lp.clone());
+        }
+        if is_sidecar_addon(entry) {
+            continue;
         }
         let g = groups
             .entry(entry.group.clone())
@@ -6218,8 +6274,68 @@ mod tests {
         // Custom/empty family falls back to all curated add-ons.
         let all_extras = build_extras_addons(&state.catalog, &state.local, &[], Some("custom"));
         assert!(all_extras.iter().any(|a| a.kind == ExtraKind::Mmproj));
+        assert!(all_extras.iter().any(|a| a.kind == ExtraKind::Sidecar));
         assert!(all_extras.iter().any(|a| a.kind == ExtraKind::Drafter));
         assert!(all_extras.iter().any(|a| a.kind == ExtraKind::Lora));
+
+        // Sidecar add-ons (vision/mmproj, engram, PLE) are excluded from Menu 1 Model Tree Picker
+        // and included in Menu 5 Extras for their matching model families.
+        let picker_rows = build_model_picker_rows(&state.catalog, &state.local, &BTreeSet::new());
+        let picker_ids: BTreeSet<&str> = picker_rows
+            .iter()
+            .filter_map(|r| r.curated_id.as_deref())
+            .collect();
+        for sidecar_id in [
+            "qwen4-vision",
+            "qwen4-ple-q4",
+            "qwen4-ple-q8",
+            "dsv41-vision",
+            "dsv41-vision-bf16",
+            "dsv41-engram-iq4",
+            "dsv41-engram-q8",
+            "hy4-vision",
+            "hy4-engram-q8",
+            "ling32-vision",
+            "nemochonk-vision",
+            "inkling2-vision",
+        ] {
+            assert!(
+                !picker_ids.contains(sidecar_id),
+                "sidecar {sidecar_id} must not appear in Model Tree Picker"
+            );
+        }
+        for base_id in ["dsv41-gsq-iq1-s", "dsv41-official", "hy4-sq-64", "qwen4-balanced"] {
+            assert!(
+                picker_ids.contains(base_id),
+                "base model {base_id} must remain in Model Tree Picker"
+            );
+        }
+
+        let dsv41_extras = build_extras_addons(&state.catalog, &state.local, &[], Some("deepseek41"));
+        assert!(dsv41_extras.iter().any(|a| a.download_id == "dsv41-vision" && a.kind == ExtraKind::Mmproj));
+        assert!(dsv41_extras.iter().any(|a| a.download_id == "dsv41-engram-iq4" && a.kind == ExtraKind::Sidecar));
+        assert!(dsv41_extras.iter().any(|a| a.download_id == "dsv41-engram-q8" && a.kind == ExtraKind::Sidecar));
+        assert!(dsv41_extras.iter().any(|a| a.download_id == "dsv41-dspark" && a.kind == ExtraKind::Drafter));
+
+        let hy4_extras = build_extras_addons(&state.catalog, &state.local, &[], Some("hy4-flash"));
+        assert!(hy4_extras.iter().any(|a| a.download_id == "hy4-vision" && a.kind == ExtraKind::Mmproj));
+        assert!(hy4_extras.iter().any(|a| a.download_id == "hy4-engram-q8" && a.kind == ExtraKind::Sidecar));
+
+        let qwen4_extras = build_extras_addons(&state.catalog, &state.local, &[], Some("qwen4"));
+        assert!(qwen4_extras.iter().any(|a| a.download_id == "qwen4-vision" && a.kind == ExtraKind::Mmproj));
+        assert!(qwen4_extras.iter().any(|a| a.download_id == "qwen4-ple-q4" && a.kind == ExtraKind::Sidecar));
+        assert!(qwen4_extras.iter().any(|a| a.download_id == "qwen4-ple-q8" && a.kind == ExtraKind::Sidecar));
+        assert!(qwen4_extras.iter().any(|a| a.download_id == "qwen4-mtp" && a.kind == ExtraKind::Drafter));
+
+        // Ticking qwen4-ple-q4 must not also mark qwen4-ple-q8 as ticked (they share a repo).
+        let ple_q4 = qwen4_extras.iter().find(|a| a.download_id == "qwen4-ple-q4").unwrap();
+        let ple_q8 = qwen4_extras.iter().find(|a| a.download_id == "qwen4-ple-q8").unwrap();
+        let mut sc_cfg = PresetConfig::default();
+        assert!(toggle_extra_addon(&mut sc_cfg, ple_q4));
+        assert!(is_extra_ticked(&sc_cfg, ple_q4));
+        assert!(!is_extra_ticked(&sc_cfg, ple_q8));
+        assert!(!toggle_extra_addon(&mut sc_cfg, ple_q4));
+        assert!(!is_extra_ticked(&sc_cfg, ple_q4));
 
         // apply_downloaded_extra resolves local path after download.
         let mut local_after = sample_local_assets();
