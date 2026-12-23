@@ -273,6 +273,7 @@ pub enum EditorFocus {
     Sidebar,
     Fields,
     Extras,
+    AdvancedFlags,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -497,6 +498,11 @@ pub enum AppModal {
         buffer: String,
         error: Option<String>,
     },
+    EditExtraFlag {
+        flag: String,
+        help: String,
+        buffer: String,
+    },
     FilterFlags {
         buffer: String,
     },
@@ -579,6 +585,7 @@ pub struct AppState {
     pub hf_loras_error: Option<String>,
     pub adv_only_experimental: bool,
     pub adv_filter: String,
+    pub advanced_flag_selected: usize,
 
     // Catalog state
     pub catalog_selected: usize,
@@ -622,6 +629,7 @@ impl AppState {
             hf_loras_error: None,
             adv_only_experimental: false,
             adv_filter: String::new(),
+            advanced_flag_selected: 0,
             catalog_selected: 0,
             catalog_filter: CatalogFilter::All,
             modal: AppModal::None,
@@ -843,11 +851,47 @@ impl AppState {
         if self.editor_menu_idx != 4 && self.editor_focus == EditorFocus::Extras {
             self.editor_focus = EditorFocus::Fields;
         }
+        if self.editor_menu_idx != 7 && self.editor_focus == EditorFocus::AdvancedFlags {
+            self.editor_focus = EditorFocus::Fields;
+        }
         if self.editor_menu_idx == 4 {
             let len = self.extras_addons().len();
             if self.extras_selected >= len {
                 self.extras_selected = len.saturating_sub(1);
             }
+        }
+        if self.editor_menu_idx == 7 {
+            self.clamp_advanced_flag_selected();
+        }
+    }
+
+    fn filtered_known_flags(&self) -> Vec<(&'static str, &'static str, bool)> {
+        let filter_low = self.adv_filter.to_ascii_lowercase();
+        KNOWN_EXTRA_FLAGS
+            .iter()
+            .copied()
+            .filter(|&(name, desc, exp)| {
+                if self.adv_only_experimental && !exp {
+                    return false;
+                }
+                if !filter_low.is_empty() {
+                    let n = name.to_ascii_lowercase();
+                    let d = desc.to_ascii_lowercase();
+                    if !n.contains(&filter_low) && !d.contains(&filter_low) {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect()
+    }
+
+    fn clamp_advanced_flag_selected(&mut self) {
+        let len = self.filtered_known_flags().len();
+        if len == 0 {
+            self.advanced_flag_selected = 0;
+        } else if self.advanced_flag_selected >= len {
+            self.advanced_flag_selected = len - 1;
         }
     }
 
@@ -1569,6 +1613,43 @@ fn handle_modal_key(state: &mut AppState, key: KeyEvent) -> PendingAction {
             }
             _ => PendingAction::None,
         },
+        AppModal::EditExtraFlag { flag, buffer, .. } => match key.code {
+            KeyCode::Esc => {
+                state.modal = AppModal::None;
+                PendingAction::None
+            }
+            KeyCode::Backspace => {
+                buffer.pop();
+                PendingAction::None
+            }
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                buffer.push(c);
+                PendingAction::None
+            }
+            KeyCode::Enter => {
+                let flag_name = flag.clone();
+                let val = buffer.trim().to_string();
+                let low = val.to_ascii_lowercase();
+                if val.is_empty() || matches!(low.as_str(), "off" | "unset" | "none") {
+                    if state.editor_config.extra.remove(&flag_name).is_some() {
+                        state.editor_dirty = true;
+                        state.set_status(format!("Removed override {flag_name}"), C_AMBER);
+                    } else {
+                        state.set_status(format!("{flag_name} is not set."), C_MUTED);
+                    }
+                } else {
+                    state
+                        .editor_config
+                        .extra
+                        .insert(flag_name.clone(), val.clone());
+                    state.editor_dirty = true;
+                    state.set_status(format!("Set extra {flag_name} = {val}"), C_ACCENT);
+                }
+                state.modal = AppModal::None;
+                PendingAction::None
+            }
+            _ => PendingAction::None,
+        },
         AppModal::FilterFlags { buffer } => match key.code {
             KeyCode::Esc => {
                 state.modal = AppModal::None;
@@ -1585,6 +1666,7 @@ fn handle_modal_key(state: &mut AppState, key: KeyEvent) -> PendingAction {
             KeyCode::Enter => {
                 let q = buffer.trim().to_string();
                 state.adv_filter = q.clone();
+                state.clamp_advanced_flag_selected();
                 state.modal = AppModal::None;
                 if q.is_empty() {
                     state.set_status("Cleared Advanced flag filter.", C_MUTED);
@@ -2217,6 +2299,7 @@ fn handle_editor_key(state: &mut AppState, key: KeyEvent) -> PendingAction {
             }
             KeyCode::Char('x') | KeyCode::Char('X') => {
                 state.adv_only_experimental = !state.adv_only_experimental;
+                state.clamp_advanced_flag_selected();
                 state.set_status(
                     if state.adv_only_experimental {
                         "Showing experimental flags only."
@@ -2234,6 +2317,90 @@ fn handle_editor_key(state: &mut AppState, key: KeyEvent) -> PendingAction {
                 return PendingAction::None;
             }
             _ => {}
+        }
+
+        if state.editor_focus == EditorFocus::AdvancedFlags {
+            let flags = state.filtered_known_flags();
+            let len = flags.len();
+            if len > 0 && state.advanced_flag_selected >= len {
+                state.advanced_flag_selected = len - 1;
+            }
+            match key.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    if len == 0 || state.advanced_flag_selected == 0 {
+                        state.editor_focus = EditorFocus::Fields;
+                        let flen = state.active_section().fields.len();
+                        if flen > 0 {
+                            state.editor_field_idx = flen - 1;
+                        }
+                    } else {
+                        state.advanced_flag_selected -= 1;
+                    }
+                    return PendingAction::None;
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if len > 0 {
+                        state.advanced_flag_selected = (state.advanced_flag_selected + 1) % len;
+                    }
+                    return PendingAction::None;
+                }
+                KeyCode::PageUp => {
+                    state.advanced_flag_selected = state.advanced_flag_selected.saturating_sub(5);
+                    return PendingAction::None;
+                }
+                KeyCode::PageDown => {
+                    if len > 0 {
+                        state.advanced_flag_selected =
+                            (state.advanced_flag_selected + 5).min(len - 1);
+                    }
+                    return PendingAction::None;
+                }
+                KeyCode::Home => {
+                    state.advanced_flag_selected = 0;
+                    return PendingAction::None;
+                }
+                KeyCode::End => {
+                    if len > 0 {
+                        state.advanced_flag_selected = len - 1;
+                    }
+                    return PendingAction::None;
+                }
+                KeyCode::Left | KeyCode::Char('h') => {
+                    state.editor_focus = EditorFocus::Sidebar;
+                    return PendingAction::None;
+                }
+                KeyCode::Right | KeyCode::Char('l') => {
+                    return PendingAction::None;
+                }
+                KeyCode::Backspace | KeyCode::Delete => {
+                    if let Some(&(name, _, _)) = flags.get(state.advanced_flag_selected) {
+                        if state.editor_config.extra.remove(name).is_some() {
+                            state.editor_dirty = true;
+                            state.set_status(format!("Cleared {name}"), C_AMBER);
+                        } else {
+                            state.set_status(format!("{name} is not set."), C_MUTED);
+                        }
+                    }
+                    return PendingAction::None;
+                }
+                KeyCode::Enter => {
+                    if let Some(&(name, desc, _)) = flags.get(state.advanced_flag_selected) {
+                        let current = state
+                            .editor_config
+                            .extra
+                            .get(name)
+                            .cloned()
+                            .unwrap_or_default();
+                        state.modal = AppModal::EditExtraFlag {
+                            flag: name.to_string(),
+                            help: desc.to_string(),
+                            buffer: current,
+                        };
+                    }
+                    return PendingAction::None;
+                }
+                _ => {}
+            }
         }
     }
 
@@ -2486,6 +2653,12 @@ fn handle_editor_key(state: &mut AppState, key: KeyEvent) -> PendingAction {
                     {
                         state.editor_focus = EditorFocus::Extras;
                         state.extras_selected = 0;
+                    } else if state.editor_menu_idx == 7
+                        && state.editor_field_idx + 1 >= len
+                        && !state.filtered_known_flags().is_empty()
+                    {
+                        state.editor_focus = EditorFocus::AdvancedFlags;
+                        state.advanced_flag_selected = 0;
                     } else {
                         state.editor_field_idx = (state.editor_field_idx + 1) % len;
                     }
@@ -4035,23 +4208,54 @@ fn render_extras_checklist_box(f: &mut Frame, area: Rect, state: &AppState) {
 }
 
 fn render_known_flags_box(f: &mut Frame, area: Rect, state: &AppState) {
-    let filter_low = state.adv_filter.to_ascii_lowercase();
-    let rows: Vec<Row> = KNOWN_EXTRA_FLAGS
+    let focused = state.editor_focus == EditorFocus::AdvancedFlags;
+    let flags = state.filtered_known_flags();
+
+    let border_color = if focused { C_CYAN } else { C_BORDER };
+    let title_color = if focused { C_CYAN } else { C_BLUE };
+    let filter_badge = match (state.adv_only_experimental, state.adv_filter.is_empty()) {
+        (true, true) => " [experimental]".to_string(),
+        (false, false) => format!(" [filter: {}]", state.adv_filter),
+        (true, false) => format!(" [exp · filter: {}]", state.adv_filter),
+        (false, true) => String::new(),
+    };
+    let title_hint = " (Enter Edit · Backspace Clear · a Add · x Exp · / Filter) ";
+    let block = Block::default()
+        .title(Line::from(vec![
+            Span::styled(
+                " Known Engine Flags & Env",
+                Style::default().fg(title_color).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(filter_badge, Style::default().fg(C_AMBER)),
+            Span::styled(title_hint, Style::default().fg(C_MUTED)),
+        ]))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(border_color));
+
+    if flags.is_empty() {
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        f.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "  No flags match current filter. Press '/' to change filter or 'x' to toggle experimental.",
+                Style::default().fg(C_MUTED),
+            ))),
+            inner,
+        );
+        return;
+    }
+
+    let selected = state.advanced_flag_selected.min(flags.len() - 1);
+    let rows: Vec<Row> = flags
         .iter()
-        .filter(|&&(name, desc, exp)| {
-            if state.adv_only_experimental && !exp {
-                return false;
-            }
-            if !filter_low.is_empty() {
-                let n = name.to_ascii_lowercase();
-                let d = desc.to_ascii_lowercase();
-                if !n.contains(&filter_low) && !d.contains(&filter_low) {
-                    return false;
-                }
-            }
-            true
-        })
-        .map(|&(name, desc, exp)| {
+        .enumerate()
+        .map(|(idx, &(name, desc, exp))| {
+            let marker = if focused && idx == selected {
+                "▸"
+            } else {
+                " "
+            };
             let val = state
                 .editor_config
                 .extra
@@ -4080,6 +4284,7 @@ fn render_known_flags_box(f: &mut Frame, area: Rect, state: &AppState) {
                 desc.to_string()
             };
             Row::new(vec![
+                Cell::from(marker).style(Style::default().fg(C_CYAN)),
                 Cell::from(name).style(name_style),
                 Cell::from(val).style(val_style),
                 Cell::from(label_desc).style(Style::default().fg(C_MUTED)),
@@ -4087,38 +4292,29 @@ fn render_known_flags_box(f: &mut Frame, area: Rect, state: &AppState) {
         })
         .collect();
 
-    let title_suffix = match (state.adv_only_experimental, state.adv_filter.is_empty()) {
-        (true, true) => " [experimental] ".to_string(),
-        (false, false) => format!(" [filter: {}] ", state.adv_filter),
-        (true, false) => format!(" [exp · filter: {}] ", state.adv_filter),
-        (false, true) => " (a add · x exp · / filter) ".to_string(),
-    };
-    let block = Block::default()
-        .title(Line::from(vec![
-            Span::styled(
-                " Known Engine Flags & Env ",
-                Style::default().fg(C_BLUE).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(title_suffix, Style::default().fg(C_MUTED)),
-        ]))
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(C_BORDER));
-
     let table = Table::new(
         rows,
         [
+            Constraint::Length(2),
             Constraint::Length(31),
             Constraint::Length(12),
             Constraint::Min(20),
         ],
     )
     .header(
-        Row::new(vec!["Flag / Env", "Yours", "What it does"])
+        Row::new(vec!["", "Flag / Env", "Yours", "What it does"])
             .style(Style::default().fg(C_MUTED).add_modifier(Modifier::BOLD)),
     )
+    .row_highlight_style(if focused {
+        Style::default().bg(C_SEL_BG).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default()
+    })
     .block(block);
-    f.render_widget(table, area);
+
+    let mut tstate = TableState::default();
+    tstate.select(Some(selected));
+    f.render_stateful_widget(table, area, &mut tstate);
 }
 
 fn render_harness_snippet_box(f: &mut Frame, area: Rect, state: &AppState) {
@@ -4609,7 +4805,7 @@ fn render_footer(f: &mut Frame, area: Rect, state: &AppState) {
             0 => "1..9/Tab Menu · ↑/↓ Field · Enter Model Picker/Edit · ←/→ Cycle · Backspace Reset · t Test · Ctrl+S Save · s Launch · Esc Back",
             4 => "1..9/Tab Menu · ↑/↓ Move · c Focus Checklist · Space/Enter Tick [✓] · f HF LoRAs · d Download · D Download Ticked · Ctrl+S Save · Esc Back",
             6 => "1..9/Tab Menu · ↑/↓ Field · Enter Edit/Toggle · ←/→ Cycle · B Bench · T Tune · t Test · Ctrl+S Save · s Launch · Esc Back",
-            7 => "1..9/Tab Menu · ↑/↓ Field · Enter Edit · a Add Flag · x Exp Only · / Filter · t Test · Ctrl+S Save · s Launch · Esc Back",
+            7 => "1..9/Tab Menu · ↑/↓ Move · Enter Edit · Backspace Clear · a Add · x Exp · / Filter · Ctrl+S Save · Esc Back",
             8 => "1..9/Tab Menu · ↑/↓ Field · Enter Edit · a Apply Config · g New Key · t Toggle Key · Ctrl+S Save · s Launch · Esc Back",
             _ => "1..9/Tab Menu · ↑/↓ Field · Enter Edit/Toggle · ←/→ Cycle · Backspace Reset · t Test · Ctrl+S Save · s Launch · Esc Back",
         },
@@ -4667,6 +4863,40 @@ fn render_modal(f: &mut Frame, area: Rect, state: &AppState) {
             let block = Block::default()
                 .title(Span::styled(
                     " Add Engine Flag / Env ",
+                    Style::default().fg(C_CYAN).add_modifier(Modifier::BOLD),
+                ))
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(C_CYAN))
+                .style(Style::default().bg(C_MODAL_BG));
+            f.render_widget(
+                Paragraph::new(lines).block(block).wrap(Wrap { trim: true }),
+                popup,
+            );
+        }
+        AppModal::EditExtraFlag { flag, help, buffer } => {
+            let lines = vec![
+                Line::from(Span::styled(help.as_str(), Style::default().fg(C_MUTED))),
+                Line::from(""),
+                Line::from(vec![
+                    Span::styled("> ", Style::default().fg(C_CYAN).add_modifier(Modifier::BOLD)),
+                    Span::styled(
+                        buffer.as_str(),
+                        Style::default()
+                            .fg(Color::White)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled("█", Style::default().fg(C_ACCENT)),
+                ]),
+                Line::from(""),
+                Line::from(Span::styled(
+                    "Enter Apply (empty or 'off' removes) · Backspace Delete · Esc Cancel",
+                    Style::default().fg(C_BORDER),
+                )),
+            ];
+            let block = Block::default()
+                .title(Span::styled(
+                    format!(" Edit {flag} "),
                     Style::default().fg(C_CYAN).add_modifier(Modifier::BOLD),
                 ))
                 .borders(Borders::ALL)
@@ -5417,6 +5647,89 @@ mod tests {
         assert!(state.editor_config.api_key.as_deref().is_some_and(|k| k.starts_with("sk-strata-")));
         handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE));
         assert!(state.editor_config.api_key.is_none());
+    }
+
+    #[test]
+    fn menu8_advanced_flags_navigate_edit_inline_and_clear() {
+        let mut state = make_state();
+        let p = state.selected_preset().unwrap().clone();
+        state.open_editor_for_existing(&p);
+
+        // Open Menu 8 (Advanced) on first top field (Extra flags / env).
+        handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('8'), KeyModifiers::NONE));
+        assert_eq!(state.editor_menu_idx, 7);
+        assert_eq!(state.editor_focus, EditorFocus::Fields);
+        assert_eq!(state.editor_field_idx, 0);
+
+        // Arrow down to last top field (`Dry run`, idx 2), then down into Known Engine Flags & Env.
+        handle_key_event(&mut state, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        handle_key_event(&mut state, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(state.editor_field_idx, 2);
+        assert_eq!(state.editor_focus, EditorFocus::Fields);
+
+        handle_key_event(&mut state, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(state.editor_focus, EditorFocus::AdvancedFlags);
+        assert_eq!(state.advanced_flag_selected, 0);
+
+        // Arrow up from row 0 returns to last top field (`Dry run`).
+        handle_key_event(&mut state, KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(state.editor_focus, EditorFocus::Fields);
+        assert_eq!(state.editor_field_idx, 2);
+
+        // Arrow back down into Known Engine Flags & Env and move to `--temperature`.
+        handle_key_event(&mut state, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(state.editor_focus, EditorFocus::AdvancedFlags);
+        let temp_idx = KNOWN_EXTRA_FLAGS
+            .iter()
+            .position(|&(name, _, _)| name == "--temperature")
+            .expect("--temperature in KNOWN_EXTRA_FLAGS");
+        for _ in 0..temp_idx {
+            handle_key_event(&mut state, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        }
+        assert_eq!(state.advanced_flag_selected, temp_idx);
+
+        // Press Enter to open inline edit modal for `--temperature`, type `0.3`, submit.
+        handle_key_event(&mut state, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(
+            &state.modal,
+            AppModal::EditExtraFlag { flag, buffer, .. }
+                if flag == "--temperature" && buffer.is_empty()
+        ));
+        for c in "0.3".chars() {
+            handle_key_event(&mut state, KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        handle_key_event(&mut state, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(state.modal, AppModal::None));
+        assert_eq!(
+            state.editor_config.extra.get("--temperature").map(String::as_str),
+            Some("0.3")
+        );
+
+        // Render and verify scrolled table shows `--temperature`, `0.3`, and key hints.
+        let backend = TestBackend::new(120, 36);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| render_app_frame(f, &state)).unwrap();
+        let text = buffer_text(&terminal);
+        assert!(text.contains("Enter Edit · Backspace Clear · a Add · x Exp · / Filter"));
+        assert!(text.contains("--temperature"));
+        assert!(text.contains("0.3"));
+
+        // Re-opening Enter pre-fills the existing value `0.3`; Esc cancels without change.
+        handle_key_event(&mut state, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(
+            &state.modal,
+            AppModal::EditExtraFlag { flag, buffer, .. }
+                if flag == "--temperature" && buffer == "0.3"
+        ));
+        handle_key_event(&mut state, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(
+            state.editor_config.extra.get("--temperature").map(String::as_str),
+            Some("0.3")
+        );
+
+        // Pressing Backspace clears `--temperature` immediately.
+        handle_key_event(&mut state, KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        assert!(!state.editor_config.extra.contains_key("--temperature"));
     }
 
     #[test]
