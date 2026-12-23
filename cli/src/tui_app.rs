@@ -38,9 +38,8 @@ use crate::tui_catalog::{
 };
 use crate::tui_monitor::{run_tui_monitor, MonitorLaunchConfig};
 use crate::tui_settings::{
-    access_label, context_label, generate_api_key, harness_connection_snippet, host_for, mask_key,
-    split_setting, NoticeLevel, PresetConfig, SettingKind, SettingSection, KNOWN_EXTRA_FLAGS,
-    MENU_TITLES,
+    access_label, context_label, generate_api_key, host_for, mask_key, split_setting, NoticeLevel,
+    PresetConfig, SettingKind, SettingSection, KNOWN_EXTRA_FLAGS, MENU_TITLES,
 };
 use crate::tui_store::{Preset, PresetStore};
 
@@ -2446,7 +2445,7 @@ fn handle_editor_key(state: &mut AppState, key: KeyEvent) -> PendingAction {
         }
     }
 
-    // Menu 9 (Access) API key hotkeys (`g` generate, `t` toggle on/off) and `a` apply harness config.
+    // Menu 9 (Access) API key hotkeys (`g` generate, `t` toggle on/off).
     if state.editor_menu_idx == 8 {
         match key.code {
             KeyCode::Char('g') | KeyCode::Char('G') => {
@@ -2473,42 +2472,6 @@ fn handle_editor_key(state: &mut AppState, key: KeyEvent) -> PendingAction {
                     state.editor_config.no_key = false;
                     state.editor_dirty = true;
                     state.set_status("API key enabled.", C_ACCENT);
-                }
-                return PendingAction::None;
-            }
-            KeyCode::Char('a') | KeyCode::Char('A') => {
-                let cfg = &state.editor_config;
-                let harness = cfg
-                    .harness
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("auto"))
-                    .unwrap_or("openai");
-                let url_root = monitor_url_for_config(cfg);
-                let model_name = cfg
-                    .served_model_name
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .or(cfg.model.as_deref())
-                    .unwrap_or("strata");
-                let api_key = if cfg.no_key {
-                    None
-                } else {
-                    cfg.api_key.as_deref()
-                };
-                match crate::connect::apply_harness_config(harness, &url_root, model_name, api_key)
-                {
-                    Ok(written_path) => {
-                        state.set_status(
-                            format!(
-                                "Applied {harness} config -> {}",
-                                written_path.display()
-                            ),
-                            C_ACCENT,
-                        );
-                    }
-                    Err(err) => {
-                        state.set_status(format!("Apply harness config failed: {err}"), C_RED);
-                    }
                 }
                 return PendingAction::None;
             }
@@ -4317,62 +4280,6 @@ fn render_known_flags_box(f: &mut Frame, area: Rect, state: &AppState) {
     f.render_stateful_widget(table, area, &mut tstate);
 }
 
-fn render_harness_snippet_box(f: &mut Frame, area: Rect, state: &AppState) {
-    let cfg = &state.editor_config;
-    let url_root = monitor_url_for_config(cfg);
-    let model_name = cfg
-        .served_model_name
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .or(cfg.model.as_deref())
-        .unwrap_or("strata");
-    let snip = harness_connection_snippet(
-        cfg.harness.as_deref(),
-        &url_root,
-        model_name,
-        cfg.api_key.as_deref(),
-        cfg.no_key,
-        cfg.context,
-    );
-
-    let mut lines = vec![Line::from(vec![
-        Span::styled("base_url: ", Style::default().fg(C_MUTED)),
-        Span::styled(snip.base_url, Style::default().fg(C_CYAN)),
-        Span::styled("   model: ", Style::default().fg(C_MUTED)),
-        Span::styled(snip.model, Style::default().fg(C_ACCENT)),
-        Span::styled("   api_key: ", Style::default().fg(C_MUTED)),
-        Span::styled(
-            snip.api_key_display,
-            Style::default().fg(if cfg.no_key { C_AMBER } else { Color::White }),
-        ),
-    ])];
-    for sline in snip.snippet.lines().take(4) {
-        lines.push(Line::from(Span::styled(
-            sline.to_string(),
-            Style::default().fg(C_BLUE),
-        )));
-    }
-
-    let block = Block::default()
-        .title(Line::from(vec![
-            Span::styled(
-                format!(" {} Connection Snippet ", snip.title),
-                Style::default().fg(C_CYAN).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!("({}) ", snip.target_file),
-                Style::default().fg(C_MUTED),
-            ),
-        ]))
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(C_CYAN));
-    f.render_widget(
-        Paragraph::new(lines).block(block).wrap(Wrap { trim: false }),
-        area,
-    );
-}
-
 fn render_preset_editor(f: &mut Frame, area: Rect, state: &AppState) {
     let pal = state.theme.palette();
     let vert = Layout::default()
@@ -4449,7 +4356,6 @@ fn render_preset_editor(f: &mut Frame, area: Rect, state: &AppState) {
     // - Menu 2 (Cards): compact live Detected GPUs box at top
     // - Menu 5 (Extras): interactive Extras Add-ons Checklist (mmproj, drafters, LoRAs + HF fetch)
     // - Menu 8 (Advanced): Known Engine Flags & Env quick reference box below fields
-    // - Menu 9 (Access): live Harness Connection Snippet Preview box at bottom
     let (summary_area, gpu_box_area, table_area, help_area, extra_bottom_area) =
         match state.editor_menu_idx {
             1 => {
@@ -4493,17 +4399,15 @@ fn render_preset_editor(f: &mut Frame, area: Rect, state: &AppState) {
                 (chunks[0], None, chunks[1], chunks[2], Some(chunks[3]))
             }
             8 => {
-                let snippet_h = 6u16.min(inner_area.height.saturating_sub(6));
                 let chunks = Layout::default()
                     .direction(Direction::Vertical)
                     .constraints([
                         Constraint::Length(1),
                         Constraint::Min(4),
-                        Constraint::Length(2),
-                        Constraint::Length(snippet_h),
+                        Constraint::Length(3),
                     ])
                     .split(inner_area);
-                (chunks[0], None, chunks[1], chunks[2], Some(chunks[3]))
+                (chunks[0], None, chunks[1], chunks[2], None)
             }
             _ => {
                 let chunks = Layout::default()
@@ -4609,22 +4513,26 @@ fn render_preset_editor(f: &mut Frame, area: Rect, state: &AppState) {
         .get(state.editor_field_idx)
         .map(|fld| fld.help)
         .unwrap_or("");
-    f.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled("Help: ", Style::default().fg(C_ACCENT).add_modifier(Modifier::BOLD)),
-            Span::styled(active_help, Style::default().fg(C_MUTED)),
-        ]))
-        .wrap(Wrap { trim: true }),
-        help_area,
-    );
+    let mut help_lines = vec![Line::from(vec![
+        Span::styled("Help: ", Style::default().fg(C_ACCENT).add_modifier(Modifier::BOLD)),
+        Span::styled(active_help, Style::default().fg(C_MUTED)),
+    ])];
+    if state.editor_menu_idx == 8 {
+        help_lines.push(Line::from(vec![
+            Span::styled("Note: ", Style::default().fg(C_CYAN).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                "Connect coding harnesses live after launch in Monitor [7] Connect.",
+                Style::default().fg(C_MUTED),
+            ),
+        ]));
+    }
+    f.render_widget(Paragraph::new(help_lines).wrap(Wrap { trim: true }), help_area);
 
     if let Some(barea) = extra_bottom_area {
         if state.editor_menu_idx == 4 {
             render_extras_checklist_box(f, barea, state);
         } else if state.editor_menu_idx == 7 {
             render_known_flags_box(f, barea, state);
-        } else if state.editor_menu_idx == 8 {
-            render_harness_snippet_box(f, barea, state);
         }
     }
 
@@ -4806,7 +4714,7 @@ fn render_footer(f: &mut Frame, area: Rect, state: &AppState) {
             4 => "1..9/Tab Menu · ↑/↓ Move · c Focus Checklist · Space/Enter Tick [✓] · f HF LoRAs · d Download · D Download Ticked · Ctrl+S Save · Esc Back",
             6 => "1..9/Tab Menu · ↑/↓ Field · Enter Edit/Toggle · ←/→ Cycle · B Bench · T Tune · t Test · Ctrl+S Save · s Launch · Esc Back",
             7 => "1..9/Tab Menu · ↑/↓ Move · Enter Edit · Backspace Clear · a Add · x Exp · / Filter · Ctrl+S Save · Esc Back",
-            8 => "1..9/Tab Menu · ↑/↓ Field · Enter Edit · a Apply Config · g New Key · t Toggle Key · Ctrl+S Save · s Launch · Esc Back",
+            8 => "1..9/Tab Menu · ↑/↓ Field · Enter Edit · g New Key · t Toggle Key · Ctrl+S Save · s Launch · Esc Back · Monitor [7] Connect",
             _ => "1..9/Tab Menu · ↑/↓ Field · Enter Edit/Toggle · ←/→ Cycle · Backspace Reset · t Test · Ctrl+S Save · s Launch · Esc Back",
         },
         AppScreen::Catalog => {
@@ -5615,7 +5523,7 @@ mod tests {
     }
 
     #[test]
-    fn menu2_cards_shows_detected_gpus_and_menu9_shows_harness_snippet() {
+    fn menu2_cards_shows_detected_gpus_and_menu9_shows_connect_note() {
         let mut state = make_state();
         let p = state.selected_preset().unwrap().clone();
         state.open_editor_for_existing(&p);
@@ -5632,15 +5540,14 @@ mod tests {
         assert!(cards_text.contains("16.0 GiB"));
         assert!(cards_text.contains("GPU[1] AMD Radeon Graphics"));
 
-        // Menu 9: Access with Claude Code snippet preview
+        // Menu 9: Access omits harness field/snippet and points to Monitor [7] Connect.
         handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('9'), KeyModifiers::NONE));
-        state.editor_config.set_value("harness", "claude-code").unwrap();
         terminal.draw(|f| render_app_frame(f, &state)).unwrap();
         let access_text = buffer_text(&terminal);
-        assert!(access_text.contains("Claude Code Connection Snippet"));
-        assert!(access_text.contains("ANTHROPIC_BASE_URL=http://127.0.0.1:8080"));
-        assert!(access_text.contains("base_url:"));
-        assert!(access_text.contains("api_key:"));
+        assert!(!access_text.contains("Connect harness"));
+        assert!(!access_text.contains("Connection Snippet"));
+        assert!(!access_text.contains("a Apply Config"));
+        assert!(access_text.contains("Connect coding harnesses live after launch in Monitor [7] Connect"));
 
         // Generate API key hotkey (`g`) and toggle off (`t`).
         handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE));
@@ -6005,10 +5912,11 @@ mod tests {
         let m7_tune = handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('T'), KeyModifiers::SHIFT));
         assert!(matches!(m7_tune, PendingAction::RunTune { .. }));
 
-        // Menu 9 (Access): footer shows `a Apply Config`.
+        // Menu 9 (Access): footer points to Monitor [7] Connect and no longer shows `a Apply Config`.
         handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('9'), KeyModifiers::NONE));
         terminal.draw(|f| render_app_frame(f, &state)).unwrap();
         let m9_text = buffer_text(&terminal);
-        assert!(m9_text.contains("a Apply Config"));
+        assert!(!m9_text.contains("a Apply Config"));
+        assert!(m9_text.contains("Monitor [7] Connect"));
     }
 }

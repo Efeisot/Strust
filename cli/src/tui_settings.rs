@@ -423,7 +423,7 @@ pub struct PresetConfig {
     pub show_plan: bool,
     pub dry_run: bool,
 
-    // --- 9. Access (Server, Network, Pairing & Harness) ---
+    // --- 9. Access (Server, Network & Pairing) ---
     pub access: String,
     pub listen: Option<String>,
     pub port: u16,
@@ -1425,7 +1425,7 @@ impl PresetConfig {
             SettingSection {
                 id: "access",
                 title: "Access",
-                summary: "Network binding, API key, QR mobile pairing, LAN discovery, and coding harness.",
+                summary: "Network binding, API key, QR mobile pairing, and LAN discovery.",
                 fields: vec![
                     SettingField {
                         id: "access",
@@ -1503,32 +1503,6 @@ impl PresetConfig {
                             min: Some(0),
                             max: Some(65535),
                             step: 1,
-                        },
-                        experimental: false,
-                        secret: false,
-                    },
-                    SettingField {
-                        id: "harness",
-                        label: "Connect harness",
-                        help: "Target coding harness for live connection snippet & `strata connect` config.",
-                        kind: SettingKind::Choice {
-                            options: vec![
-                                opt("auto", "OpenAI-compatible"),
-                                opt("claude-code", "Claude Code"),
-                                opt("codex", "Codex"),
-                                opt("opencode", "OpenCode"),
-                                opt("cline", "Cline"),
-                                opt("roo-code", "Roo Code"),
-                                opt("continue", "Continue"),
-                                opt("aider", "Aider"),
-                                opt("cursor", "Cursor"),
-                                opt("openai", "OpenAI-compatible"),
-                                opt("omp", "oh-my-pi (omp)"),
-                                opt("pi", "pi (pi.dev)"),
-                                opt("hermes", "Hermes Agent"),
-                                opt("openclaw", "OpenClaw"),
-                                opt("deepseek-harness", "DeepSeek Harness"),
-                            ],
                         },
                         experimental: false,
                         secret: false,
@@ -3400,6 +3374,10 @@ mod tests {
         );
         // Family is auto-inferred / kept on PresetConfig, not cluttered into Menu 1 UI.
         assert!(!secs[0].fields.iter().any(|f| f.id == "family"));
+        // Harness connect lives post-launch in Monitor [7] Connect; kept on PresetConfig for JSON compat.
+        assert!(!secs[8].fields.iter().any(|f| f.id == "harness"));
+        let compat: PresetConfig = serde_json::from_str(r#"{"harness":"claude-code"}"#).unwrap();
+        assert_eq!(compat.harness.as_deref(), Some("claude-code"));
         // Default context is 32K (32768) — KV cache grows lazily in 16K chunks so experts stay on GPU.
         assert_eq!(PresetConfig::default().context, Some(32768));
     }
