@@ -565,6 +565,18 @@ impl MonitorState {
         self.started_at.elapsed().as_secs_f64()
     }
 
+    /// Return the last meaningful engine log/stderr line, skipping synthetic exit notices.
+    pub fn last_meaningful_log_line(&self) -> Option<String> {
+        self.logs
+            .iter()
+            .rev()
+            .find(|line| {
+                let t = line.trim();
+                !t.is_empty() && !t.starts_with("[strust] engine process exited")
+            })
+            .cloned()
+    }
+
     fn drain_logs(&mut self) {
         let mut drained = Vec::new();
         let mut disconnected = false;
@@ -687,6 +699,13 @@ impl Drop for TerminalGuard {
 
 /// Runs the full-screen `ratatui` monitor until the user quits/detaches.
 pub fn run_tui_monitor(cfg: MonitorLaunchConfig) -> ExitCode {
+    run_tui_monitor_with_detail(cfg).0
+}
+
+/// Runs the full-screen `ratatui` monitor and returns `(exit_code, last_error_detail)`.
+/// Normal `q`/Esc quit returns `(ExitCode::SUCCESS, None)`.
+/// Early non-zero child exit returns the child's exit code plus the last meaningful stderr/log line.
+pub fn run_tui_monitor_with_detail(cfg: MonitorLaunchConfig) -> (ExitCode, Option<String>) {
     let mut state = MonitorState::from_config(cfg);
 
     // Resolve credential/URL override cleanly using `crate::client::resolve_target`
@@ -717,8 +736,9 @@ pub fn run_tui_monitor(cfg: MonitorLaunchConfig) -> ExitCode {
     let (mut guard, mut terminal) = match TerminalGuard::enter() {
         Ok(pair) => pair,
         Err(err) => {
-            eprintln!("strust monitor: failed to initialize terminal UI: {err}");
-            return ExitCode::from(1);
+            let msg = format!("failed to initialize terminal UI: {err}");
+            eprintln!("strust monitor: {msg}");
+            return (ExitCode::from(1), Some(msg));
         }
     };
 
@@ -883,10 +903,18 @@ pub fn run_tui_monitor(cfg: MonitorLaunchConfig) -> ExitCode {
     guard.restore();
     if let MonitorPhase::Exited(Some(code)) = state.phase {
         if code != 0 {
-            return ExitCode::from(code.clamp(1, 255) as u8);
+            let detail = state
+                .last_meaningful_log_line()
+                .or_else(|| state.last_error.clone());
+            return (ExitCode::from(code.clamp(1, 255) as u8), detail);
         }
     }
-    exit_code
+    let detail = if exit_code != ExitCode::SUCCESS {
+        state.last_error.clone()
+    } else {
+        None
+    };
+    (exit_code, detail)
 }
 
 /// Pure keyboard input handler (separated for unit testing).
@@ -1469,7 +1497,7 @@ fn render_exited_screen(f: &mut Frame, area: Rect, state: &MonitorState, code: O
         Some(c) => format!("exit code {c}"),
         None => "terminated by signal".to_string(),
     };
-    let banner = Paragraph::new(vec![
+    let mut banner_lines = vec![
         Line::from(vec![
             Span::styled(
                 "Engine Process Exited ",
@@ -1477,11 +1505,18 @@ fn render_exited_screen(f: &mut Frame, area: Rect, state: &MonitorState, code: O
             ),
             Span::styled(format!("({code_label})"), Style::default().fg(C_AMBER)),
         ]),
-        Line::from(Span::styled(
-            "Inspect the logs below for diagnostics. Press q/Esc to exit or 4 for QR info.",
-            Style::default().fg(C_MUTED),
-        )),
-    ])
+    ];
+    if let Some(last) = state.last_meaningful_log_line() {
+        banner_lines.push(Line::from(Span::styled(
+            format!("Last output: {last}"),
+            Style::default().fg(C_AMBER),
+        )));
+    }
+    banner_lines.push(Line::from(Span::styled(
+        "Inspect the logs below for diagnostics. Press q/Esc to exit or 7 for QR info.",
+        Style::default().fg(C_MUTED),
+    )));
+    let banner = Paragraph::new(banner_lines)
     .block(
         Block::default()
             .title(Span::styled(
@@ -5019,5 +5054,16 @@ mod tests {
         terminal.draw(|f| render_monitor_frame(f, &state)).unwrap();
         let text = buffer_text(&terminal);
         assert!(text.contains("Too small"));
+    }
+
+    #[test]
+    fn last_meaningful_log_line_skips_synthetic_exit_notice() {
+        let mut state = make_state(false);
+        state.push_log_line("error: address already in use");
+        state.push_log_line("[strust] engine process exited with code 1");
+        assert_eq!(
+            state.last_meaningful_log_line().as_deref(),
+            Some("error: address already in use")
+        );
     }
 }

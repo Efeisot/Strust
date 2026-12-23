@@ -64,6 +64,47 @@ pub struct TuneCandidate {
     pub skip_reason: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TuneMode {
+    #[default]
+    Quick,
+    Thorough,
+}
+
+impl TuneMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TuneMode::Quick => "quick",
+            TuneMode::Thorough => "thorough",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "quick" => Ok(TuneMode::Quick),
+            "thorough" => Ok(TuneMode::Thorough),
+            other => Err(format!(
+                "invalid --mode '{other}' (expected quick or thorough)"
+            )),
+        }
+    }
+
+    pub fn default_prompt_tokens(self) -> u32 {
+        match self {
+            TuneMode::Quick => 256,
+            TuneMode::Thorough => 512,
+        }
+    }
+
+    pub fn default_gen(self) -> u32 {
+        match self {
+            TuneMode::Quick => 64,
+            TuneMode::Thorough => 128,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TunePlan {
     pub schema_version: u32,
@@ -72,10 +113,14 @@ pub struct TunePlan {
     pub preset: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub draft: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
     pub prompt_tokens: u32,
     pub gen: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ctx: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vram_reserve_mib: Option<u32>,
     pub candidates: Vec<TuneCandidate>,
 }
 
@@ -105,10 +150,14 @@ pub struct TuneJob {
     pub draft: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub engine: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
     pub prompt_tokens: u32,
     pub gen: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ctx: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vram_reserve_mib: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gpu_name: Option<String>,
     pub trials: Vec<TuneTrial>,
@@ -192,13 +241,25 @@ pub fn build_candidates(has_draft: bool) -> Vec<TuneCandidate> {
     ]
 }
 
-pub fn build_candidate_args(
+pub fn build_candidates_for_mode(has_draft: bool, mode: TuneMode) -> Vec<TuneCandidate> {
+    let all = build_candidates(has_draft);
+    match mode {
+        TuneMode::Thorough => all,
+        TuneMode::Quick => all
+            .into_iter()
+            .filter(|c| matches!(c.id.as_str(), "baseline-100" | "dspark-w7-c05-100" | "dspark-w7-c05-85"))
+            .collect(),
+    }
+}
+
+pub fn build_candidate_args_with_reserve(
     model: &Path,
     draft: Option<&Path>,
     candidate: &TuneCandidate,
     prompt_tokens: u32,
     gen: u32,
     ctx: Option<u32>,
+    vram_reserve_mib: Option<u32>,
 ) -> Vec<OsString> {
     let mut out = vec![
         OsString::from("--model"),
@@ -215,6 +276,10 @@ pub fn build_candidate_args(
         out.push(OsString::from("--ctx"));
         out.push(OsString::from(c.to_string()));
     }
+    if let Some(reserve) = vram_reserve_mib {
+        out.push(OsString::from("--vram-reserve-mib"));
+        out.push(OsString::from(reserve.to_string()));
+    }
     if candidate.use_draft {
         if let Some(d) = draft {
             out.push(OsString::from("--draft"));
@@ -230,6 +295,17 @@ pub fn build_candidate_args(
         }
     }
     out
+}
+
+pub fn build_candidate_args(
+    model: &Path,
+    draft: Option<&Path>,
+    candidate: &TuneCandidate,
+    prompt_tokens: u32,
+    gen: u32,
+    ctx: Option<u32>,
+) -> Vec<OsString> {
+    build_candidate_args_with_reserve(model, draft, candidate, prompt_tokens, gen, ctx, None)
 }
 
 fn format_cmd_arg(s: &str) -> String {
@@ -489,12 +565,18 @@ fn format_plan_human(plan: &TunePlan) -> String {
         Some(d) => lines.push(format!("  Drafter: {d}")),
         None => lines.push("  Drafter: (none found — only baseline will run)".to_string()),
     }
+    if let Some(ref mode) = plan.mode {
+        lines.push(format!("  Mode:    {mode}"));
+    }
     lines.push(format!(
-        "  Workload: prompt-tokens={}, gen={}{}",
+        "  Workload: prompt-tokens={}, gen={}{}{}",
         plan.prompt_tokens,
         plan.gen,
         plan.ctx
             .map(|c| format!(", ctx={c}"))
+            .unwrap_or_default(),
+        plan.vram_reserve_mib
+            .map(|r| format!(", vram-reserve-mib={r}"))
             .unwrap_or_default()
     ));
     lines.push(String::new());
@@ -645,11 +727,25 @@ struct TuneCommonOpts {
     draft: Option<PathBuf>,
     preset: Option<String>,
     engine: Option<PathBuf>,
-    prompt_tokens: u32,
-    gen: u32,
+    mode: TuneMode,
+    prompt_tokens: Option<u32>,
+    gen: Option<u32>,
     ctx: Option<u32>,
+    vram_reserve_mib: Option<u32>,
+    apply: bool,
     dry_run: bool,
     json: bool,
+}
+
+impl TuneCommonOpts {
+    fn effective_prompt_tokens(&self) -> u32 {
+        self.prompt_tokens
+            .unwrap_or_else(|| self.mode.default_prompt_tokens())
+    }
+
+    fn effective_gen(&self) -> u32 {
+        self.gen.unwrap_or_else(|| self.mode.default_gen())
+    }
 }
 
 impl Default for TuneCommonOpts {
@@ -659,9 +755,12 @@ impl Default for TuneCommonOpts {
             draft: None,
             preset: None,
             engine: None,
-            prompt_tokens: 512,
-            gen: 128,
+            mode: TuneMode::Quick,
+            prompt_tokens: None,
+            gen: None,
             ctx: None,
+            vram_reserve_mib: None,
+            apply: false,
             dry_run: false,
             json: false,
         }
@@ -693,8 +792,8 @@ fn print_help() {
     println!(
         "strust tune — bounded benchmark sweep for MiniCPM5/DSpark settings\n\n\
          USAGE:\n\
-           strust tune plan [--model PATH] [--preset NAME] [--draft PATH] [--json]\n\
-           strust tune run [--model PATH] [--preset NAME] [--draft PATH] [--dry-run] [--json]\n\
+           strust tune plan [--model PATH] [--preset NAME] [--draft PATH] [--mode quick|thorough] [--vram-reserve-mib MIB] [--json]\n\
+           strust tune run [--model PATH] [--preset NAME] [--draft PATH] [--mode quick|thorough] [--apply] [--vram-reserve-mib MIB] [--dry-run] [--json]\n\
            strust tune apply [<job_id>] [--preset NAME] [--json]\n\
            strust tune rollback [--json]\n\
            strust tune status [<job_id>] [--json]\n\
@@ -704,8 +803,11 @@ fn print_help() {
            --draft PATH              DSpark/draft GGUF path (default: first local drafter)\n\
            --preset NAME             Target launch preset name in presets.json\n\
            --engine PATH             Explicit path to strata-minicpm5 binary\n\
-           --prompt-tokens N         Synthetic prompt tokens per trial (default: 512)\n\
-           --gen N                   Generated tokens per trial (default: 128)\n\
+           --mode quick|thorough     Sweep mode (default: quick; quick=3 candidates 256/64, thorough=4 candidates 512/128)\n\
+           --apply                   Automatically apply the winning candidate to --preset\n\
+           --vram-reserve-mib MIB    Reserve VRAM (MiB) for the desktop compositor\n\
+           --prompt-tokens N         Synthetic prompt tokens per trial (overrides mode default)\n\
+           --gen N                   Generated tokens per trial (overrides mode default)\n\
            --ctx N                   Context window size\n\
            --dry-run                 Print trial commands without executing them\n\
            --json                    Emit machine-readable JSON output\n\
@@ -759,11 +861,24 @@ fn parse_common_opts(words: &[&str]) -> Result<Option<TuneCommonOpts>, String> {
             "--engine" => {
                 opts.engine = Some(PathBuf::from(next(&mut i, arg)?));
             }
+            "--mode" => {
+                opts.mode = TuneMode::parse(next(&mut i, arg)?)?;
+            }
+            "--apply" => {
+                opts.apply = true;
+            }
+            "--vram-reserve-mib" => {
+                let raw = next(&mut i, arg)?;
+                opts.vram_reserve_mib = Some(
+                    raw.parse::<u32>()
+                        .map_err(|_| format!("invalid --vram-reserve-mib value '{raw}' (expected non-negative integer)"))?,
+                );
+            }
             "--prompt-tokens" => {
-                opts.prompt_tokens = parse_pos_u32(next(&mut i, arg)?, "--prompt-tokens")?;
+                opts.prompt_tokens = Some(parse_pos_u32(next(&mut i, arg)?, "--prompt-tokens")?);
             }
             "--gen" => {
-                opts.gen = parse_pos_u32(next(&mut i, arg)?, "--gen")?;
+                opts.gen = Some(parse_pos_u32(next(&mut i, arg)?, "--gen")?);
             }
             "--ctx" => {
                 opts.ctx = Some(parse_pos_u32(next(&mut i, arg)?, "--ctx")?);
@@ -950,23 +1065,37 @@ fn parse_args(args: &[OsString]) -> Result<Option<TuneCmd>, String> {
 // Target resolution & entrypoint
 // ---------------------------------------------------------------------------
 
-fn resolve_target_paths(opts: &TuneCommonOpts) -> Result<(PathBuf, Option<PathBuf>), String> {
+fn resolve_target_paths(
+    opts: &TuneCommonOpts,
+) -> Result<(PathBuf, Option<PathBuf>, Option<u32>), String> {
     let local = if opts.model.is_none() || opts.draft.is_none() {
         Some(tui_catalog::scan_local_assets())
     } else {
         None
     };
 
-    let preset_model = if opts.model.is_none() {
-        opts.preset.as_deref().and_then(|name| {
-            PresetStore::load()
-                .ok()
-                .and_then(|s| s.get(name).and_then(|p| p.config.model_path.clone()))
-                .map(PathBuf::from)
-        })
-    } else {
-        None
-    };
+    let preset_cfg = opts.preset.as_deref().and_then(|name| {
+        PresetStore::load()
+            .ok()
+            .and_then(|s| s.get(name).map(|p| p.config.clone()))
+    });
+
+    let preset_model = preset_cfg
+        .as_ref()
+        .and_then(|c| c.model_path.clone())
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+
+    let preset_draft = preset_cfg
+        .as_ref()
+        .and_then(|c| c.draft_model.clone())
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+
+    let preset_reserve = preset_cfg
+        .as_ref()
+        .and_then(|c| c.vram_reserve_mib)
+        .and_then(|v| u32::try_from(v).ok());
 
     let model = opts
         .model
@@ -982,25 +1111,34 @@ fn resolve_target_paths(opts: &TuneCommonOpts) -> Result<(PathBuf, Option<PathBu
                 .to_string()
         })?;
 
-    let draft = opts.draft.clone().or_else(|| {
+    let draft = opts.draft.clone().or(preset_draft).or_else(|| {
         local
             .as_ref()
             .and_then(|a| a.drafters.first().map(|d| d.path.clone()))
     });
 
-    Ok((model, draft))
+    let vram_reserve_mib = opts.vram_reserve_mib.or(preset_reserve);
+
+    Ok((model, draft, vram_reserve_mib))
 }
 
-fn build_plan(opts: &TuneCommonOpts, model: &Path, draft: Option<&Path>) -> TunePlan {
+fn build_plan(
+    opts: &TuneCommonOpts,
+    model: &Path,
+    draft: Option<&Path>,
+    vram_reserve_mib: Option<u32>,
+) -> TunePlan {
     TunePlan {
         schema_version: 1,
         model: model.display().to_string(),
         preset: opts.preset.clone(),
         draft: draft.map(|p| p.display().to_string()),
-        prompt_tokens: opts.prompt_tokens,
-        gen: opts.gen,
+        mode: Some(opts.mode.as_str().to_string()),
+        prompt_tokens: opts.effective_prompt_tokens(),
+        gen: opts.effective_gen(),
         ctx: opts.ctx,
-        candidates: build_candidates(draft.is_some()),
+        vram_reserve_mib,
+        candidates: build_candidates_for_mode(draft.is_some(), opts.mode),
     }
 }
 
@@ -1018,14 +1156,14 @@ pub fn run(args: &[OsString]) -> Option<ExitCode> {
 
     match cmd {
         TuneCmd::Plan(opts) => {
-            let (model, draft) = match resolve_target_paths(&opts) {
-                Ok(pair) => pair,
+            let (model, draft, vram_reserve_mib) = match resolve_target_paths(&opts) {
+                Ok(triple) => triple,
                 Err(msg) => {
                     eprintln!("strust tune plan: {msg}");
                     return Some(ExitCode::from(5));
                 }
             };
-            let plan = build_plan(&opts, &model, draft.as_deref());
+            let plan = build_plan(&opts, &model, draft.as_deref(), vram_reserve_mib);
             if opts.json {
                 let payload = json!({
                     "schema_version": 1,
@@ -1217,15 +1355,17 @@ pub fn run(args: &[OsString]) -> Option<ExitCode> {
 }
 
 fn run_sweep(opts: &TuneCommonOpts, jobs_dir: &Path) -> Option<ExitCode> {
-    let (model, draft) = match resolve_target_paths(opts) {
-        Ok(pair) => pair,
+    let (model, draft, vram_reserve_mib) = match resolve_target_paths(opts) {
+        Ok(triple) => triple,
         Err(msg) => {
             eprintln!("strust tune run: {msg}");
             return Some(ExitCode::from(5));
         }
     };
     let engine_path = serve::resolve_engine(opts.engine.as_deref());
-    let plan = build_plan(opts, &model, draft.as_deref());
+    let plan = build_plan(opts, &model, draft.as_deref(), vram_reserve_mib);
+    let prompt_tokens = opts.effective_prompt_tokens();
+    let gen = opts.effective_gen();
 
     if opts.dry_run {
         let exe_str = engine_path
@@ -1236,13 +1376,14 @@ fn run_sweep(opts: &TuneCommonOpts, jobs_dir: &Path) -> Option<ExitCode> {
             .candidates
             .iter()
             .map(|c| {
-                let cargs = build_candidate_args(
+                let cargs = build_candidate_args_with_reserve(
                     &model,
                     draft.as_deref(),
                     c,
-                    opts.prompt_tokens,
-                    opts.gen,
+                    prompt_tokens,
+                    gen,
                     opts.ctx,
+                    vram_reserve_mib,
                 );
                 json!({
                     "id": c.id,
@@ -1258,12 +1399,19 @@ fn run_sweep(opts: &TuneCommonOpts, jobs_dir: &Path) -> Option<ExitCode> {
                 "schema_version": 1,
                 "ok": true,
                 "dry_run": true,
+                "apply": opts.apply,
                 "plan": plan,
                 "commands": planned_cmds,
             });
             println!("{}", serde_json::to_string_pretty(&payload).unwrap_or_default());
         } else {
-            println!("Tune dry-run (no engine launched, no job saved):");
+            println!(
+                "Tune dry-run [mode={}, prompt-tokens={}, gen={}]{} (no engine launched, no job saved):",
+                opts.mode.as_str(),
+                prompt_tokens,
+                gen,
+                if opts.apply { " [--apply enabled]" } else { "" }
+            );
             for item in &planned_cmds {
                 let id = item["id"].as_str().unwrap_or("");
                 if item["available"].as_bool().unwrap_or(false) {
@@ -1300,14 +1448,27 @@ fn run_sweep(opts: &TuneCommonOpts, jobs_dir: &Path) -> Option<ExitCode> {
     let exe_str = exe.display().to_string();
     let mut trials = Vec::with_capacity(plan.candidates.len());
 
+    if !opts.json {
+        eprintln!(
+            "[tune] mode={} prompt-tokens={} gen={}{}",
+            opts.mode.as_str(),
+            prompt_tokens,
+            gen,
+            vram_reserve_mib
+                .map(|r| format!(" vram-reserve-mib={r}"))
+                .unwrap_or_default()
+        );
+    }
+
     for cand in &plan.candidates {
-        let cargs = build_candidate_args(
+        let cargs = build_candidate_args_with_reserve(
             &model,
             draft.as_deref(),
             cand,
-            opts.prompt_tokens,
-            opts.gen,
+            prompt_tokens,
+            gen,
             opts.ctx,
+            vram_reserve_mib,
         );
         let cmd_line = format_cmd_line(&exe_str, &cargs);
         if !cand.available {
@@ -1331,6 +1492,12 @@ fn run_sweep(opts: &TuneCommonOpts, jobs_dir: &Path) -> Option<ExitCode> {
                 let combined = format!("{stdout}\n{stderr}");
                 match parse_bench_output(&combined) {
                     Some(m) => {
+                        if !opts.json {
+                            eprintln!(
+                                "[tune]   -> ok: prefill {:.1} t/s, decode {:.1} t/s",
+                                m.pp_tok_s, m.tg_tok_s
+                            );
+                        }
                         trials.push(TuneTrial {
                             candidate: cand.clone(),
                             status: "ok".to_string(),
@@ -1341,12 +1508,21 @@ fn run_sweep(opts: &TuneCommonOpts, jobs_dir: &Path) -> Option<ExitCode> {
                         });
                     }
                     None => {
+                        let tail = combined
+                            .lines()
+                            .rev()
+                            .find(|l| !l.trim().is_empty())
+                            .map(|l| format!("could not parse pp/tg tok/s (last output: {})", l.trim()))
+                            .unwrap_or_else(|| "could not parse pp/tg tok/s from engine output".to_string());
+                        if !opts.json {
+                            eprintln!("[tune]   -> failed {}: {tail}", cand.label);
+                        }
                         trials.push(TuneTrial {
                             candidate: cand.clone(),
                             status: "failed".to_string(),
                             command: cmd_line,
                             metrics: None,
-                            error: Some("could not parse pp/tg tok/s from engine output".to_string()),
+                            error: Some(tail),
                             vs_baseline_tg_pct: None,
                         });
                     }
@@ -1354,12 +1530,21 @@ fn run_sweep(opts: &TuneCommonOpts, jobs_dir: &Path) -> Option<ExitCode> {
             }
             Ok(output) => {
                 let stderr = String::from_utf8_lossy(&output.stderr);
+                let stdout = String::from_utf8_lossy(&output.stdout);
                 let tail = stderr
                     .lines()
-                    .last()
-                    .unwrap_or("non-zero exit")
-                    .trim()
-                    .to_string();
+                    .rev()
+                    .find(|l| !l.trim().is_empty())
+                    .or_else(|| stdout.lines().rev().find(|l| !l.trim().is_empty()))
+                    .map(|l| l.trim().to_string())
+                    .unwrap_or_else(|| format!("exit code {:?}", output.status.code()));
+                if !opts.json {
+                    eprintln!(
+                        "[tune]   -> failed {} (exit {:?}): {tail}",
+                        cand.label,
+                        output.status.code()
+                    );
+                }
                 trials.push(TuneTrial {
                     candidate: cand.clone(),
                     status: "failed".to_string(),
@@ -1370,12 +1555,16 @@ fn run_sweep(opts: &TuneCommonOpts, jobs_dir: &Path) -> Option<ExitCode> {
                 });
             }
             Err(err) => {
+                let msg = format!("failed to spawn engine '{}': {err}", exe.display());
+                if !opts.json {
+                    eprintln!("[tune]   -> failed {}: {msg}", cand.label);
+                }
                 trials.push(TuneTrial {
                     candidate: cand.clone(),
                     status: "failed".to_string(),
                     command: cmd_line,
                     metrics: None,
-                    error: Some(err.to_string()),
+                    error: Some(msg),
                     vs_baseline_tg_pct: None,
                 });
             }
@@ -1411,9 +1600,11 @@ fn run_sweep(opts: &TuneCommonOpts, jobs_dir: &Path) -> Option<ExitCode> {
         preset: opts.preset.clone(),
         draft: draft.map(|p| p.display().to_string()),
         engine: Some(exe_str),
-        prompt_tokens: opts.prompt_tokens,
-        gen: opts.gen,
+        mode: Some(opts.mode.as_str().to_string()),
+        prompt_tokens,
+        gen,
         ctx: opts.ctx,
+        vram_reserve_mib,
         gpu_name: Some(hw.gpu_name),
         trials,
         winner_id,
@@ -1430,11 +1621,35 @@ fn run_sweep(opts: &TuneCommonOpts, jobs_dir: &Path) -> Option<ExitCode> {
         }
     };
 
+    let mut applied_info: Option<(Preset, PathBuf)> = None;
+    let mut apply_error: Option<String> = None;
+    if opts.apply && job.winner_id.is_some() {
+        match PresetStore::load() {
+            Ok(mut store) => {
+                match apply_job_to_store(&job, opts.preset.as_deref(), &mut store, jobs_dir) {
+                    Ok(pair) => applied_info = Some(pair),
+                    Err(msg) => apply_error = Some(msg.to_string()),
+                }
+            }
+            Err(msg) => apply_error = Some(msg.to_string()),
+        }
+    }
+
     if opts.json {
+        let applied_json = applied_info.as_ref().map(|(saved, backup_path)| {
+            json!({
+                "preset_name": saved.name,
+                "tuned_preset": saved.tuned_preset,
+                "tuned_at": saved.tuned_at,
+                "backup_path": backup_path.display().to_string(),
+            })
+        });
         let payload = json!({
             "schema_version": 1,
-            "ok": job.winner_id.is_some(),
+            "ok": job.winner_id.is_some() && apply_error.is_none(),
             "saved_path": saved_path.as_ref().map(|p| p.display().to_string()),
+            "applied": applied_json,
+            "apply_error": apply_error,
             "job": job,
         });
         println!("{}", serde_json::to_string_pretty(&payload).unwrap_or_default());
@@ -1443,9 +1658,20 @@ fn run_sweep(opts: &TuneCommonOpts, jobs_dir: &Path) -> Option<ExitCode> {
         if let Some(p) = saved_path {
             println!("Saved job evidence: {}", p.display());
         }
+        if let Some((saved, backup_path)) = applied_info {
+            println!(
+                "Applied tune winner '{}' to preset '{}' (backup: {}).",
+                saved.tuned_preset.as_deref().unwrap_or("unknown"),
+                saved.name,
+                backup_path.display()
+            );
+        }
+        if let Some(ref err) = apply_error {
+            eprintln!("strust tune run: failed to apply winner: {err}");
+        }
     }
 
-    if job.winner_id.is_some() {
+    if job.winner_id.is_some() && apply_error.is_none() {
         Some(ExitCode::SUCCESS)
     } else {
         Some(ExitCode::from(5))
@@ -1507,7 +1733,44 @@ mod tests {
         let run_cmd = parse_args(&os(&["run", "--dry-run", "--prompt-tokens", "256", "--gen", "64"]))
             .unwrap()
             .unwrap();
-        assert!(matches!(run_cmd, TuneCmd::Run(o) if o.dry_run && o.prompt_tokens == 256 && o.gen == 64));
+        assert!(matches!(
+            run_cmd,
+            TuneCmd::Run(o)
+                if o.dry_run
+                    && o.mode == TuneMode::Quick
+                    && o.effective_prompt_tokens() == 256
+                    && o.effective_gen() == 64
+        ));
+
+        let thorough_cmd = parse_args(&os(&[
+            "run",
+            "--mode",
+            "thorough",
+            "--apply",
+            "--vram-reserve-mib",
+            "4000",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert!(matches!(
+            thorough_cmd,
+            TuneCmd::Run(o)
+                if o.mode == TuneMode::Thorough
+                    && o.apply
+                    && o.vram_reserve_mib == Some(4000)
+                    && o.effective_prompt_tokens() == 512
+                    && o.effective_gen() == 128
+        ));
+
+        let plan_mode = parse_args(&os(&["plan", "--mode", "quick", "--vram-reserve-mib", "2048"]))
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            plan_mode,
+            TuneCmd::Plan(o) if o.mode == TuneMode::Quick && o.vram_reserve_mib == Some(2048)
+        ));
+
+        assert!(parse_args(&os(&["run", "--mode", "bogus"])).is_err());
 
         let apply = parse_args(&os(&["apply", "tune-123", "--preset", "fast"]))
             .unwrap()
@@ -1618,9 +1881,11 @@ mod tests {
             preset: Some("work".to_string()),
             draft: Some("/models/MiniCPM5-DSpark.gguf".to_string()),
             engine: Some("strata-minicpm5".to_string()),
+            mode: Some("thorough".to_string()),
             prompt_tokens: 512,
             gen: 128,
             ctx: None,
+            vram_reserve_mib: None,
             gpu_name: Some("Test GPU".to_string()),
             trials: trials.clone(),
             winner_id: Some(trials[win_idx].candidate.id.clone()),
@@ -1701,5 +1966,40 @@ mod tests {
         );
         assert!(!base_args.contains(&OsString::from("--draft")));
         assert!(base_args.windows(2).any(|w| w == ["--gpu-usage-limit", "100"]));
+
+        let reserve_args = build_candidate_args_with_reserve(
+            Path::new("/m.gguf"),
+            Some(Path::new("/d.gguf")),
+            &cands[1],
+            256,
+            64,
+            None,
+            Some(4000),
+        );
+        assert!(reserve_args.windows(2).any(|w| w == ["--prompt-tokens", "256"]));
+        assert!(reserve_args.windows(2).any(|w| w == ["--gen", "64"]));
+        assert!(reserve_args.windows(2).any(|w| w == ["--vram-reserve-mib", "4000"]));
+    }
+
+    #[test]
+    fn quick_and_thorough_modes_select_expected_candidates_and_workloads() {
+        let quick = build_candidates_for_mode(true, TuneMode::Quick);
+        assert_eq!(quick.len(), 3);
+        assert_eq!(quick[0].id, "baseline-100");
+        assert_eq!(quick[1].id, "dspark-w7-c05-100");
+        assert_eq!(quick[2].id, "dspark-w7-c05-85");
+
+        let quick_no_draft = build_candidates_for_mode(false, TuneMode::Quick);
+        assert_eq!(quick_no_draft.len(), 3);
+        assert!(quick_no_draft[0].available);
+        assert!(quick_no_draft[1..].iter().all(|c| !c.available));
+
+        let thorough = build_candidates_for_mode(true, TuneMode::Thorough);
+        assert_eq!(thorough.len(), 4);
+
+        assert_eq!(TuneMode::Quick.default_prompt_tokens(), 256);
+        assert_eq!(TuneMode::Quick.default_gen(), 64);
+        assert_eq!(TuneMode::Thorough.default_prompt_tokens(), 512);
+        assert_eq!(TuneMode::Thorough.default_gen(), 128);
     }
 }

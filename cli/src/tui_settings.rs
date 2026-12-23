@@ -2437,9 +2437,9 @@ impl PresetConfig {
         out
     }
 
-    /// Copyable `strata launch ...` command mirroring Python `settings.py:flags_text`.
+    /// Copyable `strust launch ...` command mirroring Python `settings.py:flags_text`.
     pub fn flags_text(&self, preset_name: Option<&str>) -> String {
-        let mut parts = vec!["strata launch".to_string()];
+        let mut parts = vec!["strust launch".to_string()];
         if let Some(name) = preset_name {
             parts.push(format!("--preset \"{name}\""));
         } else {
@@ -3495,6 +3495,11 @@ mod tests {
         cfg.set_value("harness", "claude-code").unwrap();
 
         let txt = cfg.flags_text(None);
+        assert!(txt.starts_with("strust launch"));
+        assert_eq!(
+            cfg.flags_text(Some("Preset 23")),
+            "strust launch --preset \"Preset 23\""
+        );
         assert!(txt.contains("--kv-resident 4096"));
         assert!(txt.contains("--conversation-cache-min-tokens 2048"));
         assert!(txt.contains("--conversation-cache-slots 8"));

@@ -10,6 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use crate::tui_store::{Preset, PresetStore};
 use crate::{serve, tui_app};
 
 #[derive(Debug, Clone)]
@@ -21,6 +22,9 @@ pub struct LocalItem {
 
 #[derive(Debug, Clone)]
 pub struct LaunchConfig {
+    pub preset: Option<String>,
+    pub tune: Option<String>,
+    pub tune_allow_small: bool,
     pub model: Option<PathBuf>,
     pub draft: Option<PathBuf>,
     pub no_draft: bool,
@@ -39,6 +43,9 @@ pub struct LaunchConfig {
 impl Default for LaunchConfig {
     fn default() -> Self {
         Self {
+            preset: None,
+            tune: None,
+            tune_allow_small: false,
             model: None,
             draft: None,
             no_draft: false,
@@ -61,8 +68,12 @@ fn print_help() {
         "strust launch — native Rust interactive TUI & quick launcher\n\n\
          USAGE:\n\
            strust launch [MODEL_PATH] [OPTIONS]\n\
+           strust launch --preset NAME [--tune skip|quick|thorough] [--tune-allow-small] [--dry-run]\n\
            strust                        (opens the interactive TUI when attached to a terminal)\n\n\
          OPTIONS:\n\
+           --preset NAME                 Load and launch a saved preset from presets.json\n\
+           --tune skip|quick|thorough    Override preset auto-tune mode before launching\n\
+           --tune-allow-small            Allow auto-tuning on smaller models\n\
            --model, -m PATH              Model GGUF path (skips TUI and launches immediately)\n\
            --quick, --auto               Auto-select the first local model + DSpark drafter and launch\n\
            --draft PATH                  DSpark drafter GGUF path\n\
@@ -89,6 +100,35 @@ fn parse(args: &[OsString]) -> Result<Option<LaunchConfig>, String> {
             "-h" | "--help" => {
                 print_help();
                 return Ok(None);
+            }
+            "--preset" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("--preset requires a name")?
+                    .to_string_lossy()
+                    .to_string();
+                if v.trim().is_empty() {
+                    return Err("--preset name cannot be empty".to_string());
+                }
+                cfg.preset = Some(v);
+            }
+            "--tune" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or("--tune requires skip, quick, or thorough")?
+                    .to_string_lossy()
+                    .to_ascii_lowercase();
+                if !matches!(v.as_str(), "skip" | "quick" | "thorough") {
+                    return Err(format!(
+                        "invalid --tune '{v}' (expected skip, quick, or thorough)"
+                    ));
+                }
+                cfg.tune = Some(v);
+            }
+            "--tune-allow-small" => {
+                cfg.tune_allow_small = true;
             }
             "--model" | "-m" | "--model-path" => {
                 i += 1;
@@ -304,6 +344,29 @@ pub fn build_serve_args(cfg: &LaunchConfig) -> Result<Vec<OsString>, String> {
     Ok(out)
 }
 
+fn format_shell_cmd(program: &str, args: &[OsString]) -> String {
+    let mut parts = Vec::with_capacity(args.len() + 1);
+    parts.push(program.to_string());
+    for a in args {
+        let s = a.to_string_lossy();
+        if s.is_empty() || s.chars().any(|c| c.is_whitespace() || c == '\'' || c == '"') {
+            parts.push(format!("'{}'", s.replace('\'', "'\\''")));
+        } else {
+            parts.push(s.to_string());
+        }
+    }
+    parts.join(" ")
+}
+
+fn apply_launch_overrides(preset: &mut Preset, cfg: &LaunchConfig) {
+    if let Some(ref mode) = cfg.tune {
+        preset.config.tune = mode.clone();
+    }
+    if cfg.tune_allow_small {
+        preset.config.tune_allow_small = true;
+    }
+}
+
 pub fn run(args: &[OsString]) -> Option<ExitCode> {
     let mut cfg = match parse(args) {
         Ok(Some(c)) => c,
@@ -313,6 +376,27 @@ pub fn run(args: &[OsString]) -> Option<ExitCode> {
             return Some(ExitCode::from(2));
         }
     };
+
+    if let Some(ref preset_name) = cfg.preset {
+        let store = match PresetStore::load() {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!("strust launch: failed to load presets: {err}");
+                return Some(ExitCode::from(1));
+            }
+        };
+        let Some(mut preset) = store.get(preset_name).cloned() else {
+            eprintln!("strust launch: preset '{preset_name}' not found");
+            return Some(ExitCode::from(1));
+        };
+        apply_launch_overrides(&mut preset, &cfg);
+        if cfg.dry_run {
+            let serve_args = preset.config.build_serve_args();
+            println!("{}", format_shell_cmd("strust serve", &serve_args));
+            return Some(ExitCode::SUCCESS);
+        }
+        return Some(tui_app::launch_preset_with_monitor(&preset));
+    }
 
     if cfg.quick || cfg.model.is_some() {
         if cfg.model.is_none() || (!cfg.no_draft && cfg.draft.is_none()) {
@@ -379,5 +463,41 @@ mod tests {
         assert!(joined.contains(&"auto".to_string()));
         assert!(joined.contains(&"--qr".to_string()));
         assert!(joined.contains(&"--dry-run".to_string()));
+    }
+
+    #[test]
+    fn parses_preset_and_tune_flags() {
+        let args: Vec<OsString> = [
+            "--preset",
+            "Preset 23",
+            "--tune",
+            "thorough",
+            "--tune-allow-small",
+            "--dry-run",
+        ]
+        .iter()
+        .map(OsString::from)
+        .collect();
+        let cfg = parse(&args).unwrap().unwrap();
+        assert_eq!(cfg.preset.as_deref(), Some("Preset 23"));
+        assert_eq!(cfg.tune.as_deref(), Some("thorough"));
+        assert!(cfg.tune_allow_small);
+        assert!(cfg.dry_run);
+
+        let bad_tune: Vec<OsString> = ["--preset", "P", "--tune", "turbo"]
+            .iter()
+            .map(OsString::from)
+            .collect();
+        assert!(parse(&bad_tune).is_err());
+
+        let mut preset = Preset::new("Preset 23", crate::tui_settings::PresetConfig::default());
+        assert_eq!(preset.config.tune, "skip");
+        assert!(!preset.config.tune_allow_small);
+        apply_launch_overrides(&mut preset, &cfg);
+        assert_eq!(preset.config.tune, "thorough");
+        assert!(preset.config.tune_allow_small);
+
+        let cmd = format_shell_cmd("strust serve", &preset.config.build_serve_args());
+        assert!(cmd.starts_with("strust serve "));
     }
 }

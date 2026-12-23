@@ -36,7 +36,7 @@ use crate::tui_catalog::{
     curated_entries_with_local, detect_hardware_summary, fit_on, format_size, scan_local_assets,
     verdict_for, CuratedEntry, FitVerdict, GpuCard, HardwareSummary, LocalAssets,
 };
-use crate::tui_monitor::{run_tui_monitor, MonitorLaunchConfig};
+use crate::tui_monitor::{run_tui_monitor, run_tui_monitor_with_detail, MonitorLaunchConfig};
 use crate::tui_settings::{
     access_label, context_label, generate_api_key, host_for, mask_key, split_setting, NoticeLevel,
     PresetConfig, SettingKind, SettingSection, KNOWN_EXTRA_FLAGS, MENU_TITLES,
@@ -543,6 +543,9 @@ pub enum PendingAction {
     RunTune {
         model_path: String,
         preset_name: String,
+        mode: String,
+        draft_model: Option<String>,
+        vram_reserve_mib: Option<u64>,
     },
     DownloadEntry { id: String, repo: String },
     DownloadAndSelect {
@@ -2160,9 +2163,31 @@ fn handle_home_key(state: &mut AppState, key: KeyEvent) -> PendingAction {
                     .or_else(|| preset.config.model.clone())
                     .filter(|s| !s.trim().is_empty());
                 if let Some(path) = model_path {
+                    let mode = match preset.config.tune.as_str() {
+                        "thorough" => "thorough",
+                        _ => "quick",
+                    }
+                    .to_string();
+                    let drafting_off = preset
+                        .config
+                        .drafting
+                        .as_deref()
+                        .is_some_and(|d| d.eq_ignore_ascii_case("off"));
+                    let draft_model = if drafting_off {
+                        None
+                    } else {
+                        preset
+                            .config
+                            .draft_model
+                            .clone()
+                            .filter(|s| !s.trim().is_empty())
+                    };
                     PendingAction::RunTune {
                         model_path: path,
                         preset_name: preset.name,
+                        mode,
+                        draft_model,
+                        vram_reserve_mib: preset.config.vram_reserve_mib,
                     }
                 } else {
                     state.set_status("Selected preset has no model path to auto-tune.", C_AMBER);
@@ -2510,9 +2535,31 @@ fn handle_editor_key(state: &mut AppState, key: KeyEvent) -> PendingAction {
                     .or_else(|| state.editor_config.model.clone())
                     .filter(|s| !s.trim().is_empty());
                 if let Some(path) = model_path {
+                    let mode = match state.editor_config.tune.as_str() {
+                        "thorough" => "thorough",
+                        _ => "quick",
+                    }
+                    .to_string();
+                    let drafting_off = state
+                        .editor_config
+                        .drafting
+                        .as_deref()
+                        .is_some_and(|d| d.eq_ignore_ascii_case("off"));
+                    let draft_model = if drafting_off {
+                        None
+                    } else {
+                        state
+                            .editor_config
+                            .draft_model
+                            .clone()
+                            .filter(|s| !s.trim().is_empty())
+                    };
                     return PendingAction::RunTune {
                         model_path: path,
                         preset_name: state.editor_preset_name.clone(),
+                        mode,
+                        draft_model,
+                        vram_reserve_mib: state.editor_config.vram_reserve_mib,
                     };
                 }
                 state.set_status("Preset has no model path to auto-tune.", C_AMBER);
@@ -3473,21 +3520,141 @@ fn ensure_preset_assets_downloaded(preset: &mut Preset) -> Result<bool, String> 
     Ok(changed)
 }
 
+/// Returns `Some("quick")` or `Some("thorough")` when a preset has auto-tune enabled
+/// and has not been tuned yet.
+pub fn should_auto_tune_on_launch(preset: &Preset) -> Option<&'static str> {
+    if preset.tuned_at.is_some() {
+        return None;
+    }
+    match preset.config.tune.trim().to_ascii_lowercase().as_str() {
+        "quick" => Some("quick"),
+        "thorough" => Some("thorough"),
+        _ => None,
+    }
+}
+
+/// Build CLI arguments for `strust tune run ... --apply`.
+pub fn build_tune_run_args(
+    model_path: &str,
+    preset_name: &str,
+    mode: &str,
+    draft_model: Option<&str>,
+    vram_reserve_mib: Option<u64>,
+) -> Vec<OsString> {
+    let mut args = vec![
+        OsString::from("tune"),
+        OsString::from("run"),
+        OsString::from("--model"),
+        OsString::from(model_path),
+        OsString::from("--preset"),
+        OsString::from(preset_name),
+        OsString::from("--mode"),
+        OsString::from(mode),
+        OsString::from("--apply"),
+    ];
+    if let Some(d) = draft_model.filter(|s| !s.trim().is_empty()) {
+        args.push(OsString::from("--draft"));
+        args.push(OsString::from(d));
+    }
+    if let Some(reserve) = vram_reserve_mib {
+        args.push(OsString::from("--vram-reserve-mib"));
+        args.push(OsString::from(reserve.to_string()));
+    }
+    args
+}
+
 /// Spawn `strust serve` with piped stdout/stderr and hand off the terminal to the live Monitor TUI.
 pub fn launch_preset_with_monitor(preset: &Preset) -> ExitCode {
+    launch_preset_with_monitor_detail(preset).0
+}
+
+/// Spawn `strust serve` and hand off to Monitor TUI, returning `(exit_code, last_error_detail)`.
+pub fn launch_preset_with_monitor_detail(preset: &Preset) -> (ExitCode, Option<String>) {
     let mut launch_preset = preset.clone();
     if let Err(err) = ensure_preset_assets_downloaded(&mut launch_preset) {
         eprintln!("strust launch: {err}");
-        return ExitCode::from(1);
+        return (ExitCode::from(1), Some(err));
     }
 
     let exe = match std::env::current_exe() {
         Ok(p) => p,
         Err(err) => {
-            eprintln!("strust launch: failed to resolve current executable: {err}");
-            return ExitCode::from(1);
+            let msg = format!("failed to resolve current executable: {err}");
+            eprintln!("strust launch: {msg}");
+            return (ExitCode::from(1), Some(msg));
         }
     };
+
+    if let Some(tune_mode) = should_auto_tune_on_launch(&launch_preset) {
+        let model_path = launch_preset
+            .config
+            .model_path
+            .clone()
+            .or_else(|| launch_preset.config.model.clone())
+            .filter(|s| !s.trim().is_empty());
+        if let Some(model_path) = model_path {
+            let drafting_off = launch_preset
+                .config
+                .drafting
+                .as_deref()
+                .is_some_and(|d| d.eq_ignore_ascii_case("off"));
+            let draft_model = if drafting_off {
+                None
+            } else {
+                launch_preset
+                    .config
+                    .draft_model
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+            };
+            let tune_args = build_tune_run_args(
+                &model_path,
+                &launch_preset.name,
+                tune_mode,
+                draft_model,
+                launch_preset.config.vram_reserve_mib,
+            );
+            let mut stdout = io::stdout();
+            let _ = execute!(stdout, crossterm::cursor::Show);
+            println!(
+                "Strust Auto-Tune ({tune_mode}) — tuning '{}' before launch...\n",
+                launch_preset.name
+            );
+            let _ = stdout.flush();
+
+            match Command::new(&exe)
+                .args(&tune_args)
+                .stdin(Stdio::inherit())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit())
+                .status()
+            {
+                Ok(status) if status.success() => {
+                    if let Ok(store) = PresetStore::load() {
+                        if let Some(reloaded) = store.get(&launch_preset.name) {
+                            launch_preset = reloaded.clone();
+                        }
+                    }
+                    println!("\nAuto-tune applied — launching '{}'...\n", launch_preset.name);
+                }
+                Ok(status) => {
+                    eprintln!(
+                        "\nWarning: auto-tune ({tune_mode}) exited with status {:?}; continuing launch with current settings for '{}'.\n",
+                        status.code(),
+                        launch_preset.name
+                    );
+                }
+                Err(err) => {
+                    eprintln!(
+                        "\nWarning: failed to run auto-tune ({tune_mode}): {err}; continuing launch with current settings for '{}'.\n",
+                        launch_preset.name
+                    );
+                }
+            }
+            let _ = stdout.flush();
+        }
+    }
+
     let mut serve_args = vec![OsString::from("serve")];
     serve_args.extend(launch_preset.config.build_serve_args());
 
@@ -3500,8 +3667,9 @@ pub fn launch_preset_with_monitor(preset: &Preset) -> ExitCode {
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(err) => {
-            eprintln!("strust launch: failed to spawn server process: {err}");
-            return ExitCode::from(1);
+            let msg = format!("failed to spawn server process: {err}");
+            eprintln!("strust launch: {msg}");
+            return (ExitCode::from(1), Some(msg));
         }
     };
 
@@ -3538,7 +3706,7 @@ pub fn launch_preset_with_monitor(preset: &Preset) -> ExitCode {
     };
     let title = format!("Strust — {}", launch_preset.name);
 
-    run_tui_monitor(MonitorLaunchConfig {
+    run_tui_monitor_with_detail(MonitorLaunchConfig {
         url,
         api_key,
         title,
@@ -3637,16 +3805,20 @@ fn run_bench_subprocess(
 fn run_tune_subprocess(
     model_path: &str,
     preset_name: &str,
+    mode: &str,
+    draft_model: Option<&str>,
+    vram_reserve_mib: Option<u64>,
 ) -> Result<std::process::ExitStatus, String> {
     let mut stdout = io::stdout();
     let _ = execute!(stdout, crossterm::cursor::Show);
-    println!("Strust Auto-Tune — Tuning '{preset_name}' ({model_path})\n");
+    println!("Strust Auto-Tune ({mode}) — Tuning '{preset_name}' ({model_path})\n");
     let _ = stdout.flush();
 
     let exe = std::env::current_exe()
         .map_err(|e| format!("failed to resolve current executable: {e}"))?;
+    let tune_args = build_tune_run_args(model_path, preset_name, mode, draft_model, vram_reserve_mib);
     let res = Command::new(&exe)
-        .args(["tune", "run", "--model", model_path, "--preset", preset_name])
+        .args(&tune_args)
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
@@ -3695,22 +3867,27 @@ pub fn run_tui_app() -> ExitCode {
             PendingAction::Quit => return ExitCode::SUCCESS,
             PendingAction::None => continue,
             PendingAction::LaunchPreset(preset) => {
-                let code = launch_preset_with_monitor(&preset);
+                let (code, detail) = launch_preset_with_monitor_detail(&preset);
                 if let Ok(reloaded) = PresetStore::load() {
                     state.store = reloaded;
                 }
                 state.refresh_local_inventory();
                 state.sync_presets_from_store(Some(&preset.name));
                 state.screen = AppScreen::Home;
-                let color = if code == ExitCode::SUCCESS {
-                    C_ACCENT
+                let (msg, color) = if code == ExitCode::SUCCESS {
+                    (format!("Monitor closed for '{}'.", preset.name), C_ACCENT)
+                } else if let Some(err_line) = detail {
+                    (
+                        format!("Monitor closed for '{}' ({code:?}): {err_line}", preset.name),
+                        C_AMBER,
+                    )
                 } else {
-                    C_AMBER
+                    (
+                        format!("Monitor closed for '{}' ({code:?}).", preset.name),
+                        C_AMBER,
+                    )
                 };
-                state.set_status(
-                    format!("Monitor closed for '{}' ({code:?}).", preset.name),
-                    color,
-                );
+                state.set_status(msg, color);
             }
             PendingAction::TestPreset { name, config } => {
                 let report = run_prelaunch_test(&name, &config);
@@ -3767,8 +3944,17 @@ pub fn run_tui_app() -> ExitCode {
             PendingAction::RunTune {
                 model_path,
                 preset_name,
+                mode,
+                draft_model,
+                vram_reserve_mib,
             } => {
-                let res = run_tune_subprocess(&model_path, &preset_name);
+                let res = run_tune_subprocess(
+                    &model_path,
+                    &preset_name,
+                    &mode,
+                    draft_model.as_deref(),
+                    vram_reserve_mib,
+                );
                 if let Ok(reloaded) = PresetStore::load() {
                     state.store = reloaded;
                     state.sync_presets_from_store(Some(&preset_name));
@@ -6440,5 +6626,37 @@ mod tests {
         let m9_text = buffer_text(&terminal);
         assert!(!m9_text.contains("a Apply Config"));
         assert!(m9_text.contains("Monitor [7] Connect"));
+    }
+
+    #[test]
+    fn auto_tune_launch_guard_and_args_builder() {
+        let mut p = Preset::new("Preset 23", PresetConfig::default());
+        p.config.tune = "skip".to_string();
+        assert_eq!(should_auto_tune_on_launch(&p), None);
+
+        p.config.tune = "quick".to_string();
+        assert_eq!(should_auto_tune_on_launch(&p), Some("quick"));
+
+        p.config.tune = "thorough".to_string();
+        assert_eq!(should_auto_tune_on_launch(&p), Some("thorough"));
+
+        p.tuned_at = Some("2026-12-23 10:00:00".to_string());
+        assert_eq!(should_auto_tune_on_launch(&p), None);
+
+        let args = build_tune_run_args(
+            "/models/m.gguf",
+            "Preset 23",
+            "quick",
+            Some("/models/d.gguf"),
+            Some(4000),
+        );
+        let strs: Vec<String> = args.iter().map(|s| s.to_string_lossy().to_string()).collect();
+        assert!(strs.windows(2).any(|w| w == ["tune", "run"]));
+        assert!(strs.windows(2).any(|w| w == ["--model", "/models/m.gguf"]));
+        assert!(strs.windows(2).any(|w| w == ["--preset", "Preset 23"]));
+        assert!(strs.windows(2).any(|w| w == ["--mode", "quick"]));
+        assert!(strs.contains(&"--apply".to_string()));
+        assert!(strs.windows(2).any(|w| w == ["--draft", "/models/d.gguf"]));
+        assert!(strs.windows(2).any(|w| w == ["--vram-reserve-mib", "4000"]));
     }
 }
