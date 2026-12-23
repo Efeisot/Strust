@@ -125,12 +125,13 @@ void main() {
       telemetryRefreshSeconds: 5,
       language: 'tr',
       themeMode: 'light',
+      colorPalette: 'emerald',
       allowImageUploads: true,
     );
 
-    final decoded = PersistedAppState.fromJson(
-      jsonDecode(state.encode()) as Map<String, dynamic>,
-    );
+    final encodedMap = jsonDecode(state.encode()) as Map<String, dynamic>;
+    expect(encodedMap['colorPalette'], 'emerald');
+    final decoded = PersistedAppState.fromJson(encodedMap);
     expect(decoded.servers.length, 1);
     expect(decoded.servers.first.name, 'RX 9060 XT');
     expect(decoded.conversations.first.pinned, isTrue);
@@ -144,7 +145,14 @@ void main() {
     expect(decoded.telemetryRefreshSeconds, 5);
     expect(decoded.language, 'tr');
     expect(decoded.themeMode, 'light');
+    expect(decoded.colorPalette, 'emerald');
     expect(decoded.allowImageUploads, isTrue);
+
+    // Backwards compatibility: missing or unknown colorPalette defaults to copper.
+    final legacy = PersistedAppState.fromJson(const {'language': 'en'});
+    expect(legacy.colorPalette, 'copper');
+    final unknown = PersistedAppState.fromJson(const {'colorPalette': 'neon'});
+    expect(unknown.colorPalette, 'copper');
   });
 
   test('supportsVision detects vision models, server capabilities, and override',
@@ -258,7 +266,7 @@ void main() {
     expect(ev.outcome, 'ok');
   });
 
-  test('StrustTheme builds Material 3 Light and Dark themes', () {
+  test('StrustTheme builds Material 3 Light and Dark themes for all 7 palettes', () {
     final light = StrustTheme.light();
     final dark = StrustTheme.dark();
     expect(light.useMaterial3, isTrue);
@@ -266,6 +274,53 @@ void main() {
     expect(dark.useMaterial3, isTrue);
     expect(dark.brightness, Brightness.dark);
     expect(light.colorScheme.surface, isNot(equals(dark.colorScheme.surface)));
+
+    expect(StrustColorPalette.values.length, 7);
+    final customDynamic = ColorScheme.fromSeed(
+      seedColor: const Color(0xFF00BCD4),
+      brightness: Brightness.light,
+    );
+
+    // Dynamic uses provided scheme when available and falls back to copper.
+    expect(
+      StrustTheme.light(customDynamic, StrustColorPalette.dynamic)
+          .colorScheme
+          .primary,
+      equals(customDynamic.primary),
+    );
+    expect(
+      StrustTheme.light(null, StrustColorPalette.dynamic).colorScheme.primary,
+      equals(StrustTheme.light(null, StrustColorPalette.copper)
+          .colorScheme
+          .primary),
+    );
+
+    // Non-dynamic palettes override dynamicScheme with their own seed.
+    final seededPrimaries = <Color>{};
+    for (final palette in StrustColorPalette.values) {
+      final pLight = StrustTheme.light(customDynamic, palette);
+      final pDark = StrustTheme.dark(null, palette);
+      expect(pLight.useMaterial3, isTrue);
+      expect(pLight.brightness, Brightness.light);
+      expect(pDark.useMaterial3, isTrue);
+      expect(pDark.brightness, Brightness.dark);
+      if (palette != StrustColorPalette.dynamic) {
+        expect(
+          pLight.colorScheme.primary,
+          isNot(equals(customDynamic.primary)),
+        );
+        seededPrimaries.add(pLight.colorScheme.primary);
+      }
+    }
+    expect(seededPrimaries.length, 6);
+    expect(parseStrustColorPalette(null), StrustColorPalette.copper);
+    expect(parseStrustColorPalette('unknown'), StrustColorPalette.copper);
+    for (final palette in StrustColorPalette.values) {
+      expect(
+        parseStrustColorPalette(strustColorPaletteCode(palette)),
+        palette,
+      );
+    }
   });
 
   testWidgets('MarkdownText renders fenced code block with language badge',
@@ -338,6 +393,21 @@ void main() {
     expect(app.themeMode, ThemeMode.dark);
     expect((await store.load()).themeMode, 'dark');
 
+    // Verify Color Theme selector renders and updates theme + persists instantly
+    expect(find.text('Color Theme'), findsOneWidget);
+    final copperPrimary = app.darkTheme!.colorScheme.primary;
+    await tester.tap(find.byKey(const ValueKey('palette_emerald')));
+    await tester.pumpAndSettle();
+    app = tester.widget<MaterialApp>(find.byType(MaterialApp));
+    expect(app.darkTheme!.colorScheme.primary, isNot(equals(copperPrimary)));
+    expect(
+      app.darkTheme!.colorScheme.primary,
+      equals(StrustTheme.dark(null, StrustColorPalette.emerald)
+          .colorScheme
+          .primary),
+    );
+    expect((await store.load()).colorPalette, 'emerald');
+
     // Toggle "Allow image uploads"
     final settingsScroll = find
         .descendant(
@@ -378,6 +448,10 @@ void main() {
     expect(find.text('Sistem'), findsOneWidget);
     expect(find.text('Koyu'), findsOneWidget);
     expect(find.text('Açık'), findsOneWidget);
+    expect(find.text('Renk Teması'), findsOneWidget);
+    expect(find.text('Dinamik'), findsOneWidget);
+    expect(find.text('Bakır'), findsOneWidget);
+    expect(find.text('Zümrüt'), findsOneWidget);
 
     await tester.tap(find.text('Bağlan'));
     await tester.pumpAndSettle();

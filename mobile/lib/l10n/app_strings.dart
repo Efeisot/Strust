@@ -244,6 +244,33 @@ class AppStrings {
   String get themeSystem => isTr ? 'Sistem' : 'System';
   String get themeDark => isTr ? 'Koyu' : 'Dark';
   String get themeLight => isTr ? 'Açık' : 'Light';
+  String get colorThemeLabel => isTr ? 'Renk Teması' : 'Color Theme';
+  String get paletteDynamic => isTr ? 'Dinamik' : 'Dynamic';
+  String get paletteCopper => isTr ? 'Bakır' : 'Copper';
+  String get paletteOcean => isTr ? 'Okyanus' : 'Ocean';
+  String get paletteEmerald => isTr ? 'Zümrüt' : 'Emerald';
+  String get paletteAmethyst => isTr ? 'Ametist' : 'Amethyst';
+  String get paletteCrimson => isTr ? 'Kızıl' : 'Crimson';
+  String get paletteSlate => isTr ? 'Arduvaz' : 'Slate';
+  String paletteLabel(String code) {
+    switch (code) {
+      case 'dynamic':
+        return paletteDynamic;
+      case 'ocean':
+        return paletteOcean;
+      case 'emerald':
+        return paletteEmerald;
+      case 'amethyst':
+        return paletteAmethyst;
+      case 'crimson':
+        return paletteCrimson;
+      case 'slate':
+        return paletteSlate;
+      case 'copper':
+      default:
+        return paletteCopper;
+    }
+  }
   String get languageGroup => isTr ? 'Dil / Language' : 'Language / Dil';
   String get chatSystemPromptGroup =>
       isTr ? 'Sohbet ve Sistem İstemi' : 'Chat & System Prompt';

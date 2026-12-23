@@ -40,6 +40,7 @@ class StrustApp extends StatefulWidget {
   final LocalStore? store;
   final AppLanguage initialLanguage;
   final AppThemeMode initialThemeMode;
+  final StrustColorPalette initialColorPalette;
   final bool autoScanOnStart;
 
   const StrustApp({
@@ -47,6 +48,7 @@ class StrustApp extends StatefulWidget {
     this.store,
     this.initialLanguage = AppLanguage.en,
     this.initialThemeMode = AppThemeMode.system,
+    this.initialColorPalette = StrustColorPalette.copper,
     this.autoScanOnStart = true,
   });
 
@@ -56,16 +58,23 @@ class StrustApp extends StatefulWidget {
 
 class _StrustAppState extends State<StrustApp> {
   late AppThemeMode _themeMode;
+  late StrustColorPalette _colorPalette;
 
   @override
   void initState() {
     super.initState();
     _themeMode = widget.initialThemeMode;
+    _colorPalette = widget.initialColorPalette;
   }
 
   void _setThemeMode(AppThemeMode mode) {
     if (_themeMode == mode) return;
     setState(() => _themeMode = mode);
+  }
+
+  void _setColorPalette(StrustColorPalette palette) {
+    if (_colorPalette == palette) return;
+    setState(() => _colorPalette = palette);
   }
 
   @override
@@ -75,14 +84,16 @@ class _StrustAppState extends State<StrustApp> {
         return MaterialApp(
           title: 'Strust',
           debugShowCheckedModeBanner: false,
-          theme: StrustTheme.light(lightDynamic),
-          darkTheme: StrustTheme.dark(darkDynamic),
+          theme: StrustTheme.light(lightDynamic, _colorPalette),
+          darkTheme: StrustTheme.dark(darkDynamic, _colorPalette),
           themeMode: _toMaterialThemeMode(_themeMode),
           home: HomeShell(
             store: widget.store,
             initialLanguage: widget.initialLanguage,
             initialThemeMode: _themeMode,
+            initialColorPalette: _colorPalette,
             onThemeModeChanged: _setThemeMode,
+            onColorPaletteChanged: _setColorPalette,
             autoScanOnStart: widget.autoScanOnStart,
           ),
         );
@@ -95,7 +106,9 @@ class HomeShell extends StatefulWidget {
   final LocalStore? store;
   final AppLanguage initialLanguage;
   final AppThemeMode initialThemeMode;
+  final StrustColorPalette initialColorPalette;
   final ValueChanged<AppThemeMode>? onThemeModeChanged;
+  final ValueChanged<StrustColorPalette>? onColorPaletteChanged;
   final bool autoScanOnStart;
 
   const HomeShell({
@@ -103,7 +116,9 @@ class HomeShell extends StatefulWidget {
     this.store,
     this.initialLanguage = AppLanguage.en,
     this.initialThemeMode = AppThemeMode.system,
+    this.initialColorPalette = StrustColorPalette.copper,
     this.onThemeModeChanged,
+    this.onColorPaletteChanged,
     this.autoScanOnStart = true,
   });
 
@@ -117,6 +132,7 @@ class _HomeShellState extends State<HomeShell> {
   int _tab = 0;
   late AppLanguage _language;
   late AppThemeMode _themeMode;
+  late StrustColorPalette _colorPalette;
   bool _allowImageUploads = false;
 
   PairingConfig _config = const PairingConfig(
@@ -184,6 +200,7 @@ class _HomeShellState extends State<HomeShell> {
     _store = widget.store ?? FileLocalStore();
     _language = widget.initialLanguage;
     _themeMode = widget.initialThemeMode;
+    _colorPalette = widget.initialColorPalette;
     _activeConversationId = _conversations.first.id;
     _loadState();
     if (widget.autoScanOnStart) {
@@ -202,9 +219,11 @@ class _HomeShellState extends State<HomeShell> {
     final loaded = await _store.load();
     if (!mounted) return;
     final loadedThemeMode = parseAppThemeMode(loaded.themeMode);
+    final loadedColorPalette = parseStrustColorPalette(loaded.colorPalette);
     setState(() {
       _language = parseAppLanguage(loaded.language);
       _themeMode = loadedThemeMode;
+      _colorPalette = loadedColorPalette;
       _allowImageUploads = loaded.allowImageUploads;
       if (loaded.servers.isNotEmpty) {
         _servers = List.of(loaded.servers);
@@ -227,6 +246,7 @@ class _HomeShellState extends State<HomeShell> {
       _telemetryRefreshSeconds = loaded.telemetryRefreshSeconds;
     });
     widget.onThemeModeChanged?.call(loadedThemeMode);
+    widget.onColorPaletteChanged?.call(loadedColorPalette);
   }
 
   Future<void> _persistState() async {
@@ -240,6 +260,7 @@ class _HomeShellState extends State<HomeShell> {
         telemetryRefreshSeconds: _telemetryRefreshSeconds,
         language: _l10n.code,
         themeMode: appThemeModeCode(_themeMode),
+        colorPalette: strustColorPaletteCode(_colorPalette),
         allowImageUploads: _allowImageUploads,
       ),
     );
@@ -253,6 +274,12 @@ class _HomeShellState extends State<HomeShell> {
   void _setThemeMode(AppThemeMode mode) {
     setState(() => _themeMode = mode);
     widget.onThemeModeChanged?.call(mode);
+    _persistState();
+  }
+
+  void _setColorPalette(StrustColorPalette palette) {
+    setState(() => _colorPalette = palette);
+    widget.onColorPaletteChanged?.call(palette);
     _persistState();
   }
 
@@ -671,6 +698,8 @@ class _HomeShellState extends State<HomeShell> {
         onLanguageChanged: _setLanguage,
         themeMode: _themeMode,
         onThemeModeChanged: _setThemeMode,
+        colorPalette: _colorPalette,
+        onColorPaletteChanged: _setColorPalette,
         allowImageUploads: _allowImageUploads,
         onAllowImageUploadsChanged: _setAllowImageUploads,
         sampling: _sampling,

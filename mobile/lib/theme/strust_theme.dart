@@ -1,25 +1,98 @@
 import 'package:material_ui/material_ui.dart';
 
+/// Selectable Material 3 Expressive color palettes for Strust.
+enum StrustColorPalette {
+  dynamic,
+  copper,
+  ocean,
+  emerald,
+  amethyst,
+  crimson,
+  slate;
+
+  /// Seed color used to generate the Material 3 tonal [ColorScheme].
+  /// For [dynamic], this acts as the fallback seed when system dynamic color
+  /// is unavailable (Obsidian Copper).
+  Color get seedColor {
+    switch (this) {
+      case StrustColorPalette.dynamic:
+      case StrustColorPalette.copper:
+        return const Color(0xFFD97745);
+      case StrustColorPalette.ocean:
+        return const Color(0xFF3B82F6);
+      case StrustColorPalette.emerald:
+        return const Color(0xFF10B981);
+      case StrustColorPalette.amethyst:
+        return const Color(0xFF8B5CF6);
+      case StrustColorPalette.crimson:
+        return const Color(0xFFE11D48);
+      case StrustColorPalette.slate:
+        return const Color(0xFF64748B);
+    }
+  }
+}
+
+/// Parses a persisted palette code, defaulting to [StrustColorPalette.copper]
+/// for backwards compatibility with older saved state.
+StrustColorPalette parseStrustColorPalette(String? value) {
+  switch (value) {
+    case 'dynamic':
+      return StrustColorPalette.dynamic;
+    case 'copper':
+      return StrustColorPalette.copper;
+    case 'ocean':
+      return StrustColorPalette.ocean;
+    case 'emerald':
+      return StrustColorPalette.emerald;
+    case 'amethyst':
+      return StrustColorPalette.amethyst;
+    case 'crimson':
+      return StrustColorPalette.crimson;
+    case 'slate':
+      return StrustColorPalette.slate;
+    default:
+      return StrustColorPalette.copper;
+  }
+}
+
+String strustColorPaletteCode(StrustColorPalette palette) => palette.name;
+
 /// Material 3 Expressive (Android 16/17 AOSP) theme builder for Strust.
 class StrustTheme {
   StrustTheme._();
 
-  static const Color seedColor = Color(0xFF4C8DF6);
+  static const Color seedColor = Color(0xFFD97745);
 
-  static ColorScheme lightScheme([ColorScheme? dynamicScheme]) {
-    return dynamicScheme ??
-        ColorScheme.fromSeed(
-          seedColor: seedColor,
-          brightness: Brightness.light,
-        );
+  static ColorScheme lightScheme([
+    ColorScheme? dynamicScheme,
+    StrustColorPalette palette = StrustColorPalette.copper,
+  ]) {
+    if (palette == StrustColorPalette.dynamic && dynamicScheme != null) {
+      return dynamicScheme;
+    }
+    return ColorScheme.fromSeed(
+      seedColor: palette.seedColor,
+      brightness: Brightness.light,
+      dynamicSchemeVariant: palette == StrustColorPalette.slate
+          ? DynamicSchemeVariant.neutral
+          : DynamicSchemeVariant.tonalSpot,
+    );
   }
 
-  static ColorScheme darkScheme([ColorScheme? dynamicScheme]) {
-    return dynamicScheme ??
-        ColorScheme.fromSeed(
-          seedColor: seedColor,
-          brightness: Brightness.dark,
-        );
+  static ColorScheme darkScheme([
+    ColorScheme? dynamicScheme,
+    StrustColorPalette palette = StrustColorPalette.copper,
+  ]) {
+    if (palette == StrustColorPalette.dynamic && dynamicScheme != null) {
+      return dynamicScheme;
+    }
+    return ColorScheme.fromSeed(
+      seedColor: palette.seedColor,
+      brightness: Brightness.dark,
+      dynamicSchemeVariant: palette == StrustColorPalette.slate
+          ? DynamicSchemeVariant.neutral
+          : DynamicSchemeVariant.tonalSpot,
+    );
   }
 
   static Color success(ColorScheme scheme) =>
@@ -34,11 +107,17 @@ class StrustTheme {
 
   static Color danger(ColorScheme scheme) => scheme.error;
 
-  static ThemeData light([ColorScheme? dynamicScheme]) =>
-      _buildTheme(lightScheme(dynamicScheme));
+  static ThemeData light([
+    ColorScheme? dynamicScheme,
+    StrustColorPalette palette = StrustColorPalette.copper,
+  ]) =>
+      _buildTheme(lightScheme(dynamicScheme, palette));
 
-  static ThemeData dark([ColorScheme? dynamicScheme]) =>
-      _buildTheme(darkScheme(dynamicScheme));
+  static ThemeData dark([
+    ColorScheme? dynamicScheme,
+    StrustColorPalette palette = StrustColorPalette.copper,
+  ]) =>
+      _buildTheme(darkScheme(dynamicScheme, palette));
 
   static ThemeData _buildTheme(ColorScheme scheme) {
     final isDark = scheme.brightness == Brightness.dark;

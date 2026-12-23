@@ -24,6 +24,23 @@ String appThemeModeCode(AppThemeMode mode) {
   }
 }
 
+const Set<String> _validColorPalettes = {
+  'dynamic',
+  'copper',
+  'ocean',
+  'emerald',
+  'amethyst',
+  'crimson',
+  'slate',
+};
+
+String _normalizeColorPalette(String? value) {
+  if (value != null && _validColorPalettes.contains(value)) {
+    return value;
+  }
+  return 'copper';
+}
+
 class SamplingSettings {
   final double temperature;
   final double topP;
@@ -358,6 +375,7 @@ class PersistedAppState {
   final int telemetryRefreshSeconds;
   final String language;
   final String themeMode;
+  final String colorPalette;
   final bool allowImageUploads;
 
   const PersistedAppState({
@@ -369,6 +387,7 @@ class PersistedAppState {
     this.telemetryRefreshSeconds = 3,
     this.language = 'en',
     this.themeMode = 'system',
+    this.colorPalette = 'copper',
     this.allowImageUploads = false,
   });
 
@@ -384,6 +403,7 @@ class PersistedAppState {
         'telemetry_refresh_seconds': telemetryRefreshSeconds,
         'language': language,
         'theme_mode': themeMode,
+        'colorPalette': colorPalette,
         'allow_image_uploads': allowImageUploads,
       };
 
@@ -412,6 +432,7 @@ class PersistedAppState {
       themeMode: appThemeModeCode(
         parseAppThemeMode(json['theme_mode']?.toString()),
       ),
+      colorPalette: _normalizeColorPalette(json['colorPalette']?.toString()),
       allowImageUploads: json['allow_image_uploads'] as bool? ?? false,
     );
   }

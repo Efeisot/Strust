@@ -10,6 +10,8 @@ class SettingsScreen extends StatefulWidget {
   final ValueChanged<AppLanguage> onLanguageChanged;
   final AppThemeMode themeMode;
   final ValueChanged<AppThemeMode> onThemeModeChanged;
+  final StrustColorPalette colorPalette;
+  final ValueChanged<StrustColorPalette> onColorPaletteChanged;
   final bool allowImageUploads;
   final ValueChanged<bool> onAllowImageUploadsChanged;
   final SamplingSettings sampling;
@@ -26,6 +28,8 @@ class SettingsScreen extends StatefulWidget {
     required this.onLanguageChanged,
     required this.themeMode,
     required this.onThemeModeChanged,
+    required this.colorPalette,
+    required this.onColorPaletteChanged,
     required this.allowImageUploads,
     required this.onAllowImageUploadsChanged,
     required this.sampling,
@@ -116,6 +120,35 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     selected: {widget.themeMode},
                     onSelectionChanged: (sel) =>
                         widget.onThemeModeChanged(sel.first),
+                  ),
+                ],
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Text(
+                    l10n.colorThemeLabel,
+                    style: const TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      for (final palette in StrustColorPalette.values)
+                        _PaletteSwatchChip(
+                          palette: palette,
+                          label: l10n.paletteLabel(palette.name),
+                          selected: widget.colorPalette == palette,
+                          onTap: () => widget.onColorPaletteChanged(palette),
+                        ),
+                    ],
                   ),
                 ],
               ),
@@ -351,6 +384,121 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ),
         ),
       ],
+    );
+  }
+}
+
+class _PaletteSwatchChip extends StatelessWidget {
+  final StrustColorPalette palette;
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+
+  const _PaletteSwatchChip({
+    required this.palette,
+    required this.label,
+    required this.selected,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final isDynamic = palette == StrustColorPalette.dynamic;
+    final checkColor = isDynamic
+        ? Colors.white
+        : (palette.seedColor.computeLuminance() > 0.55
+            ? Colors.black
+            : Colors.white);
+
+    return Semantics(
+      button: true,
+      selected: selected,
+      label: label,
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 220),
+        curve: Curves.easeOutCubic,
+        decoration: ShapeDecoration(
+          color: selected
+              ? scheme.secondaryContainer
+              : scheme.surfaceContainerHighest.withValues(alpha: 0.6),
+          shape: StadiumBorder(
+            side: BorderSide(
+              color: selected
+                  ? scheme.primary
+                  : scheme.outlineVariant.withValues(alpha: 0.4),
+              width: selected ? 1.5 : 1,
+            ),
+          ),
+        ),
+        child: Material(
+          color: Colors.transparent,
+          shape: const StadiumBorder(),
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            key: ValueKey('palette_${palette.name}'),
+            onTap: onTap,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(6, 6, 12, 6),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Container(
+                    width: 22,
+                    height: 22,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: isDynamic ? null : palette.seedColor,
+                      gradient: isDynamic
+                          ? const SweepGradient(
+                              colors: [
+                                Color(0xFF3B82F6),
+                                Color(0xFF10B981),
+                                Color(0xFFD97745),
+                                Color(0xFFE11D48),
+                                Color(0xFF8B5CF6),
+                                Color(0xFF3B82F6),
+                              ],
+                            )
+                          : null,
+                      border: Border.all(
+                        color: selected
+                            ? scheme.onPrimaryContainer.withValues(alpha: 0.25)
+                            : Colors.black.withValues(alpha: 0.14),
+                        width: 1,
+                      ),
+                    ),
+                    child: selected
+                        ? Icon(
+                            Icons.check_rounded,
+                            size: 14,
+                            color: checkColor,
+                          )
+                        : (isDynamic
+                            ? const Icon(
+                                Icons.auto_awesome_rounded,
+                                size: 12,
+                                color: Colors.white,
+                              )
+                            : null),
+                  ),
+                  const SizedBox(width: 8),
+                  Text(
+                    label,
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                      color: selected
+                          ? scheme.onSecondaryContainer
+                          : scheme.onSurface,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
     );
   }
 }
