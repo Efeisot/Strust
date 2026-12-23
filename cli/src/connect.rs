@@ -184,7 +184,8 @@ fn pretty_json(val: &Value) -> String {
 }
 
 fn is_hy4(t: &Target) -> bool {
-    t.model.trim().to_ascii_lowercase().starts_with("hy4-flash")
+    let m = t.model.trim().to_ascii_lowercase();
+    m.starts_with("hy4") || m.starts_with("glimmer")
 }
 
 fn is_inkling(t: &Target) -> bool {
@@ -194,86 +195,50 @@ fn is_inkling(t: &Target) -> bool {
         .starts_with("inkling-2-mini")
 }
 
-fn display_name(t: &Target) -> &'static str {
+fn display_name(t: &Target) -> String {
     let m = t.model.to_ascii_lowercase();
-    if m.starts_with("hy4-flash") {
-        "Tencent Hy4-Flash (Strata, local)"
+    if m.starts_with("minicpm5") {
+        "MiniCPM5-15B-A2.5B (Strust, local)".to_string()
+    } else if m.starts_with("hy4") || m.starts_with("glimmer") {
+        "Tencent Hy4-Flash (Strust, local)".to_string()
     } else if m.starts_with("inkling-2-mini") {
-        "Inkling-2-Mini (Strata, local)"
+        "Inkling-2-Mini (Strust, local)".to_string()
     } else if m.starts_with("qwen4") {
-        "Qwen4-35B-A3B (Strata, local)"
+        "Qwen4-35B-A3B (Strust, local)".to_string()
+    } else if m.starts_with("qwen3.8") || m.starts_with("qwen38") {
+        "Qwen3.8-Flash-Next (Strust, local)".to_string()
     } else if m.starts_with("ling-3.2") || m.starts_with("ling32") {
-        "Ling-3.2-Air (Strata, local)"
+        "Ling-3.2-Air (Strust, local)".to_string()
     } else if m.starts_with("nemochonk") {
-        "NemoChonk-Nano-95B-A7B (Strata, local)"
+        "NemoChonk-Nano-95B-A7B (Strust, local)".to_string()
     } else if m.starts_with("qwen3.6") || m.starts_with("qwen36") {
-        "Qwen3.6-35B-A3B (Strata, local)"
+        "Qwen3.6-35B-A3B (Strust, local)".to_string()
     } else if m.starts_with("ornith-1.5") {
-        "Ornith-1.5-35B-A3B (Strata, local)"
+        "Ornith-1.5-35B-A3B (Strust, local)".to_string()
     } else {
-        "Qwen3.8-Flash-Next (Strata, local)"
+        format!("{} (Strust, local)", t.model)
     }
 }
 
 fn opencode_file(t: &Target) -> String {
-    let input_caps = if t.vision {
-        json!(["text", "image"])
-    } else {
-        json!(["text"])
-    };
-    let reasoning = !is_inkling(t);
-    let buffer = 1024.max(t.input_limit().saturating_sub(t.compact_at()));
     let val = json!({
         "$schema": "https://opencode.ai/config.json",
         "model": format!("strata/{}", t.model),
-        "compaction": {
-            "auto": true,
-            "buffer": buffer,
-        },
         "share": "disabled",
-        "providers": {
+        "provider": {
             "strata": {
-                "package": "@opencode/ai/providers/openai-compatible",
-                "name": "Strata (local)",
-                "settings": {
-                    "baseURL": t.base(),
+                "npm": "@ai-sdk/openai-compatible",
+                "name": "Strust (local)",
+                "options": {
                     "apiKey": t.key,
+                    "baseURL": t.base(),
+                    "name": "Strust (local)",
                 },
                 "models": {
                     t.model.clone(): {
                         "name": display_name(t),
-                        "type": "chat",
-                        "capabilities": {
-                            "tools": true,
-                            "input": input_caps,
-                            "output": ["text"],
-                            "reasoning": {
-                                "supported": reasoning,
-                                "effort": ["low", "medium", "high"],
-                                "toggle": reasoning,
-                            },
-                        },
-                        "compatibility": {
-                            "reasoningField": "reasoning_content",
-                        },
-                        "variants": [
-                            {
-                                "id": "low",
-                                "settings": { "reasoningEffort": "low" },
-                                "body": { "reasoning_budget_tokens": 2048 },
-                            },
-                            {
-                                "id": "none",
-                                "body": { "reasoning_effort": "none" },
-                            },
-                            {
-                                "id": "budget",
-                                "body": { "reasoning_budget_tokens": 4096 },
-                            },
-                        ],
                         "limit": {
                             "context": t.context,
-                            "input": t.input_limit(),
                             "output": t.output_cap(),
                         },
                     }
@@ -609,7 +574,7 @@ fn hermes_env(t: &Target) -> Vec<(String, String)> {
 
 fn limits_opencode(t: &Target) -> Vec<String> {
     vec![
-        format!("The setup needs limit.input (set to {}); without it OpenCode never compacts its conversation.", t.input_limit()),
+        format!("Configured with limit.context={} and limit.output={} under singular provider.strata.", t.context, t.output_cap()),
         "Its first start downloads a plug-in from npm (internet needed once; the first run can take over a minute).".to_string(),
         "In a script or over ssh, run it as: opencode run \"...\" < /dev/null (it waits for typing otherwise).".to_string(),
         "Its system prompt and tools take about 7.4K tokens of the window.".to_string(),
@@ -1122,6 +1087,25 @@ fn merge_continue_models(old: &Value, new: &Value, merged: &mut Value) {
     }
 }
 
+/// Remove any stale legacy `"providers.strata"` entry from OpenCode configs while
+/// preserving unrelated entries under `"providers"`.
+fn cleanup_legacy_opencode_providers(merged: &mut Value) {
+    let Some(obj) = merged.as_object_mut() else {
+        return;
+    };
+    let remove_parent = if let Some(providers) =
+        obj.get_mut("providers").and_then(Value::as_object_mut)
+    {
+        providers.remove("strata");
+        providers.is_empty()
+    } else {
+        false
+    };
+    if remove_parent {
+        obj.remove("providers");
+    }
+}
+
 /// Preserve user-customized output caps (matching `harness.py:_keep_output_cap`).
 /// Older default `OUTPUT_CAP` (4096) is upgraded to the newly computed cap.
 fn keep_output_cap(old: &Value, merged: &mut Value) {
@@ -1129,14 +1113,19 @@ fn keep_output_cap(old: &Value, merged: &mut Value) {
         return;
     };
     let old_providers = old_obj
-        .get("providers")
-        .or_else(|| old_obj.get("provider"))
+        .get("provider")
         .and_then(|p| p.get("strata"))
+        .or_else(|| old_obj.get("providers").and_then(|p| p.get("strata")))
         .and_then(|s| s.get("models"))
         .and_then(Value::as_object);
     if let Some(old_models) = old_providers {
+        let provider_key = if merged_obj.contains_key("provider") {
+            "provider"
+        } else {
+            "providers"
+        };
         let new_models = merged_obj
-            .get_mut("providers")
+            .get_mut(provider_key)
             .and_then(|p| p.get_mut("strata"))
             .and_then(|s| s.get_mut("models"))
             .and_then(Value::as_object_mut);
@@ -1207,6 +1196,9 @@ fn write_rendered_file(
                     merge_continue_models(&old_val, &new_val, &mut merged);
                 }
                 keep_output_cap(&old_val, &mut merged);
+                if harness_id == "opencode" {
+                    cleanup_legacy_opencode_providers(&mut merged);
+                }
                 text = pretty_json(&merged);
                 merged_json = true;
             }
@@ -1707,14 +1699,16 @@ mod tests {
         fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
         let existing = json!({
             "theme": "dark",
-            "providers": {
+            "provider": {
                 "anthropic": {
-                    "name": "Anthropic",
-                    "settings": { "apiKey": "sk-user-keep" }
-                },
+                    "npm": "@ai-sdk/anthropic",
+                    "options": { "apiKey": "sk-user-keep" }
+                }
+            },
+            "providers": {
                 "strata": {
                     "models": {
-                        "qwen4": {
+                        "minicpm5-15b-a2.5b": {
                             "limit": { "output": 12000 }
                         }
                     }
@@ -1726,7 +1720,7 @@ mod tests {
         let results = apply_harness_config_to(
             "opencode",
             "http://127.0.0.1:8080/v1",
-            "qwen4",
+            "minicpm5-15b-a2.5b",
             Some("sk-strust-123"),
             Some(65536),
             true,
@@ -1742,18 +1736,47 @@ mod tests {
         assert_eq!(results[0].backup.as_deref(), Some(bak.as_path()));
 
         let merged: Value = serde_json::from_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
-        // Existing unrelated keys and providers preserved
+        // Existing unrelated keys and singular provider entries preserved
         assert_eq!(merged["theme"], "dark");
-        assert_eq!(merged["providers"]["anthropic"]["settings"]["apiKey"], "sk-user-keep");
-        // New strata provider written
-        assert_eq!(merged["model"], "strata/qwen4");
-        assert_eq!(merged["providers"]["strata"]["settings"]["baseURL"], "http://127.0.0.1:8080/v1");
-        assert_eq!(merged["providers"]["strata"]["settings"]["apiKey"], "sk-strust-123");
-        assert_eq!(merged["providers"]["strata"]["models"]["qwen4"]["capabilities"]["input"], json!(["text", "image"]));
-        // Custom user output cap preserved (not overwritten with 8192)
-        assert_eq!(merged["providers"]["strata"]["models"]["qwen4"]["limit"]["output"], 12000);
+        assert_eq!(merged["provider"]["anthropic"]["options"]["apiKey"], "sk-user-keep");
+        // Stale legacy "providers.strata" (and empty "providers") cleaned up
+        assert!(merged.get("providers").is_none(), "stale providers object should be removed: {merged}");
+        // New singular "provider.strata" written with OpenCode's real schema
+        assert_eq!(merged["model"], "strata/minicpm5-15b-a2.5b");
+        assert_eq!(merged["provider"]["strata"]["npm"], "@ai-sdk/openai-compatible");
+        assert_eq!(merged["provider"]["strata"]["name"], "Strust (local)");
+        assert_eq!(merged["provider"]["strata"]["options"]["baseURL"], "http://127.0.0.1:8080/v1");
+        assert_eq!(merged["provider"]["strata"]["options"]["apiKey"], "sk-strust-123");
+        assert_eq!(merged["provider"]["strata"]["options"]["name"], "Strust (local)");
+        assert_eq!(
+            merged["provider"]["strata"]["models"]["minicpm5-15b-a2.5b"]["name"],
+            "MiniCPM5-15B-A2.5B (Strust, local)"
+        );
+        assert_eq!(
+            merged["provider"]["strata"]["models"]["minicpm5-15b-a2.5b"]["limit"]["context"],
+            65536
+        );
+        // Custom user output cap preserved from legacy providers.strata (not overwritten with 8192)
+        assert_eq!(
+            merged["provider"]["strata"]["models"]["minicpm5-15b-a2.5b"]["limit"]["output"],
+            12000
+        );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn display_name_recognizes_models_and_falls_back_to_model_id() {
+        let name_for = |model: &str| {
+            let t = Target::new("http://127.0.0.1:8080", None, model, None, false);
+            display_name(&t)
+        };
+        assert_eq!(name_for("minicpm5-15b-a2.5b"), "MiniCPM5-15B-A2.5B (Strust, local)");
+        assert_eq!(name_for("glimmer-latest"), "Tencent Hy4-Flash (Strust, local)");
+        assert_eq!(name_for("ling32-air"), "Ling-3.2-Air (Strust, local)");
+        assert_eq!(name_for("hy4-flash"), "Tencent Hy4-Flash (Strust, local)");
+        assert_eq!(name_for("hy4-preview"), "Tencent Hy4-Flash (Strust, local)");
+        assert_eq!(name_for("my-custom-model"), "my-custom-model (Strust, local)");
     }
 
     #[test]
