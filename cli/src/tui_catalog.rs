@@ -717,12 +717,12 @@ pub fn detect_hardware_summary() -> HardwareSummary {
         .unwrap_or_else(|| PathBuf::from("."));
     let disk_free_gb = detect_disk_free_gb(&probe_path);
 
-    let (gpu_name, vendor, vram_mib, unified) = if let Some(first) = gpus.first() {
+    let (gpu_name, vendor, vram_mib, unified) = if let Some(primary) = pick_primary_gpu(&gpus) {
         (
-            first.name.clone(),
-            first.vendor.clone(),
-            first.vram_mib,
-            first.unified,
+            primary.name.clone(),
+            primary.vendor.clone(),
+            primary.vram_mib,
+            primary.unified,
         )
     } else {
         ("CPU fallback".to_string(), "cpu".to_string(), 0, false)
@@ -745,65 +745,152 @@ pub fn detect_hardware_summary() -> HardwareSummary {
     }
 }
 
+fn pick_primary_gpu(gpus: &[GpuCard]) -> Option<&GpuCard> {
+    gpus.iter().max_by_key(|c| c.vram_mib)
+}
+
+fn parse_rocm_gpu_index(line: &str) -> Option<usize> {
+    let trimmed = line.trim();
+    let rest = trimmed.strip_prefix("GPU[")?;
+    let (idx_str, _) = rest.split_once(']')?;
+    idx_str.trim().parse::<usize>().ok()
+}
+
+fn parse_rocm_product_names(text: &str) -> BTreeMap<usize, String> {
+    let mut names = BTreeMap::new();
+    let mut fallback_idx = 0usize;
+    for line in text.lines() {
+        if let Some((_, rhs)) = line.split_once("Card Series:") {
+            let name = rhs.trim();
+            if !name.is_empty() {
+                let idx = parse_rocm_gpu_index(line).unwrap_or(fallback_idx);
+                names.insert(idx, name.to_string());
+                fallback_idx = idx + 1;
+            }
+        }
+    }
+    names
+}
+
+fn parse_rocm_vram_mib(text: &str) -> BTreeMap<usize, u64> {
+    let mut vrams = BTreeMap::new();
+    let mut fallback_idx = 0usize;
+    for line in text.lines() {
+        if let Some((_, rhs)) = line.split_once("VRAM Total Memory (B):") {
+            if let Ok(bytes) = rhs.trim().parse::<u64>() {
+                let idx = parse_rocm_gpu_index(line).unwrap_or(fallback_idx);
+                vrams.insert(idx, bytes / (1024 * 1024));
+                fallback_idx = idx + 1;
+            }
+        }
+    }
+    vrams
+}
+
+fn parse_rocm_pci_buses(text: &str) -> BTreeMap<usize, String> {
+    let mut buses = BTreeMap::new();
+    let mut fallback_idx = 0usize;
+    for line in text.lines() {
+        if let Some((_, rhs)) = line.split_once("PCI Bus:") {
+            let bus = rhs.trim().to_ascii_lowercase();
+            if !bus.is_empty() {
+                let idx = parse_rocm_gpu_index(line).unwrap_or(fallback_idx);
+                buses.insert(idx, bus);
+                fallback_idx = idx + 1;
+            }
+        }
+    }
+    buses
+}
+
+fn build_rocm_cards(
+    product_text: &str,
+    mem_text: Option<&str>,
+    bus_text: Option<&str>,
+    sysfs_by_slot: &BTreeMap<String, u64>,
+) -> Vec<GpuCard> {
+    let names = parse_rocm_product_names(product_text);
+    let mem_vrams = mem_text.map(parse_rocm_vram_mib).unwrap_or_default();
+    let buses = bus_text.map(parse_rocm_pci_buses).unwrap_or_default();
+
+    names
+        .into_iter()
+        .map(|(idx, name)| {
+            let vram_mib = mem_vrams
+                .get(&idx)
+                .copied()
+                .filter(|&v| v > 0)
+                .or_else(|| {
+                    buses
+                        .get(&idx)
+                        .and_then(|slot| sysfs_by_slot.get(slot).copied())
+                })
+                .unwrap_or(0);
+            GpuCard {
+                index: idx,
+                vendor: "amd".to_string(),
+                name: format!("{name} (ROCm/HIP)"),
+                vram_mib,
+                unified: false,
+            }
+        })
+        .collect()
+}
+
 fn detect_rocm_gpus() -> Vec<GpuCard> {
-    let mut cards = Vec::new();
     let Ok(out) = Command::new("rocm-smi")
         .args(["--showproductname"])
         .output()
     else {
-        return cards;
+        return Vec::new();
     };
     if !out.status.success() {
-        return cards;
+        return Vec::new();
     }
     let text = String::from_utf8_lossy(&out.stdout);
-    let vrams = read_sysfs_amd_vram_mib();
-    let mut idx = 0usize;
-    for line in text.lines() {
-        if line.contains("Card Series:") {
-            if let Some((_, rhs)) = line.split_once("Card Series:") {
-                let name = rhs.trim();
-                if !name.is_empty() {
-                    cards.push(GpuCard {
-                        index: idx,
-                        vendor: "amd".to_string(),
-                        name: format!("{name} (ROCm/HIP)"),
-                        vram_mib: vrams.get(idx).copied().unwrap_or(0),
-                        unified: false,
-                    });
-                    idx += 1;
-                }
-            }
-        }
-    }
-    if !cards.is_empty() && cards.iter().all(|c| c.vram_mib == 0) {
-        if let Ok(mem_out) = Command::new("rocm-smi")
-            .args(["--showmeminfo", "vram"])
+    let mem_text = Command::new("rocm-smi")
+        .args(["--showmeminfo", "vram"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+    let needs_bus_fallback = mem_text
+        .as_deref()
+        .is_none_or(|t| parse_rocm_vram_mib(t).is_empty());
+    let (bus_text, sysfs_by_slot) = if needs_bus_fallback {
+        let bt = Command::new("rocm-smi")
+            .args(["--showbus"])
             .output()
-        {
-            if mem_out.status.success() {
-                let mtext = String::from_utf8_lossy(&mem_out.stdout);
-                let mut i = 0usize;
-                for line in mtext.lines() {
-                    if line.contains("VRAM Total Memory (B):") {
-                        if let Some((_, rhs)) = line.split_once("VRAM Total Memory (B):") {
-                            if let Ok(bytes) = rhs.trim().parse::<u64>() {
-                                if let Some(card) = cards.get_mut(i) {
-                                    card.vram_mib = bytes / (1024 * 1024);
-                                }
-                                i += 1;
-                            }
-                        }
-                    }
-                }
-            }
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+        (bt, read_sysfs_amd_vram_by_pci_slot())
+    } else {
+        (None, BTreeMap::new())
+    };
+    let mut cards = build_rocm_cards(
+        &text,
+        mem_text.as_deref(),
+        bus_text.as_deref(),
+        &sysfs_by_slot,
+    );
+    // If `rocm-smi` gave product names but neither `--showmeminfo` nor `--showbus`
+    // matched a PCI slot, fall back to the largest card only when there is a single GPU.
+    if cards.len() == 1 && cards[0].vram_mib == 0 {
+        let sysfs = if sysfs_by_slot.is_empty() {
+            read_sysfs_amd_vram_by_pci_slot()
+        } else {
+            sysfs_by_slot
+        };
+        if let Some(&vram) = sysfs.values().max() {
+            cards[0].vram_mib = vram;
         }
     }
     cards
 }
 
-fn read_sysfs_amd_vram_mib() -> Vec<u64> {
-    let mut out = Vec::new();
+fn read_sysfs_amd_vram_by_pci_slot() -> BTreeMap<String, u64> {
+    let mut out = BTreeMap::new();
     let Ok(entries) = fs::read_dir("/sys/class/drm") else {
         return out;
     };
@@ -824,10 +911,21 @@ fn read_sysfs_amd_vram_mib() -> Vec<u64> {
         if !vendor.trim().eq_ignore_ascii_case("0x1002") {
             continue;
         }
-        if let Ok(raw) = fs::read_to_string(dev.join("mem_info_vram_total")) {
-            if let Ok(bytes) = raw.trim().parse::<u64>() {
-                out.push(bytes / (1024 * 1024));
-            }
+        let Ok(raw) = fs::read_to_string(dev.join("mem_info_vram_total")) else {
+            continue;
+        };
+        let Ok(bytes) = raw.trim().parse::<u64>() else {
+            continue;
+        };
+        let Ok(uevent) = fs::read_to_string(dev.join("uevent")) else {
+            continue;
+        };
+        if let Some(slot) = uevent
+            .lines()
+            .find_map(|line| line.strip_prefix("PCI_SLOT_NAME="))
+            .map(|s| s.trim().to_ascii_lowercase())
+        {
+            out.insert(slot, bytes / (1024 * 1024));
         }
     }
     out
@@ -1118,6 +1216,45 @@ mod tests {
             ..Default::default()
         };
         assert!(partial.headline().contains("6.1 GB left"));
+    }
+
+    #[test]
+    fn rocm_dual_gpu_vram_matches_gpu_index_and_picks_largest() {
+        let products = "\
+GPU[0]\t\t: Card Series: \t\tAMD Radeon RX 9060 XT
+GPU[1]\t\t: Card Series: \t\tAMD Ryzen 9 7950X 16-Core Processor
+";
+        let mem = "\
+GPU[0]\t\t: VRAM Total Memory (B): 17095983104
+GPU[1]\t\t: VRAM Total Memory (B): 536870912
+";
+        let buses = "\
+GPU[0]\t\t: PCI Bus: 0000:03:00.0
+GPU[1]\t\t: PCI Bus: 0000:73:00.0
+";
+        // Sysfs card0 is the APU and card1 is the dGPU (reversed order vs rocm-smi).
+        let mut sysfs_by_slot = BTreeMap::new();
+        sysfs_by_slot.insert("0000:73:00.0".to_string(), 512);
+        sysfs_by_slot.insert("0000:03:00.0".to_string(), 16304);
+
+        // Path 1: rocm-smi --showmeminfo vram maps directly by GPU[idx].
+        let cards_mem = build_rocm_cards(products, Some(mem), None, &sysfs_by_slot);
+        assert_eq!(cards_mem.len(), 2);
+        assert!(cards_mem[0].name.contains("RX 9060 XT"));
+        assert_eq!(cards_mem[0].vram_mib, 16304);
+        assert!(cards_mem[1].name.contains("7950X"));
+        assert_eq!(cards_mem[1].vram_mib, 512);
+
+        // Path 2: PCI bus fallback maps sysfs VRAM by PCI slot name (not card order).
+        let cards_bus = build_rocm_cards(products, None, Some(buses), &sysfs_by_slot);
+        assert_eq!(cards_bus[0].vram_mib, 16304);
+        assert_eq!(cards_bus[1].vram_mib, 512);
+
+        // Even if APU appeared first, primary GPU picks the card with the largest VRAM.
+        let reversed = vec![cards_mem[1].clone(), cards_mem[0].clone()];
+        let primary = pick_primary_gpu(&reversed).unwrap();
+        assert!(primary.name.contains("RX 9060 XT"));
+        assert_eq!(primary.vram_mib, 16304);
     }
 
     #[test]

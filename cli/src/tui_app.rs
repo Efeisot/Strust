@@ -1785,15 +1785,8 @@ fn handle_modal_key(state: &mut AppState, key: KeyEvent) -> PendingAction {
                             } else {
                                 collapsed.insert(row.key);
                             }
-                        } else if row.installed {
+                        } else {
                             apply_model_picker_selection(state, &row);
-                        } else if let Some(ref id) = row.curated_id {
-                            state.set_status(
-                                format!(
-                                    "'{id}' is not installed — press 'd' to download it, or 'o' to enter a local file path."
-                                ),
-                                C_AMBER,
-                            );
                         }
                     }
                     PendingAction::None
@@ -2125,24 +2118,37 @@ fn handle_home_key(state: &mut AppState, key: KeyEvent) -> PendingAction {
 }
 
 fn apply_model_picker_selection(state: &mut AppState, row: &ModelPickerRow) {
+    let prev_family = state.editor_config.family.clone();
     if !row.family.is_empty() && row.family != "local" {
         state.editor_config.family = Some(row.family.clone());
     }
-    if let Some(ref cid) = row.curated_id {
-        state.editor_config.model = Some(cid.clone());
+    if state.editor_config.family != prev_family {
+        state.hf_loras.clear();
+        state.hf_loras_family = None;
+        state.hf_loras_error = None;
+        state.extras_selected = 0;
+    }
+    let selected_id = if let Some(ref cid) = row.curated_id {
+        cid.clone()
     } else {
-        let stem = Path::new(&row.label)
+        Path::new(&row.label)
             .file_stem()
             .and_then(|s| s.to_str())
-            .unwrap_or(&row.label);
-        state.editor_config.model = Some(stem.to_string());
-    }
-    if let Some(ref lp) = row.local_path {
-        state.editor_config.model_path = Some(lp.clone());
-    }
+            .unwrap_or(&row.label)
+            .to_string()
+    };
+    state.editor_config.model = Some(selected_id.clone());
+    state.editor_config.model_path = row.local_path.clone();
     state.editor_dirty = true;
     state.modal = AppModal::None;
-    state.set_status(format!("Selected model '{}'.", row.label), C_ACCENT);
+    if row.installed || row.local_path.is_some() {
+        state.set_status(format!("Selected model '{}'.", row.label), C_ACCENT);
+    } else {
+        state.set_status(
+            format!("Selected {selected_id} (will download on launch)"),
+            C_AMBER,
+        );
+    }
 }
 
 fn handle_editor_key(state: &mut AppState, key: KeyEvent) -> PendingAction {
@@ -3110,8 +3116,300 @@ pub fn run_prelaunch_test(name: &str, cfg: &PresetConfig) -> PreLaunchReport {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LaunchAssetField {
+    Model,
+    DraftModel,
+    VisionMmproj,
+    Lora,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MissingLaunchAsset {
+    field: LaunchAssetField,
+    download_id: String,
+    label: String,
+    match_repo: Option<String>,
+    default_file: Option<String>,
+}
+
+fn resolve_local_path_for_target(
+    local: &LocalAssets,
+    id: &str,
+    repo: Option<&str>,
+    default_file: Option<&str>,
+) -> Option<String> {
+    if let Some(p) = find_installed_path_for_id(local, id) {
+        return Some(p);
+    }
+    if let Some(r) = repo {
+        if let Some((_, repo_name)) = r.rsplit_once('/') {
+            if !repo_name.is_empty() {
+                if let Some(p) = find_installed_path_for_id(local, repo_name) {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    if let Some(fname) =
+        default_file.filter(|f| !f.contains('*') && !f.contains('?') && !f.contains('/'))
+    {
+        let fname_low = fname.to_ascii_lowercase();
+        if let Some(p) = local
+            .models
+            .iter()
+            .chain(&local.drafters)
+            .chain(&local.loras)
+            .find(|a| {
+                a.path
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .ends_with(&fname_low)
+            })
+            .map(|a| a.path.to_string_lossy().to_string())
+        {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn apply_resolved_launch_asset(
+    cfg: &mut PresetConfig,
+    field: LaunchAssetField,
+    local_path: String,
+) {
+    match field {
+        LaunchAssetField::Model => {
+            cfg.model_path = Some(local_path);
+        }
+        LaunchAssetField::DraftModel => {
+            cfg.draft_model = Some(local_path);
+            if cfg.drafting.is_none() {
+                cfg.drafting = Some("on".to_string());
+            }
+        }
+        LaunchAssetField::VisionMmproj => {
+            cfg.vision_mmproj = Some(local_path);
+            cfg.vision = Some("on".to_string());
+        }
+        LaunchAssetField::Lora => {
+            cfg.lora = Some(local_path);
+        }
+    }
+}
+
+fn inspect_extra_launch_asset(
+    field: LaunchAssetField,
+    raw_value: Option<&str>,
+    local: &LocalAssets,
+) -> (Option<String>, Option<MissingLaunchAsset>) {
+    let Some(val) = raw_value.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (None, None);
+    };
+    if val.eq_ignore_ascii_case("auto") || val.eq_ignore_ascii_case("none") {
+        return (None, None);
+    }
+
+    if let Some(stripped) = val
+        .strip_prefix("hf:")
+        .or_else(|| val.strip_prefix("HF:"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(entry) = downloads::find_catalog_entry(stripped) {
+            if let Some(lp) = resolve_local_path_for_target(
+                local,
+                entry.id,
+                Some(entry.repo),
+                entry.default_file,
+            ) {
+                return (Some(lp), None);
+            }
+            return (
+                None,
+                Some(MissingLaunchAsset {
+                    field,
+                    download_id: entry.id.to_string(),
+                    label: entry.id.to_string(),
+                    match_repo: Some(entry.repo.to_string()),
+                    default_file: entry.default_file.map(ToString::to_string),
+                }),
+            );
+        }
+        if let Some(lp) = resolve_local_path_for_target(local, stripped, Some(stripped), None) {
+            return (Some(lp), None);
+        }
+        return (
+            None,
+            Some(MissingLaunchAsset {
+                field,
+                download_id: stripped.to_string(),
+                label: val.to_string(),
+                match_repo: Some(stripped.to_string()),
+                default_file: None,
+            }),
+        );
+    }
+
+    if Path::new(val).exists() {
+        return (None, None);
+    }
+
+    if let Some(entry) = downloads::find_catalog_entry(val) {
+        if let Some(lp) =
+            resolve_local_path_for_target(local, entry.id, Some(entry.repo), entry.default_file)
+        {
+            return (Some(lp), None);
+        }
+        return (
+            None,
+            Some(MissingLaunchAsset {
+                field,
+                download_id: entry.id.to_string(),
+                label: entry.id.to_string(),
+                match_repo: Some(entry.repo.to_string()),
+                default_file: entry.default_file.map(ToString::to_string),
+            }),
+        );
+    }
+
+    (None, None)
+}
+
+/// Inspect a preset config against `local`: resolves any already-downloaded catalog/`hf:` paths
+/// immediately into `cfg`, and returns any assets that still need to be downloaded.
+fn prepare_launch_assets(cfg: &mut PresetConfig, local: &LocalAssets) -> (bool, Vec<MissingLaunchAsset>) {
+    let mut changed = false;
+    let mut missing = Vec::new();
+
+    // 1. Model: if `model_path` is unset or does not exist on disk and `model` is a catalog ID.
+    let model_path_missing = cfg
+        .model_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_none_or(|p| !Path::new(p).exists());
+    if model_path_missing {
+        if let Some(model_id) = cfg.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(entry) = downloads::find_catalog_entry(model_id) {
+                if let Some(lp) = resolve_local_path_for_target(
+                    local,
+                    entry.id,
+                    Some(entry.repo),
+                    entry.default_file,
+                ) {
+                    apply_resolved_launch_asset(cfg, LaunchAssetField::Model, lp);
+                    changed = true;
+                } else {
+                    missing.push(MissingLaunchAsset {
+                        field: LaunchAssetField::Model,
+                        download_id: entry.id.to_string(),
+                        label: entry.id.to_string(),
+                        match_repo: Some(entry.repo.to_string()),
+                        default_file: entry.default_file.map(ToString::to_string),
+                    });
+                }
+            }
+        }
+    }
+
+    // 2. Extras: `draft_model`, `vision_mmproj`, `lora`.
+    let extras = [
+        (LaunchAssetField::DraftModel, cfg.draft_model.clone()),
+        (LaunchAssetField::VisionMmproj, cfg.vision_mmproj.clone()),
+        (LaunchAssetField::Lora, cfg.lora.clone()),
+    ];
+    for (field, raw) in extras {
+        let (resolved, need_dl) = inspect_extra_launch_asset(field, raw.as_deref(), local);
+        if let Some(lp) = resolved {
+            apply_resolved_launch_asset(cfg, field, lp);
+            changed = true;
+        }
+        if let Some(item) = need_dl {
+            missing.push(item);
+        }
+    }
+
+    (changed, missing)
+}
+
+fn ensure_preset_assets_downloaded(preset: &mut Preset) -> Result<bool, String> {
+    let local = scan_local_assets();
+    let (mut changed, missing) = prepare_launch_assets(&mut preset.config, &local);
+
+    if !missing.is_empty() {
+        let mut stdout = io::stdout();
+        let _ = execute!(stdout, crossterm::cursor::Show);
+        println!(
+            "Strust Launch — Downloading {} missing asset(s) for '{}'...\n",
+            missing.len(),
+            preset.name
+        );
+        let _ = stdout.flush();
+
+        let mut downloaded_ids = BTreeSet::new();
+        for (idx, item) in missing.iter().enumerate() {
+            if !downloaded_ids.insert(item.download_id.to_ascii_lowercase()) {
+                continue;
+            }
+            println!(
+                "[{}/{}] Fetching '{}'...",
+                idx + 1,
+                missing.len(),
+                item.label
+            );
+            let _ = stdout.flush();
+            let args = [OsString::from("get"), OsString::from(&item.download_id)];
+            let code = downloads::run(&args).unwrap_or(ExitCode::from(1));
+            if code != ExitCode::SUCCESS {
+                return Err(format!(
+                    "failed to download '{}' (exit {code:?})",
+                    item.label
+                ));
+            }
+            println!();
+        }
+
+        let refreshed = scan_local_assets();
+        for item in &missing {
+            if let Some(lp) = resolve_local_path_for_target(
+                &refreshed,
+                &item.download_id,
+                item.match_repo.as_deref(),
+                item.default_file.as_deref(),
+            ) {
+                apply_resolved_launch_asset(&mut preset.config, item.field, lp);
+                changed = true;
+            } else if item.field == LaunchAssetField::Model {
+                return Err(format!(
+                    "downloaded '{}', but could not locate its local file on disk",
+                    item.label
+                ));
+            }
+        }
+    }
+
+    if changed {
+        if let Ok(mut store) = PresetStore::load() {
+            if store.upsert(preset.clone()).is_ok() {
+                let _ = store.touch_used(&preset.name);
+                let _ = store.save();
+            }
+        }
+    }
+
+    Ok(changed)
+}
+
 /// Spawn `strust serve` with piped stdout/stderr and hand off the terminal to the live Monitor TUI.
 pub fn launch_preset_with_monitor(preset: &Preset) -> ExitCode {
+    let mut launch_preset = preset.clone();
+    if let Err(err) = ensure_preset_assets_downloaded(&mut launch_preset) {
+        eprintln!("strust launch: {err}");
+        return ExitCode::from(1);
+    }
+
     let exe = match std::env::current_exe() {
         Ok(p) => p,
         Err(err) => {
@@ -3120,7 +3418,7 @@ pub fn launch_preset_with_monitor(preset: &Preset) -> ExitCode {
         }
     };
     let mut serve_args = vec![OsString::from("serve")];
-    serve_args.extend(preset.config.build_serve_args());
+    serve_args.extend(launch_preset.config.build_serve_args());
 
     let mut cmd = Command::new(&exe);
     cmd.args(&serve_args)
@@ -3161,19 +3459,19 @@ pub fn launch_preset_with_monitor(preset: &Preset) -> ExitCode {
     }
     drop(tx);
 
-    let url = monitor_url_for_config(&preset.config);
-    let api_key = if preset.config.no_key {
+    let url = monitor_url_for_config(&launch_preset.config);
+    let api_key = if launch_preset.config.no_key {
         None
     } else {
-        preset.config.api_key.clone()
+        launch_preset.config.api_key.clone()
     };
-    let title = format!("Strust — {}", preset.name);
+    let title = format!("Strust — {}", launch_preset.name);
 
     run_tui_monitor(MonitorLaunchConfig {
         url,
         api_key,
         title,
-        preset_name: Some(preset.name.clone()),
+        preset_name: Some(launch_preset.name.clone()),
         child: Some(child),
         log_rx: Some(rx),
     })
@@ -3327,7 +3625,11 @@ pub fn run_tui_app() -> ExitCode {
             PendingAction::None => continue,
             PendingAction::LaunchPreset(preset) => {
                 let code = launch_preset_with_monitor(&preset);
+                if let Ok(reloaded) = PresetStore::load() {
+                    state.store = reloaded;
+                }
                 state.refresh_local_inventory();
+                state.sync_presets_from_store(Some(&preset.name));
                 state.screen = AppScreen::Home;
                 let color = if code == ExitCode::SUCCESS {
                     C_ACCENT
@@ -4965,7 +5267,7 @@ fn render_modal(f: &mut Frame, area: Rect, state: &AppState) {
             let hint = Paragraph::new(vec![
                 Line::from(Span::styled(detail, Style::default().fg(C_MUTED))),
                 Line::from(Span::styled(
-                    "↑/↓ Select · ←/→ Collapse/Expand · Enter Select Installed · d Download · o Custom Path · Esc Cancel",
+                    "↑/↓ Select · ←/→ Collapse/Expand · Enter Select · d Download · o Custom Path · Esc Cancel",
                     Style::default().fg(C_CYAN),
                 )),
             ]);
@@ -5508,6 +5810,8 @@ mod tests {
         assert!(text.contains("Model Tree Picker"));
         assert!(text.contains("VRAM Fit"));
         assert!(text.contains("Installed") || text.contains("Download"));
+        assert!(text.contains("Enter Select · d Download"));
+        assert!(!text.contains("Enter Select Installed"));
 
         // Find a non-installed curated entry and verify `d` triggers DownloadAndSelect.
         let rows = build_model_picker_rows(&state.catalog, &state.local, &BTreeSet::new());
@@ -5515,11 +5819,78 @@ mod tests {
             .iter()
             .position(|r| !r.is_group && !r.installed && r.curated_id.is_some())
             .expect("expected at least one non-installed curated model");
+        let target_row = rows[non_inst_idx].clone();
         if let AppModal::ModelPicker { selected, .. } = &mut state.modal {
             *selected = non_inst_idx;
         }
         let act = handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
         assert!(matches!(act, PendingAction::DownloadAndSelect { .. }));
+
+        // Re-open ModelPicker and verify `Enter` selects the un-downloaded model directly
+        // with `model_path = None` and sets `family` so Menu 5 Extras shows its add-ons.
+        state.modal = AppModal::ModelPicker {
+            selected: non_inst_idx,
+            collapsed: BTreeSet::new(),
+        };
+        let enter_act = handle_key_event(&mut state, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(enter_act, PendingAction::None));
+        assert!(matches!(state.modal, AppModal::None));
+        assert_eq!(state.editor_config.family.as_deref(), Some(target_row.family.as_str()));
+        assert_eq!(state.editor_config.model.as_deref(), target_row.curated_id.as_deref());
+        assert!(state.editor_config.model_path.is_none());
+        let status_msg = state.status_msg.as_ref().map(|(s, _)| s.as_str()).unwrap_or("");
+        assert!(status_msg.contains("will download on launch"), "unexpected status: {status_msg}");
+    }
+
+    #[test]
+    fn prepare_launch_assets_detects_missing_model_and_hf_extras_and_resolves_local() {
+        let local = sample_local_assets();
+
+        // Missing catalog model + `hf:` extras + non-installed catalog ID extra.
+        let mut cfg = PresetConfig::default();
+        cfg.family = Some("qwen4".to_string());
+        cfg.model = Some("qwen4-compact".to_string());
+        cfg.model_path = None;
+        cfg.draft_model = Some("hf:example/qwen4-draft".to_string());
+        cfg.vision_mmproj = Some("dsv41-vision".to_string());
+        cfg.lora = Some("hf:example/qwen4-lora".to_string());
+
+        let (changed, missing) = prepare_launch_assets(&mut cfg, &local);
+        assert!(!changed);
+        assert_eq!(missing.len(), 4);
+        assert_eq!(missing[0].field, LaunchAssetField::Model);
+        assert_eq!(missing[0].download_id, "qwen4-compact");
+        assert_eq!(missing[1].field, LaunchAssetField::DraftModel);
+        assert_eq!(missing[1].download_id, "example/qwen4-draft");
+        assert_eq!(missing[2].field, LaunchAssetField::VisionMmproj);
+        assert_eq!(missing[2].download_id, "dsv41-vision");
+        assert_eq!(missing[3].field, LaunchAssetField::Lora);
+        assert_eq!(missing[3].download_id, "example/qwen4-lora");
+
+        // When a catalog model IS present locally (even with model_path = None), resolve without downloading.
+        let mut local_with_id = local;
+        local_with_id.models.push(LocalAsset {
+            name: "MiniCPM5-15B-A2.5B-Q4_K_M.gguf".to_string(),
+            category: Category::Models,
+            format: "gguf".to_string(),
+            path: PathBuf::from("/models/minicpm5-q4/MiniCPM5-15B-A2.5B-Q4_K_M.gguf"),
+            bytes: 9 * 1024 * 1024 * 1024,
+            family: Some("minicpm5".to_string()),
+            lora_rank: None,
+            lora_alpha: None,
+            base_model: None,
+        });
+        let mut cfg_local = PresetConfig::default();
+        cfg_local.model = Some("minicpm5-q4".to_string());
+        cfg_local.model_path = None;
+        cfg_local.lora = Some("auto".to_string());
+        let (changed_local, missing_local) = prepare_launch_assets(&mut cfg_local, &local_with_id);
+        assert!(changed_local);
+        assert!(missing_local.is_empty());
+        assert_eq!(
+            cfg_local.model_path.as_deref(),
+            Some("/models/minicpm5-q4/MiniCPM5-15B-A2.5B-Q4_K_M.gguf")
+        );
     }
 
     #[test]

@@ -701,7 +701,7 @@ impl PresetConfig {
                 fields: vec![
                     SettingField {
                         id: "model",
-                        label: "Model size",
+                        label: "Model select",
                         help: "Catalog quantization/build name (e.g. Q4_K_M, Q8_0, IQ3_XXS, UD-Q4_K_XL).",
                         kind: SettingKind::Text,
                         experimental: false,
@@ -3374,6 +3374,8 @@ mod tests {
         );
         // Family is auto-inferred / kept on PresetConfig, not cluttered into Menu 1 UI.
         assert!(!secs[0].fields.iter().any(|f| f.id == "family"));
+        assert_eq!(secs[0].fields[0].id, "model");
+        assert_eq!(secs[0].fields[0].label, "Model select");
         // Harness connect lives post-launch in Monitor [7] Connect; kept on PresetConfig for JSON compat.
         assert!(!secs[8].fields.iter().any(|f| f.id == "harness"));
         let compat: PresetConfig = serde_json::from_str(r#"{"harness":"claude-code"}"#).unwrap();
