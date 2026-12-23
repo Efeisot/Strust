@@ -310,19 +310,19 @@ mod tests {
 
         let feed = json!({
             "schema_version": 1,
-            "app": {"version": "0.2.39"},
-            "control": {"linux-x86_64": {"version": "0.1.91"}},
+            "app": {"version": "0.2.41"},
+            "control": {"linux-x86_64": {"version": "0.1.93"}},
             "engine": [
                 {"platform": "linux-x86_64", "backend": "hip", "version": "0.1.90"},
-                {"platform": "linux-x86_64", "backend": "cuda", "version": "0.1.91"}
+                {"platform": "linux-x86_64", "backend": "cuda", "version": "0.1.93"}
             ]
         });
         let report = evaluate_feed("test://feed", &feed).unwrap();
-        assert_eq!(report.current_product, "0.2.38");
-        assert_eq!(report.current_build, "0.1.90");
-        assert_eq!(report.latest_product.as_deref(), Some("0.2.39"));
-        assert_eq!(report.latest_control.as_deref(), Some("0.1.91"));
-        assert_eq!(report.latest_engine.as_deref(), Some("0.1.91"));
+        assert_eq!(report.current_product, PRODUCT_VERSION);
+        assert_eq!(report.current_build, BUILD_VERSION);
+        assert_eq!(report.latest_product.as_deref(), Some("0.2.41"));
+        assert_eq!(report.latest_control.as_deref(), Some("0.1.93"));
+        assert_eq!(report.latest_engine.as_deref(), Some("0.1.93"));
         assert!(report.product_update_available);
         assert!(report.engine_update_available);
         assert!(report.update_available);

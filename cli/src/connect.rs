@@ -211,6 +211,8 @@ fn display_name(t: &Target) -> String {
         "Ling-3.2-Air (Strust, local)".to_string()
     } else if m.starts_with("nemochonk") {
         "NemoChonk-Nano-95B-A7B (Strust, local)".to_string()
+    } else if m.starts_with("deepseek41") || m.starts_with("dsv41") || m.starts_with("deepseek-v4.1") {
+        "DeepSeek-V4.1-Flash-1214 (Strust, local)".to_string()
     } else if m.starts_with("qwen3.6") || m.starts_with("qwen36") {
         "Qwen3.6-35B-A3B (Strust, local)".to_string()
     } else if m.starts_with("ornith-1.5") {
@@ -1776,6 +1778,9 @@ mod tests {
         assert_eq!(name_for("ling32-air"), "Ling-3.2-Air (Strust, local)");
         assert_eq!(name_for("hy4-flash"), "Tencent Hy4-Flash (Strust, local)");
         assert_eq!(name_for("hy4-preview"), "Tencent Hy4-Flash (Strust, local)");
+        assert_eq!(name_for("deepseek41"), "DeepSeek-V4.1-Flash-1214 (Strust, local)");
+        assert_eq!(name_for("dsv41-gsq-iq1-s"), "DeepSeek-V4.1-Flash-1214 (Strust, local)");
+        assert_eq!(name_for("deepseek-v4.1-flash-1214"), "DeepSeek-V4.1-Flash-1214 (Strust, local)");
         assert_eq!(name_for("my-custom-model"), "my-custom-model (Strust, local)");
     }
 

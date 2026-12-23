@@ -432,6 +432,128 @@ pub const CATALOG: &[CatalogEntry] = &[
         format: "safetensors",
         notes: "Mistral NemoChonk-Nano-95B-A7B original BF16+MXFP4",
     },
+    CatalogEntry {
+        id: "nemochonk-gsq-2.75",
+        category: Category::Models,
+        repo: "strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata",
+        family: "nemochonk",
+        default_file: Some("NemoChonk-Nano-95B-A7B-GSQ-RCO-2.75.gguf"),
+        approx_gb: Some(31.71),
+        harness: None,
+        format: "gguf",
+        notes: "NemoChonk-Nano-95B-A7B GSQ-RCO 2.75-bit GGUF (pending public URL)",
+    },
+    CatalogEntry {
+        id: "nemochonk-gsq-3.0",
+        category: Category::Models,
+        repo: "strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata",
+        family: "nemochonk",
+        default_file: Some("NemoChonk-Nano-95B-A7B-GSQ-RCO-3.0.gguf"),
+        approx_gb: Some(34.47),
+        harness: None,
+        format: "gguf",
+        notes: "NemoChonk-Nano-95B-A7B GSQ-RCO 3.0-bit GGUF (pending public URL)",
+    },
+    CatalogEntry {
+        id: "nemochonk-gsq-3.25",
+        category: Category::Models,
+        repo: "strata-engine/NemoChonk-Nano-95B-A7B-Preview-Strata",
+        family: "nemochonk",
+        default_file: Some("NemoChonk-Nano-95B-A7B-GSQ-RCO-3.25.gguf"),
+        approx_gb: Some(37.22),
+        harness: None,
+        format: "gguf",
+        notes: "NemoChonk-Nano-95B-A7B GSQ-RCO 3.25-bit GGUF (pending public URL)",
+    },
+    // --- Models: DeepSeek-V4.1-Flash-1214 (v0.2.40 official 5-shard GSQ-RCO GGUF) ---
+    CatalogEntry {
+        id: "dsv41-gsq-iq1-s",
+        category: Category::Models,
+        repo: "ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF",
+        family: "deepseek41",
+        default_file: Some("DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_S-0000*-of-00005.gguf"),
+        approx_gb: Some(96.71),
+        harness: None,
+        format: "gguf",
+        notes: "DeepSeek-V4.1-Flash-1214 GSQ-RCO IQ1_S (1.50 bpw, 5-shard; default)",
+    },
+    CatalogEntry {
+        id: "dsv41-gsq-iq1-m",
+        category: Category::Models,
+        repo: "ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF",
+        family: "deepseek41",
+        default_file: Some("DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M-0000*-of-00005.gguf"),
+        approx_gb: Some(112.73),
+        harness: None,
+        format: "gguf",
+        notes: "DeepSeek-V4.1-Flash-1214 GSQ-RCO IQ1_M (1.75 bpw, 5-shard)",
+    },
+    CatalogEntry {
+        id: "dsv41-gsq-iq2-xxs",
+        category: Category::Models,
+        repo: "ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF",
+        family: "deepseek41",
+        default_file: Some("DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-0000*-of-00005.gguf"),
+        approx_gb: Some(129.27),
+        harness: None,
+        format: "gguf",
+        notes: "DeepSeek-V4.1-Flash-1214 GSQ-RCO IQ2_XXS (2.00 bpw, 5-shard)",
+    },
+    CatalogEntry {
+        id: "dsv41-engram-iq4",
+        category: Category::Models,
+        repo: "ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF",
+        family: "deepseek41",
+        default_file: Some("DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf"),
+        approx_gb: Some(103.00),
+        harness: None,
+        format: "gguf",
+        notes: "DeepSeek-V4.1-Flash-1214 Engram table (IQ4_NL GGUF; default)",
+    },
+    CatalogEntry {
+        id: "dsv41-engram-q8",
+        category: Category::Models,
+        repo: "ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF",
+        family: "deepseek41",
+        default_file: Some("DeepSeek-V4.1-Flash-1214-Engram-Q8_0.gguf"),
+        approx_gb: Some(100.80),
+        harness: None,
+        format: "gguf",
+        notes: "DeepSeek-V4.1-Flash-1214 Engram table (Q8_0 GGUF)",
+    },
+    CatalogEntry {
+        id: "dsv41-vision",
+        category: Category::Models,
+        repo: "ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF",
+        family: "deepseek41",
+        default_file: Some("mmproj-DeepSeek-V4.1-Flash-1214-Q8_0.gguf"),
+        approx_gb: Some(0.48),
+        harness: None,
+        format: "gguf",
+        notes: "DeepSeek-V4.1-Flash-1214 Vision mmproj (Q8_0; CPU <22 GB, GPU >=24 GB)",
+    },
+    CatalogEntry {
+        id: "dsv41-vision-bf16",
+        category: Category::Models,
+        repo: "ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF",
+        family: "deepseek41",
+        default_file: Some("mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf"),
+        approx_gb: Some(0.91),
+        harness: None,
+        format: "gguf",
+        notes: "DeepSeek-V4.1-Flash-1214 Vision mmproj (BF16)",
+    },
+    CatalogEntry {
+        id: "dsv41-official",
+        category: Category::Models,
+        repo: "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+        family: "deepseek41",
+        default_file: None,
+        approx_gb: None,
+        harness: None,
+        format: "safetensors",
+        notes: "DeepSeek-V4.1-Flash-1214 official weights (MXFP8 Engram model-00047/00048)",
+    },
     // --- Models: Inkling-2-Mini ---
     CatalogEntry {
         id: "inkling2-mini",
@@ -943,6 +1065,17 @@ pub const CATALOG: &[CatalogEntry] = &[
         format: "strata",
         notes: "Ling-3.2-Air MTP draft sidecar (MIT)",
     },
+    CatalogEntry {
+        id: "dsv41-dspark",
+        category: Category::Drafters,
+        repo: "ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF",
+        family: "deepseek41",
+        default_file: Some("dspark-DeepSeek-V4.1-Flash-1214-MXFP4.gguf"),
+        approx_gb: Some(7.92),
+        harness: None,
+        format: "gguf",
+        notes: "DeepSeek-V4.1-Flash-1214 DSpark-3 MoE drafter (MXFP4; adaptive)",
+    },
     // --- Harness LoRA Adapters ---
     CatalogEntry {
         id: "qwen4-pi-lora",
@@ -1108,6 +1241,8 @@ fn infer_family_from_text(text: &str) -> Option<String> {
         Some("inkling2".to_string())
     } else if low.contains("nemochonk") {
         Some("nemochonk".to_string())
+    } else if low.contains("deepseek-v4.1") || low.contains("deepseek41") || low.contains("dsv41") {
+        Some("deepseek41".to_string())
     } else if low.contains("glimmer") {
         Some("glimmer".to_string())
     } else if low.contains("hy4") || low.contains("hy-4") {
@@ -1749,6 +1884,18 @@ mod tests {
             "nemochonk",
             "nemochonk-compact",
             "nemochonk-vision",
+            "nemochonk-gsq-2.75",
+            "nemochonk-gsq-3.0",
+            "nemochonk-gsq-3.25",
+            // DeepSeek-V4.1-Flash-1214
+            "dsv41-gsq-iq1-s",
+            "dsv41-gsq-iq1-m",
+            "dsv41-gsq-iq2-xxs",
+            "dsv41-engram-iq4",
+            "dsv41-engram-q8",
+            "dsv41-vision",
+            "dsv41-vision-bf16",
+            "dsv41-official",
             // Inkling-2-Mini
             "inkling2-mini",
             "inkling2-sq-15",
@@ -1780,6 +1927,7 @@ mod tests {
             "inkling2-dflash2",
             "inkling2-dflash2-bf16",
             "ling32-mtp",
+            "dsv41-dspark",
             // LoRAs
             "qwen4-pi-lora",
             "qwen4-pi-agent-lora",
@@ -1820,8 +1968,23 @@ mod tests {
     #[test]
     fn filters_by_category_and_family() {
         let drafters = filter_catalog(Some(Category::Drafters), None);
-        assert_eq!(drafters.len(), 7);
+        assert_eq!(drafters.len(), 8);
         assert!(drafters.iter().all(|e| e.category == Category::Drafters));
+
+        let dsv41_models = filter_catalog(Some(Category::Models), Some("deepseek41"));
+        assert_eq!(dsv41_models.len(), 8);
+        assert!(dsv41_models.iter().all(|e| e.family == "deepseek41"));
+        assert_eq!(
+            find_catalog_entry("dsv41-gsq-iq1-s").unwrap().default_file,
+            Some("DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_S-0000*-of-00005.gguf")
+        );
+        assert_eq!(
+            find_catalog_entry("dsv41-vision").unwrap().default_file,
+            Some("mmproj-DeepSeek-V4.1-Flash-1214-Q8_0.gguf")
+        );
+
+        let nemochonk_models = filter_catalog(Some(Category::Models), Some("nemochonk"));
+        assert_eq!(nemochonk_models.len(), 7);
 
         let qwen4_loras = filter_catalog(Some(Category::Loras), Some("QWEN4"));
         assert_eq!(qwen4_loras.len(), 4);

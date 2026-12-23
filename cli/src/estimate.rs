@@ -176,7 +176,7 @@ pub fn run(args: &[OsString]) -> Option<ExitCode> {
                 let f_name = words.get(i + 1)?;
                 let Some(spec) = families::find_family(f_name) else {
                     eprintln!(
-                        "strata estimate: unknown family '{f_name}' (try minicpm5, glimmer, qwen4, nemochonk)"
+                        "strata estimate: unknown family '{f_name}' (try minicpm5, glimmer, qwen4, nemochonk, deepseek41)"
                     );
                     return Some(ExitCode::from(2));
                 };
@@ -228,7 +228,7 @@ pub fn run(args: &[OsString]) -> Option<ExitCode> {
                             }
                         } else {
                             eprintln!(
-                                "strata estimate: unknown preset '{p}' (hardware: rx9060xt, r9700, strix-halo, rx7900xtx, rtx3090, rtx4090, rtx5090; families: minicpm5, glimmer, qwen4, nemochonk)"
+                                "strata estimate: unknown preset '{p}' (hardware: rx9060xt, r9700, strix-halo, rx7900xtx, rtx3090, rtx4090, rtx5090; families: minicpm5, glimmer, qwen4, nemochonk, deepseek41)"
                             );
                             return Some(ExitCode::from(2));
                         }
@@ -246,7 +246,7 @@ pub fn run(args: &[OsString]) -> Option<ExitCode> {
             }
             "-h" | "--help" => {
                 println!(
-                    "usage: strata estimate [--base-tok-s N | --preset NAME] [--family minicpm5|glimmer|qwen4|nemochonk]\n\
+                    "usage: strata estimate [--base-tok-s N | --preset NAME] [--family minicpm5|glimmer|qwen4|nemochonk|deepseek41]\n\
                      \x20      [--active-gb GB] [--offload-gb GB] [--vram-mib MIB] [--gpu-usage-limit 1..100]\n\
                      \x20      [--users 1,2,4,8,16] [--output human|json] [--json]"
                 );
@@ -337,7 +337,7 @@ mod tests {
 
     #[test]
     fn family_and_preset_flags_run_for_glimmer_qwen4_nemochonk_minicpm5() {
-        for fam in ["glimmer", "qwen4", "nemochonk", "minicpm5"] {
+        for fam in ["glimmer", "qwen4", "nemochonk", "minicpm5", "deepseek41", "dsv41"] {
             let args = vec![
                 OsString::from("--family"),
                 OsString::from(fam),

@@ -52,7 +52,7 @@ fn print_main_help() {
            doctor / components [--json]   Check engines, GPU/ROCm, models, and PATH health\n\
            drafting [status|list]         Show DSpark / speculative drafting status & presets\n\
            split [plan|info] [--model P]  Show multi-GPU / hybrid VRAM+RAM split plan\n\
-           families [NAME] [--json]       List supported model families (minicpm5, qwen4, glimmer, nemochonk)\n\
+           families [NAME] [--json]       List supported model families (minicpm5, qwen4, glimmer, nemochonk, deepseek41)\n\
            estimate [OPTIONS]             Estimate VRAM, concurrency & throughput on target GPU\n\
            qr [OPTIONS]                   Print terminal QR code for mobile pairing\n\
            connect [qr|list]              Mobile & harness connection helpers\n\

@@ -86,7 +86,23 @@ pub const FAMILIES: &[FamilySpec] = &[
         kv_formats: &["bf16", "q8_0", "q4_0"],
         vision: true,
         drafter: Some("DMTP-5"),
-        notes: "Upstream v0.2.36 72-sublayer Megatron hybrid (32 GDP, 8 NoPE DSA, 28 x 512-expert MoE, 4 dense).",
+        notes: "Upstream v0.2.36/v0.2.40 72-sublayer Megatron hybrid (32 GDP, 8 NoPE DSA, 28 x 512-expert MoE, 4 dense); GSQ-RCO GGUF ready.",
+    },
+    FamilySpec {
+        id: "deepseek41",
+        aliases: &["dsv41", "deepseek-v4.1", "deepseek-v4.1-flash", "deepseek-v4.1-flash-1214"],
+        title: "DeepSeek-V4.1-Flash-1214",
+        arch: "deepseek41",
+        engine: "strata-dsv41",
+        total_params_b: 550.0,
+        active_params_b: 14.0,
+        default_active_gb: 7.2,
+        default_quant: "GSQ-RCO-IQ1_S",
+        max_context: 1_048_576,
+        kv_formats: &["fp16", "q8_0", "q4_0"],
+        vision: true,
+        drafter: Some("DSpark-3 MoE (MXFP4)"),
+        notes: "Upstream v0.2.40 40-layer MoE (hidden 5120, 384 routed experts top-6, Engram layers 1 & 14); direct 5-shard GSQ-RCO GGUF + DSpark-3 + Vision mmproj; param counts estimated from shard geometry.",
     },
 ];
 
@@ -128,7 +144,7 @@ pub fn run(args: &[OsString]) -> Option<ExitCode> {
             "-h" | "--help" => {
                 println!(
                     "usage: strata families [FAMILY] [--output human|json] [--json]\n\
-                     \x20      List supported model family metadata (minicpm5, glimmer, qwen4, nemochonk)."
+                     \x20      List supported model family metadata (minicpm5, glimmer, qwen4, nemochonk, deepseek41)."
                 );
                 return Some(ExitCode::SUCCESS);
             }
@@ -166,7 +182,7 @@ pub fn run(args: &[OsString]) -> Option<ExitCode> {
             Some(spec) => vec![spec],
             None => {
                 eprintln!(
-                    "strata families: unknown family '{name}' (known: minicpm5, glimmer, qwen4, nemochonk)"
+                    "strata families: unknown family '{name}' (known: minicpm5, glimmer, qwen4, nemochonk, deepseek41)"
                 );
                 return Some(ExitCode::from(2));
             }
@@ -229,6 +245,9 @@ mod tests {
         assert_eq!(find_family("qwen4").unwrap().arch, "qwen4exp");
         assert_eq!(find_family("qwen4-35b-a3b").unwrap().id, "qwen4");
         assert_eq!(find_family("nemochonk").unwrap().arch, "nemochonk");
+        assert_eq!(find_family("deepseek41").unwrap().arch, "deepseek41");
+        assert_eq!(find_family("dsv41").unwrap().id, "deepseek41");
+        assert_eq!(find_family("deepseek-v4.1").unwrap().id, "deepseek41");
         assert!(find_family("unknown-family").is_none());
     }
 
@@ -240,5 +259,18 @@ mod tests {
         assert_eq!(j["vision"], true);
         assert_eq!(j["drafter"], "dflash-2 (Q4_K)");
         assert_eq!(j["max_context"], 131_072);
+    }
+
+    #[test]
+    fn json_payload_includes_v0240_deepseek41_and_vision_fields() {
+        let d = find_family("dsv41").unwrap();
+        let j = family_json(d);
+        assert_eq!(j["id"], "deepseek41");
+        assert_eq!(j["arch"], "deepseek41");
+        assert_eq!(j["engine"], "strata-dsv41");
+        assert_eq!(j["vision"], true);
+        assert_eq!(j["default_quant"], "GSQ-RCO-IQ1_S");
+        assert_eq!(j["drafter"], "DSpark-3 MoE (MXFP4)");
+        assert_eq!(j["max_context"], 1_048_576);
     }
 }
