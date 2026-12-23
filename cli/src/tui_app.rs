@@ -1284,6 +1284,18 @@ pub fn build_extras_addons(
         if seen_local_paths.contains(&lp) {
             continue;
         }
+        if let Some(fam) = use_family_filter {
+            if let Some(asset_fam) = asset
+                .family
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("local"))
+            {
+                if !family_matches_extra(fam, asset_fam) {
+                    continue;
+                }
+            }
+        }
         seen_local_paths.insert(lp.clone());
         let fam = asset.family.clone().unwrap_or_else(|| "local".to_string());
         let gb = (asset.bytes > 0).then(|| asset.bytes as f64 / (1024.0 * 1024.0 * 1024.0));
@@ -2183,6 +2195,9 @@ fn apply_model_picker_selection(state: &mut AppState, row: &ModelPickerRow) {
         state.hf_loras_family = None;
         state.hf_loras_error = None;
         state.extras_selected = 0;
+        state.editor_config.draft_model = None;
+        state.editor_config.vision_mmproj = None;
+        state.editor_config.lora = None;
     }
     let selected_id = if let Some(ref cid) = row.curated_id {
         cid.clone()
@@ -6316,6 +6331,10 @@ mod tests {
         assert!(dsv41_extras.iter().any(|a| a.download_id == "dsv41-engram-iq4" && a.kind == ExtraKind::Sidecar));
         assert!(dsv41_extras.iter().any(|a| a.download_id == "dsv41-engram-q8" && a.kind == ExtraKind::Sidecar));
         assert!(dsv41_extras.iter().any(|a| a.download_id == "dsv41-dspark" && a.kind == ExtraKind::Drafter));
+        assert!(
+            !dsv41_extras.iter().any(|a| a.label.contains("MiniCPM5")),
+            "local minicpm5 drafter must not appear under deepseek41"
+        );
 
         let hy4_extras = build_extras_addons(&state.catalog, &state.local, &[], Some("hy4-flash"));
         assert!(hy4_extras.iter().any(|a| a.download_id == "hy4-vision" && a.kind == ExtraKind::Mmproj));
@@ -6354,6 +6373,22 @@ mod tests {
         let resolved = apply_downloaded_extra(&mut state.editor_config, &local_after, hf_addon);
         assert_eq!(resolved.as_deref(), Some("/models/Qwen4-Coding-LoRA"));
         assert_eq!(state.editor_config.lora.as_deref(), Some("/models/Qwen4-Coding-LoRA"));
+
+        // Switching model family clears stale family-specific extras fields.
+        state.editor_config.family = Some("minicpm5".to_string());
+        state.editor_config.draft_model = Some("/models/MiniCPM5-DSpark.gguf".to_string());
+        state.editor_config.vision_mmproj = Some("/models/MiniCPM5-mmproj.gguf".to_string());
+        state.editor_config.lora = Some("/models/MiniCPM5-lora.gguf".to_string());
+        let dsv41_row = picker_rows
+            .iter()
+            .find(|r| r.curated_id.as_deref() == Some("dsv41-gsq-iq1-s"))
+            .unwrap()
+            .clone();
+        apply_model_picker_selection(&mut state, &dsv41_row);
+        assert_eq!(state.editor_config.family.as_deref(), Some("deepseek41"));
+        assert!(state.editor_config.draft_model.is_none());
+        assert!(state.editor_config.vision_mmproj.is_none());
+        assert!(state.editor_config.lora.is_none());
     }
 
     #[test]
