@@ -369,8 +369,20 @@ pub fn build_strata_launch_args(cfg: &ServeConfig) -> Vec<OsString> {
     if cfg.show_plan {
         out.push(OsString::from("--plan"));
     } else {
-        out.push(OsString::from("--listen"));
-        out.push(OsString::from(&cfg.host));
+        match cfg.host.as_str() {
+            "0.0.0.0" | "::" => {
+                out.push(OsString::from("--access"));
+                out.push(OsString::from("lan"));
+            }
+            "127.0.0.1" | "localhost" | "::1" => {
+                out.push(OsString::from("--access"));
+                out.push(OsString::from("local"));
+            }
+            other => {
+                out.push(OsString::from("--listen"));
+                out.push(OsString::from(other));
+            }
+        }
         out.push(OsString::from("--port"));
         out.push(OsString::from(cfg.port.to_string()));
     }
@@ -1313,7 +1325,7 @@ mod tests {
             "--model-path",
             "/models/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_XXS.gguf"
         ]));
-        assert!(args.windows(2).any(|w| w == ["--listen", "127.0.0.1"]));
+        assert!(args.windows(2).any(|w| w == ["--access", "local"]));
         assert!(args.windows(2).any(|w| w == ["--port", "8081"]));
         assert!(args.windows(2).any(|w| w == ["--context", "32768"]));
         assert!(args.windows(2).any(|w| w == ["--api-key", "sk-test"]));
