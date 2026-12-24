@@ -121,6 +121,10 @@ pub struct TunePlan {
     pub ctx: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vram_reserve_mib: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leave_ram: Option<u8>,
     pub candidates: Vec<TuneCandidate>,
 }
 
@@ -569,7 +573,7 @@ fn format_plan_human(plan: &TunePlan) -> String {
         lines.push(format!("  Mode:    {mode}"));
     }
     lines.push(format!(
-        "  Workload: prompt-tokens={}, gen={}{}{}",
+        "  Workload: prompt-tokens={}, gen={}{}{}{}{}",
         plan.prompt_tokens,
         plan.gen,
         plan.ctx
@@ -577,7 +581,14 @@ fn format_plan_human(plan: &TunePlan) -> String {
             .unwrap_or_default(),
         plan.vram_reserve_mib
             .map(|r| format!(", vram-reserve-mib={r}"))
-            .unwrap_or_default()
+            .unwrap_or_default(),
+        plan.gpu
+            .as_deref()
+            .map(|g| format!(", gpu={g}"))
+            .unwrap_or_default(),
+        plan.leave_ram
+            .map(|r| format!(", leave-ram={r}%"))
+            .unwrap_or_default(),
     ));
     lines.push(String::new());
     lines.push(format!(
@@ -732,6 +743,16 @@ struct TuneCommonOpts {
     gen: Option<u32>,
     ctx: Option<u32>,
     vram_reserve_mib: Option<u32>,
+    gpu: Option<String>,
+    leave_ram: Option<u8>,
+    use_case: Option<String>,
+    concurrency: Option<u8>,
+    time_minutes: Option<f64>,
+    no_save: bool,
+    allow_small_differences: bool,
+    allow_not_repeatable: bool,
+    gpu_lock: Option<String>,
+    no_quiet_check: bool,
     apply: bool,
     dry_run: bool,
     json: bool,
@@ -760,6 +781,16 @@ impl Default for TuneCommonOpts {
             gen: None,
             ctx: None,
             vram_reserve_mib: None,
+            gpu: None,
+            leave_ram: None,
+            use_case: None,
+            concurrency: None,
+            time_minutes: None,
+            no_save: false,
+            allow_small_differences: false,
+            allow_not_repeatable: false,
+            gpu_lock: None,
+            no_quiet_check: false,
             apply: false,
             dry_run: false,
             json: false,
@@ -806,6 +837,16 @@ fn print_help() {
            --mode quick|thorough     Sweep mode (default: quick; quick=3 candidates 256/64, thorough=4 candidates 512/128)\n\
            --apply                   Automatically apply the winning candidate to --preset\n\
            --vram-reserve-mib MIB    Reserve VRAM (MiB) for the desktop compositor\n\
+           --gpu LIST                Pin visible GPUs (e.g. 0 or 0,1) via HIP/ROCR/CUDA_VISIBLE_DEVICES\n\
+           --leave-ram PERCENT       Leave this share of system RAM free (0-50; default: 15 or derived from preset)\n\
+           --use chat|coding         Workload focus for Strata autotune (coding judges long-prompt speed)\n\
+           --concurrency N           Judge settings on N requests at once (1 or 2-8)\n\
+           --time MINUTES            Time budget for Strata autotune, in minutes\n\
+           --no-save                 Measure and report without saving a Strata preset\n\
+           --allow-small-differences Allow settings that can slightly change answers\n\
+           --allow-not-repeatable    Allow settings whose answers are not repeatable\n\
+           --gpu-lock PATH           Lock file held around every Strata engine run\n\
+           --no-quiet-check          Do not wait for other engines or a busy CPU\n\
            --prompt-tokens N         Synthetic prompt tokens per trial (overrides mode default)\n\
            --gen N                   Generated tokens per trial (overrides mode default)\n\
            --ctx N                   Context window size\n\
@@ -873,6 +914,65 @@ fn parse_common_opts(words: &[&str]) -> Result<Option<TuneCommonOpts>, String> {
                     raw.parse::<u32>()
                         .map_err(|_| format!("invalid --vram-reserve-mib value '{raw}' (expected non-negative integer)"))?,
                 );
+            }
+            "--gpu" => {
+                opts.gpu = Some(serve::normalize_gpu_list(next(&mut i, arg)?)?);
+            }
+            "--leave-ram" => {
+                let raw = next(&mut i, arg)?;
+                let pct: u8 = raw
+                    .parse()
+                    .map_err(|_| format!("invalid --leave-ram value '{raw}' (expected 0..50)"))?;
+                if pct > 50 {
+                    return Err("--leave-ram must be a percentage from 0 to 50".to_string());
+                }
+                opts.leave_ram = Some(pct);
+            }
+            "--use" => {
+                let raw = next(&mut i, arg)?.trim().to_ascii_lowercase();
+                if !matches!(raw.as_str(), "chat" | "coding") {
+                    return Err(format!("invalid --use '{raw}' (expected chat or coding)"));
+                }
+                opts.use_case = Some(raw);
+            }
+            "--concurrency" => {
+                let raw = next(&mut i, arg)?;
+                let n: u8 = raw
+                    .parse()
+                    .map_err(|_| format!("invalid --concurrency value '{raw}' (expected 1 or 2..8)"))?;
+                if n != 1 && !(2..=8).contains(&n) {
+                    return Err("--concurrency must be 1 or a number from 2 to 8".to_string());
+                }
+                opts.concurrency = Some(n);
+            }
+            "--time" => {
+                let raw = next(&mut i, arg)?;
+                let mins: f64 = raw
+                    .parse()
+                    .map_err(|_| format!("invalid --time value '{raw}' (expected positive minutes)"))?;
+                if !mins.is_finite() || mins <= 0.0 {
+                    return Err("--time must be a finite number > 0".to_string());
+                }
+                opts.time_minutes = Some(mins);
+            }
+            "--no-save" => {
+                opts.no_save = true;
+            }
+            "--allow-small-differences" => {
+                opts.allow_small_differences = true;
+            }
+            "--allow-not-repeatable" => {
+                opts.allow_not_repeatable = true;
+            }
+            "--gpu-lock" => {
+                let raw = next(&mut i, arg)?.trim();
+                if raw.is_empty() {
+                    return Err("--gpu-lock requires a non-empty path".to_string());
+                }
+                opts.gpu_lock = Some(raw.to_string());
+            }
+            "--no-quiet-check" => {
+                opts.no_quiet_check = true;
             }
             "--prompt-tokens" => {
                 opts.prompt_tokens = Some(parse_pos_u32(next(&mut i, arg)?, "--prompt-tokens")?);
@@ -1065,37 +1165,101 @@ fn parse_args(args: &[OsString]) -> Result<Option<TuneCmd>, String> {
 // Target resolution & entrypoint
 // ---------------------------------------------------------------------------
 
-fn resolve_target_paths(
+#[derive(Debug, Clone, PartialEq)]
+struct ResolvedTuneTarget {
+    model: PathBuf,
+    draft: Option<PathBuf>,
+    vram_reserve_mib: Option<u32>,
+    gpu: Option<String>,
+    leave_ram: u8,
+    use_case: Option<String>,
+    concurrency: Option<u8>,
+    allow_small_differences: bool,
+}
+
+pub const DEFAULT_LEAVE_RAM_PCT: u8 = 15;
+
+pub fn detect_total_ram_gib() -> Option<f64> {
+    #[cfg(target_os = "linux")]
+    {
+        let meminfo = fs::read_to_string("/proc/meminfo").ok()?;
+        for line in meminfo.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                let kb: f64 = rest.split_whitespace().next()?.parse().ok()?;
+                if kb.is_finite() && kb > 0.0 {
+                    return Some(kb / (1024.0 * 1024.0));
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn compute_leave_ram_pct(
+    explicit: Option<u8>,
+    ram_budget_gib: Option<f64>,
+    total_ram_gib: Option<f64>,
+) -> u8 {
+    if let Some(pct) = explicit {
+        return pct.min(50);
+    }
+    if let (Some(budget), Some(total)) = (ram_budget_gib, total_ram_gib) {
+        if budget.is_finite() && budget > 0.0 && total.is_finite() && total > 0.0 {
+            let free_pct = ((total - budget) / total * 100.0).round();
+            if free_pct >= 1.0 {
+                return free_pct.clamp(1.0, 50.0) as u8;
+            }
+        }
+    }
+    DEFAULT_LEAVE_RAM_PCT
+}
+
+fn resolve_target_with_preset(
     opts: &TuneCommonOpts,
-) -> Result<(PathBuf, Option<PathBuf>, Option<u32>), String> {
+    preset_cfg: Option<&PresetConfig>,
+    total_ram_gib: Option<f64>,
+) -> Result<ResolvedTuneTarget, String> {
     let local = if opts.model.is_none() || opts.draft.is_none() {
         Some(tui_catalog::scan_local_assets())
     } else {
         None
     };
 
-    let preset_cfg = opts.preset.as_deref().and_then(|name| {
-        PresetStore::load()
-            .ok()
-            .and_then(|s| s.get(name).map(|p| p.config.clone()))
-    });
-
     let preset_model = preset_cfg
-        .as_ref()
         .and_then(|c| c.model_path.clone())
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from);
 
     let preset_draft = preset_cfg
-        .as_ref()
         .and_then(|c| c.draft_model.clone())
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from);
 
     let preset_reserve = preset_cfg
-        .as_ref()
         .and_then(|c| c.vram_reserve_mib)
         .and_then(|v| u32::try_from(v).ok());
+
+    let preset_gpu = preset_cfg.and_then(|c| {
+        let gpus = c.gpus.as_ref()?;
+        if gpus.is_empty() {
+            return None;
+        }
+        Some(
+            gpus.iter()
+                .map(|g| g.to_string())
+                .collect::<Vec<_>>()
+                .join(","),
+        )
+    });
+
+    let preset_concurrency = preset_cfg
+        .and_then(|c| c.parallel)
+        .filter(|&p| p > 1)
+        .map(|p| p.min(8) as u8);
+
+    let preset_allow_small = preset_cfg.is_some_and(|c| c.tune_allow_small);
+
+    let preset_ram_budget = preset_cfg.and_then(|c| c.ram_budget);
 
     let model = opts
         .model
@@ -1118,27 +1282,49 @@ fn resolve_target_paths(
     });
 
     let vram_reserve_mib = opts.vram_reserve_mib.or(preset_reserve);
+    let gpu = opts.gpu.clone().or(preset_gpu);
+    let leave_ram = compute_leave_ram_pct(opts.leave_ram, preset_ram_budget, total_ram_gib);
+    let concurrency = opts.concurrency.or(preset_concurrency);
+    let allow_small_differences = opts.allow_small_differences || preset_allow_small;
 
-    Ok((model, draft, vram_reserve_mib))
+    Ok(ResolvedTuneTarget {
+        model,
+        draft,
+        vram_reserve_mib,
+        gpu,
+        leave_ram,
+        use_case: opts.use_case.clone(),
+        concurrency,
+        allow_small_differences,
+    })
+}
+
+fn resolve_target(opts: &TuneCommonOpts) -> Result<ResolvedTuneTarget, String> {
+    let preset_cfg = opts.preset.as_deref().and_then(|name| {
+        PresetStore::load()
+            .ok()
+            .and_then(|s| s.get(name).map(|p| p.config.clone()))
+    });
+    resolve_target_with_preset(opts, preset_cfg.as_ref(), detect_total_ram_gib())
 }
 
 fn build_plan(
     opts: &TuneCommonOpts,
-    model: &Path,
-    draft: Option<&Path>,
-    vram_reserve_mib: Option<u32>,
+    resolved: &ResolvedTuneTarget,
 ) -> TunePlan {
     TunePlan {
         schema_version: 1,
-        model: model.display().to_string(),
+        model: resolved.model.display().to_string(),
         preset: opts.preset.clone(),
-        draft: draft.map(|p| p.display().to_string()),
+        draft: resolved.draft.as_ref().map(|p| p.display().to_string()),
         mode: Some(opts.mode.as_str().to_string()),
         prompt_tokens: opts.effective_prompt_tokens(),
         gen: opts.effective_gen(),
         ctx: opts.ctx,
-        vram_reserve_mib,
-        candidates: build_candidates_for_mode(draft.is_some(), opts.mode),
+        vram_reserve_mib: resolved.vram_reserve_mib,
+        gpu: resolved.gpu.clone(),
+        leave_ram: Some(resolved.leave_ram),
+        candidates: build_candidates_for_mode(resolved.draft.is_some(), opts.mode),
     }
 }
 
@@ -1156,17 +1342,17 @@ pub fn run(args: &[OsString]) -> Option<ExitCode> {
 
     match cmd {
         TuneCmd::Plan(opts) => {
-            let (model, draft, vram_reserve_mib) = match resolve_target_paths(&opts) {
-                Ok(triple) => triple,
+            let resolved = match resolve_target(&opts) {
+                Ok(r) => r,
                 Err(msg) => {
                     eprintln!("strust tune plan: {msg}");
                     return Some(ExitCode::from(5));
                 }
             };
-            if should_delegate_to_strata(&model, opts.engine.as_deref()) {
-                return Some(delegate_tune_to_strata(&opts, &model, vram_reserve_mib, true));
+            if should_delegate_to_strata(&resolved.model, opts.engine.as_deref()) {
+                return Some(delegate_tune_to_strata(&opts, &resolved, true));
             }
-            let plan = build_plan(&opts, &model, draft.as_deref(), vram_reserve_mib);
+            let plan = build_plan(&opts, &resolved);
             if opts.json {
                 let payload = json!({
                     "schema_version": 1,
@@ -1359,8 +1545,7 @@ pub fn run(args: &[OsString]) -> Option<ExitCode> {
 
 fn build_strata_tune_args(
     opts: &TuneCommonOpts,
-    model: &Path,
-    vram_reserve_mib: Option<u32>,
+    resolved: &ResolvedTuneTarget,
     is_plan: bool,
 ) -> Vec<OsString> {
     let mut out = vec![OsString::from("tune"), OsString::from("auto")];
@@ -1369,35 +1554,67 @@ fn build_strata_tune_args(
     }
     out.push(OsString::from("--mode"));
     out.push(OsString::from(opts.mode.as_str()));
-    if let Some(reserve) = vram_reserve_mib {
+    if let Some(reserve) = resolved.vram_reserve_mib {
         out.push(OsString::from("--goal"));
         out.push(OsString::from(format!("room:{reserve}")));
+    }
+    out.push(OsString::from("--leave-ram"));
+    out.push(OsString::from(resolved.leave_ram.to_string()));
+    if let Some(ref use_case) = resolved.use_case {
+        out.push(OsString::from("--use"));
+        out.push(OsString::from(use_case));
+    }
+    if let Some(conc) = resolved.concurrency {
+        if conc > 1 {
+            out.push(OsString::from("--concurrency"));
+            out.push(OsString::from(conc.to_string()));
+        }
+    }
+    if resolved.allow_small_differences {
+        out.push(OsString::from("--allow-small-differences"));
+    }
+    if opts.allow_not_repeatable {
+        out.push(OsString::from("--allow-not-repeatable"));
     }
     if let Some(ref preset) = opts.preset {
         out.push(OsString::from("--name"));
         out.push(OsString::from(preset));
     }
+    if let Some(mins) = opts.time_minutes {
+        out.push(OsString::from("--time"));
+        out.push(OsString::from(format!("{mins}")));
+    }
+    if opts.no_save {
+        out.push(OsString::from("--no-save"));
+    }
+    if let Some(ref lock) = opts.gpu_lock {
+        out.push(OsString::from("--gpu-lock"));
+        out.push(OsString::from(lock));
+    }
+    if opts.no_quiet_check {
+        out.push(OsString::from("--no-quiet-check"));
+    }
     if opts.json {
         out.push(OsString::from("--output"));
         out.push(OsString::from("json"));
     }
-    out.push(model.as_os_str().to_os_string());
+    out.push(resolved.model.as_os_str().to_os_string());
     out
 }
 
 fn delegate_tune_to_strata(
     opts: &TuneCommonOpts,
-    model: &Path,
-    vram_reserve_mib: Option<u32>,
+    resolved: &ResolvedTuneTarget,
     is_plan: bool,
 ) -> ExitCode {
-    let strata_args = build_strata_tune_args(opts, model, vram_reserve_mib, is_plan);
+    let strata_args = build_strata_tune_args(opts, resolved, is_plan);
     let strata_path = serve::resolve_strata_runtime(opts.engine.as_deref());
     let exe_str = strata_path
         .as_ref()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "strata".to_string());
-    let cmd_line = format_cmd_line(&exe_str, &strata_args);
+    let env_prefix = serve::format_gpu_env_prefix(resolved.gpu.as_deref());
+    let cmd_line = format!("{env_prefix}{}", format_cmd_line(&exe_str, &strata_args));
 
     if opts.dry_run {
         if opts.json {
@@ -1407,7 +1624,9 @@ fn delegate_tune_to_strata(
                 "dry_run": true,
                 "backend": "strata",
                 "command": cmd_line,
-                "model": model.display().to_string(),
+                "gpu": resolved.gpu,
+                "leave_ram": resolved.leave_ram,
+                "model": resolved.model.display().to_string(),
             });
             println!("{}", serde_json::to_string_pretty(&payload).unwrap_or_default());
         } else {
@@ -1421,7 +1640,7 @@ fn delegate_tune_to_strata(
             "`strata-minicpm5` only tunes MiniCPM5 models, and no Strata runtime binary was found for '{}'. \
              Install the Strata runtime (`~/.local/bin/strata` or `~/.local/share/strata/terminal/current/bin/strata`) \
              or set $STRATA_RUNTIME_BIN.",
-            model.display()
+            resolved.model.display()
         );
         let sub = if is_plan { "plan" } else { "run" };
         if opts.json {
@@ -1441,7 +1660,10 @@ fn delegate_tune_to_strata(
     };
 
     let sub = if is_plan { "plan" } else { "run" };
-    match Command::new(&exe).args(&strata_args).status() {
+    let mut cmd = Command::new(&exe);
+    serve::apply_gpu_env(&mut cmd, resolved.gpu.as_deref());
+    cmd.args(&strata_args);
+    match cmd.status() {
         Ok(st) => ExitCode::from(st.code().unwrap_or(1) as u8),
         Err(err) => {
             eprintln!("strust tune {sub}: failed to launch '{}': {err}", exe.display());
@@ -1451,18 +1673,22 @@ fn delegate_tune_to_strata(
 }
 
 fn run_sweep(opts: &TuneCommonOpts, jobs_dir: &Path) -> Option<ExitCode> {
-    let (model, draft, vram_reserve_mib) = match resolve_target_paths(opts) {
-        Ok(triple) => triple,
+    let resolved = match resolve_target(opts) {
+        Ok(r) => r,
         Err(msg) => {
             eprintln!("strust tune run: {msg}");
             return Some(ExitCode::from(5));
         }
     };
-    if should_delegate_to_strata(&model, opts.engine.as_deref()) {
-        return Some(delegate_tune_to_strata(opts, &model, vram_reserve_mib, false));
+    if should_delegate_to_strata(&resolved.model, opts.engine.as_deref()) {
+        return Some(delegate_tune_to_strata(opts, &resolved, false));
     }
+    let model = &resolved.model;
+    let draft = resolved.draft.as_deref();
+    let vram_reserve_mib = resolved.vram_reserve_mib;
+    let env_prefix = serve::format_gpu_env_prefix(resolved.gpu.as_deref());
     let engine_path = serve::resolve_engine(opts.engine.as_deref());
-    let plan = build_plan(opts, &model, draft.as_deref(), vram_reserve_mib);
+    let plan = build_plan(opts, &resolved);
     let prompt_tokens = opts.effective_prompt_tokens();
     let gen = opts.effective_gen();
 
@@ -1476,8 +1702,8 @@ fn run_sweep(opts: &TuneCommonOpts, jobs_dir: &Path) -> Option<ExitCode> {
             .iter()
             .map(|c| {
                 let cargs = build_candidate_args_with_reserve(
-                    &model,
-                    draft.as_deref(),
+                    model,
+                    draft,
                     c,
                     prompt_tokens,
                     gen,
@@ -1489,7 +1715,7 @@ fn run_sweep(opts: &TuneCommonOpts, jobs_dir: &Path) -> Option<ExitCode> {
                     "label": c.label,
                     "available": c.available,
                     "skip_reason": c.skip_reason,
-                    "command": format_cmd_line(&exe_str, &cargs),
+                    "command": format!("{env_prefix}{}", format_cmd_line(&exe_str, &cargs)),
                 })
             })
             .collect();
@@ -1561,15 +1787,15 @@ fn run_sweep(opts: &TuneCommonOpts, jobs_dir: &Path) -> Option<ExitCode> {
 
     for cand in &plan.candidates {
         let cargs = build_candidate_args_with_reserve(
-            &model,
-            draft.as_deref(),
+            model,
+            draft,
             cand,
             prompt_tokens,
             gen,
             opts.ctx,
             vram_reserve_mib,
         );
-        let cmd_line = format_cmd_line(&exe_str, &cargs);
+        let cmd_line = format!("{env_prefix}{}", format_cmd_line(&exe_str, &cargs));
         if !cand.available {
             trials.push(TuneTrial {
                 candidate: cand.clone(),
@@ -1584,7 +1810,10 @@ fn run_sweep(opts: &TuneCommonOpts, jobs_dir: &Path) -> Option<ExitCode> {
         if !opts.json {
             eprintln!("[tune] running {} ...", cand.label);
         }
-        match Command::new(&exe).args(&cargs).output() {
+        let mut cmd = Command::new(&exe);
+        serve::apply_gpu_env(&mut cmd, resolved.gpu.as_deref());
+        cmd.args(&cargs);
+        match cmd.output() {
             Ok(output) if output.status.success() => {
                 let stdout = String::from_utf8_lossy(&output.stdout);
                 let stderr = String::from_utf8_lossy(&output.stderr);
@@ -2120,10 +2349,26 @@ mod tests {
         let mut opts = TuneCommonOpts::default();
         opts.mode = TuneMode::Thorough;
         opts.preset = Some("fast-qwen".to_string());
+        opts.time_minutes = Some(30.0);
+        opts.no_save = true;
+        opts.allow_not_repeatable = true;
+        opts.gpu_lock = Some("/tmp/gpu.lock".to_string());
+        opts.no_quiet_check = true;
         opts.json = true;
 
+        let resolved = ResolvedTuneTarget {
+            model: PathBuf::from("/m/Qwen4.gguf"),
+            draft: None,
+            vram_reserve_mib: Some(2048),
+            gpu: Some("0".to_string()),
+            leave_ram: 15,
+            use_case: Some("coding".to_string()),
+            concurrency: Some(4),
+            allow_small_differences: true,
+        };
+
         let plan_args: Vec<String> =
-            build_strata_tune_args(&opts, Path::new("/m/Qwen4.gguf"), Some(2048), true)
+            build_strata_tune_args(&opts, &resolved, true)
                 .into_iter()
                 .map(|s| s.to_string_lossy().into_owned())
                 .collect();
@@ -2137,22 +2382,126 @@ mod tests {
                 "thorough",
                 "--goal",
                 "room:2048",
+                "--leave-ram",
+                "15",
+                "--use",
+                "coding",
+                "--concurrency",
+                "4",
+                "--allow-small-differences",
+                "--allow-not-repeatable",
                 "--name",
                 "fast-qwen",
+                "--time",
+                "30",
+                "--no-save",
+                "--gpu-lock",
+                "/tmp/gpu.lock",
+                "--no-quiet-check",
                 "--output",
                 "json",
                 "/m/Qwen4.gguf",
             ]
         );
 
+        let default_resolved = ResolvedTuneTarget {
+            model: PathBuf::from("/m/Qwen4.gguf"),
+            draft: None,
+            vram_reserve_mib: None,
+            gpu: None,
+            leave_ram: 15,
+            use_case: None,
+            concurrency: None,
+            allow_small_differences: false,
+        };
         let run_args: Vec<String> =
-            build_strata_tune_args(&TuneCommonOpts::default(), Path::new("/m/Qwen4.gguf"), None, false)
+            build_strata_tune_args(&TuneCommonOpts::default(), &default_resolved, false)
                 .into_iter()
                 .map(|s| s.to_string_lossy().into_owned())
                 .collect();
         assert_eq!(
             run_args,
-            vec!["tune", "auto", "--mode", "quick", "/m/Qwen4.gguf"]
+            vec!["tune", "auto", "--mode", "quick", "--leave-ram", "15", "/m/Qwen4.gguf"]
         );
+    }
+
+    #[test]
+    fn inherits_preset_gpu_ram_safety_and_tune_flags() {
+        let mut preset = PresetConfig::default();
+        preset.model_path = Some("/models/NemoChonk.gguf".to_string());
+        preset.gpus = Some(vec![0]);
+        preset.vram_reserve_mib = Some(4000);
+        preset.tune_allow_small = true;
+        preset.parallel = Some(3);
+        preset.ram_budget = None;
+
+        // Defaults to --leave-ram 15 when ram_budget is unset.
+        let resolved = resolve_target_with_preset(&TuneCommonOpts::default(), Some(&preset), Some(64.0))
+            .unwrap();
+        assert_eq!(resolved.gpu.as_deref(), Some("0"));
+        assert_eq!(resolved.vram_reserve_mib, Some(4000));
+        assert_eq!(resolved.leave_ram, 15);
+        assert_eq!(resolved.concurrency, Some(3));
+        assert!(resolved.allow_small_differences);
+
+        // Computes --leave-ram from ram_budget and total system RAM.
+        preset.ram_budget = Some(48.0);
+        let derived = resolve_target_with_preset(&TuneCommonOpts::default(), Some(&preset), Some(64.0))
+            .unwrap();
+        assert_eq!(derived.leave_ram, 25);
+
+        // Explicit --gpu and --leave-ram override preset.
+        let mut explicit = TuneCommonOpts::default();
+        explicit.gpu = Some("0,1".to_string());
+        explicit.leave_ram = Some(30);
+        explicit.concurrency = Some(2);
+        let overridden = resolve_target_with_preset(&explicit, Some(&preset), Some(64.0)).unwrap();
+        assert_eq!(overridden.gpu.as_deref(), Some("0,1"));
+        assert_eq!(overridden.leave_ram, 30);
+        assert_eq!(overridden.concurrency, Some(2));
+
+        // Clamping extreme budgets.
+        assert_eq!(compute_leave_ram_pct(None, Some(20.0), Some(61.0)), 50);
+        assert_eq!(compute_leave_ram_pct(None, Some(64.0), Some(61.0)), 15);
+        assert_eq!(compute_leave_ram_pct(Some(10), Some(20.0), Some(61.0)), 10);
+
+        // New CLI flags validate cleanly.
+        let parsed = parse_args(&os(&[
+            "plan",
+            "--gpu",
+            "0",
+            "--leave-ram",
+            "20",
+            "--use",
+            "coding",
+            "--concurrency",
+            "4",
+            "--time",
+            "15",
+            "--no-save",
+            "--allow-small-differences",
+            "--allow-not-repeatable",
+            "--no-quiet-check",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert!(matches!(
+            parsed,
+            TuneCmd::Plan(o)
+                if o.gpu.as_deref() == Some("0")
+                    && o.leave_ram == Some(20)
+                    && o.use_case.as_deref() == Some("coding")
+                    && o.concurrency == Some(4)
+                    && o.time_minutes == Some(15.0)
+                    && o.no_save
+                    && o.allow_small_differences
+                    && o.allow_not_repeatable
+                    && o.no_quiet_check
+        ));
+        assert!(parse_args(&os(&["plan", "--leave-ram", "60"])).is_err());
+        assert!(parse_args(&os(&["plan", "--use", "gaming"])).is_err());
+        assert!(parse_args(&os(&["plan", "--concurrency", "9"])).is_err());
+        assert!(parse_args(&os(&["plan", "--time", "0"])).is_err());
+        assert!(parse_args(&os(&["plan", "--gpu", "bad"])).is_err());
     }
 }

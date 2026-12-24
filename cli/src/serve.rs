@@ -29,7 +29,9 @@ pub struct ServeConfig {
     pub api_key: Option<String>,
     pub vram_mib: Option<u64>,
     pub vram_reserve_mib: Option<u64>,
+    pub gpu: Option<String>,
     pub gpu_usage_limit: Option<u8>,
+    pub kv: Option<String>,
     pub loras: Vec<LoraSpec>,
     pub draft: Option<PathBuf>,
     pub draft_window: Option<u8>,
@@ -242,6 +244,45 @@ pub fn resolve_strata_runtime(explicit: Option<&Path>) -> Option<PathBuf> {
     None
 }
 
+pub(crate) fn normalize_gpu_list(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("--gpu requires a non-empty comma-separated list of GPU indices (e.g. 0 or 0,1)".to_string());
+    }
+    let mut parts = Vec::new();
+    for item in trimmed.split(',') {
+        let tok = item.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        let idx: u32 = tok
+            .parse()
+            .map_err(|_| format!("invalid --gpu index '{tok}' (expected non-negative integer like 0 or 0,1)"))?;
+        parts.push(idx.to_string());
+    }
+    if parts.is_empty() {
+        return Err("--gpu requires at least one GPU index (e.g. 0 or 0,1)".to_string());
+    }
+    Ok(parts.join(","))
+}
+
+pub(crate) fn apply_gpu_env(cmd: &mut Command, gpu_list: Option<&str>) {
+    if let Some(gpus) = gpu_list.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.env("HIP_VISIBLE_DEVICES", gpus);
+        cmd.env("ROCR_VISIBLE_DEVICES", gpus);
+        cmd.env("CUDA_VISIBLE_DEVICES", gpus);
+    }
+}
+
+pub(crate) fn format_gpu_env_prefix(gpu_list: Option<&str>) -> String {
+    match gpu_list.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(gpus) => format!(
+            "env HIP_VISIBLE_DEVICES={gpus} ROCR_VISIBLE_DEVICES={gpus} CUDA_VISIBLE_DEVICES={gpus} "
+        ),
+        None => String::new(),
+    }
+}
+
 pub fn build_strata_launch_args(cfg: &ServeConfig) -> Vec<OsString> {
     let mut out = Vec::new();
     out.push(OsString::from("launch"));
@@ -258,6 +299,18 @@ pub fn build_strata_launch_args(cfg: &ServeConfig) -> Vec<OsString> {
     if let Some(ctx) = cfg.ctx {
         out.push(OsString::from("--context"));
         out.push(OsString::from(ctx.to_string()));
+    }
+    if let Some(ref kv) = cfg.kv {
+        if !kv.trim().is_empty() {
+            out.push(OsString::from("--kv"));
+            out.push(OsString::from(kv.trim()));
+        }
+    }
+    if let Some(ref gpu) = cfg.gpu {
+        if !gpu.trim().is_empty() {
+            out.push(OsString::from("--gpu"));
+            out.push(OsString::from(gpu.trim()));
+        }
     }
     if let Some(ref key) = cfg.api_key {
         out.push(OsString::from("--api-key"));
@@ -438,7 +491,9 @@ pub fn parse_args(args: &[OsString]) -> Result<Option<ServeConfig>, String> {
     let mut api_key: Option<String> = env::var("STRATA_API_KEY").ok().filter(|s| !s.is_empty());
     let mut vram_mib: Option<u64> = None;
     let mut vram_reserve_mib: Option<u64> = None;
+    let mut gpu: Option<String> = None;
     let mut gpu_usage_limit: Option<u8> = None;
+    let mut kv: Option<String> = None;
     let mut raw_loras: Vec<(String, Option<f64>)> = Vec::new();
     let mut draft: Option<PathBuf> = None;
     let mut draft_window: Option<u8> = None;
@@ -467,7 +522,7 @@ pub fn parse_args(args: &[OsString]) -> Result<Option<ServeConfig>, String> {
                     "usage: strata serve --model PATH [--model-path PATH] [--host HOST] [--port PORT] [--ctx N] [--gen N]\n\
                      \x20      [--served-model-name NAME] [--api-key KEY] [--engine PATH]\n\
                      \x20      [--lora PATH[:SCALE]|auto]... [--draft PATH|--draft-model PATH] [--draft-window 1..16] [--draft-conf 0.0..1.0]\n\
-                     \x20      [--vram-mib N] [--vram-reserve-mib N] [--gpu-usage-limit 1..100]\n\
+                     \x20      [--vram-mib N] [--vram-reserve-mib N] [--gpu LIST] [--gpu-usage-limit 1..100] [--kv FORMAT]\n\
                      \x20      [--cpu-only] [--no-mmap] [--no-discovery] [--discovery-port PORT]\n\
                      \x20      [--show-plan] [--qr] [--dry-run]"
                 );
@@ -538,6 +593,17 @@ pub fn parse_args(args: &[OsString]) -> Result<Option<ServeConfig>, String> {
                     .map_err(|_| format!("invalid --vram-reserve-mib '{v}'"))?;
                 vram_reserve_mib = Some(n);
             }
+            "--gpu" => {
+                let v = next(&mut i, "--gpu")?;
+                gpu = Some(normalize_gpu_list(v)?);
+            }
+            "--kv" => {
+                let v = next(&mut i, "--kv")?.trim();
+                if v.is_empty() {
+                    return Err("--kv requires a non-empty format".to_string());
+                }
+                kv = Some(v.to_string());
+            }
             "--gpu-usage-limit" => {
                 let v = next(&mut i, "--gpu-usage-limit")?;
                 let n: u8 = v
@@ -602,7 +668,9 @@ pub fn parse_args(args: &[OsString]) -> Result<Option<ServeConfig>, String> {
         api_key,
         vram_mib,
         vram_reserve_mib,
+        gpu,
         gpu_usage_limit,
+        kv,
         loras,
         draft,
         draft_window,
@@ -748,7 +816,8 @@ pub fn run(args: &[OsString]) -> Option<ExitCode> {
             .map(|s| s.to_string_lossy().into_owned())
             .collect::<Vec<_>>()
             .join(" ");
-        println!("{exe} {joined}");
+        let env_prefix = format_gpu_env_prefix(cfg.gpu.as_deref());
+        println!("{env_prefix}{exe} {joined}");
         return Some(ExitCode::SUCCESS);
     }
 
@@ -778,6 +847,7 @@ pub fn run(args: &[OsString]) -> Option<ExitCode> {
     };
 
     let mut cmd = Command::new(engine_path);
+    apply_gpu_env(&mut cmd, cfg.gpu.as_deref());
     cmd.args(&engine_args);
 
     #[cfg(unix)]
@@ -1193,5 +1263,69 @@ mod tests {
         assert!(plan_args.contains(&"--plan".to_string()));
         assert!(!plan_args.contains(&"--listen".to_string()));
         assert!(!plan_args.contains(&"--port".to_string()));
+    }
+
+    #[test]
+    fn parses_and_forwards_gpu_and_kv_and_pins_gpu_env() {
+        let cfg = parse_args(&os(&[
+            "--model",
+            "/models/NemoChonk.gguf",
+            "--gpu",
+            "0",
+            "--kv",
+            "k8v4",
+            "--ctx",
+            "262144",
+            "--vram-reserve-mib",
+            "4000",
+        ]))
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(cfg.gpu.as_deref(), Some("0"));
+        assert_eq!(cfg.kv.as_deref(), Some("k8v4"));
+
+        let args: Vec<String> = build_strata_launch_args(&cfg)
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.windows(2).any(|w| w == ["--gpu", "0"]));
+        assert!(args.windows(2).any(|w| w == ["--kv", "k8v4"]));
+        assert!(args.windows(2).any(|w| w == ["--context", "262144"]));
+        assert!(args.windows(2).any(|w| w == ["--vram-reserve-mib", "4000"]));
+
+        // MiniCPM5 engine args must not include unknown --gpu/--kv flags.
+        let mc5_args: Vec<String> = build_engine_args(&cfg)
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert!(!mc5_args.contains(&"--gpu".to_string()));
+        assert!(!mc5_args.contains(&"--kv".to_string()));
+
+        // Multi-GPU normalization and validation.
+        let multi = parse_args(&os(&["--model", "m.gguf", "--gpu", "0, 1"]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(multi.gpu.as_deref(), Some("0,1"));
+        assert!(parse_args(&os(&["--model", "m.gguf", "--gpu", ""])).is_err());
+        assert!(parse_args(&os(&["--model", "m.gguf", "--gpu", "abc"])).is_err());
+        assert!(parse_args(&os(&["--model", "m.gguf", "--kv", "   "])).is_err());
+
+        // Env pinning sets HIP, ROCR, and CUDA visible devices.
+        let mut cmd = Command::new("true");
+        apply_gpu_env(&mut cmd, cfg.gpu.as_deref());
+        let envs: std::collections::HashMap<String, String> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_str()?.to_string(), v?.to_str()?.to_string())))
+            .collect();
+        assert_eq!(envs.get("HIP_VISIBLE_DEVICES").map(String::as_str), Some("0"));
+        assert_eq!(envs.get("ROCR_VISIBLE_DEVICES").map(String::as_str), Some("0"));
+        assert_eq!(envs.get("CUDA_VISIBLE_DEVICES").map(String::as_str), Some("0"));
+
+        assert_eq!(
+            format_gpu_env_prefix(Some("0")),
+            "env HIP_VISIBLE_DEVICES=0 ROCR_VISIBLE_DEVICES=0 CUDA_VISIBLE_DEVICES=0 "
+        );
+        assert_eq!(format_gpu_env_prefix(None), "");
     }
 }

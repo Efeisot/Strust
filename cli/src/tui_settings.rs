@@ -2359,6 +2359,24 @@ impl PresetConfig {
             out.push(OsString::from("--gen"));
             out.push(OsString::from(gen.to_string()));
         }
+        if let Some(ref gpus) = self.gpus {
+            if !gpus.is_empty() {
+                let list = gpus
+                    .iter()
+                    .map(|g| g.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                out.push(OsString::from("--gpu"));
+                out.push(OsString::from(list));
+            }
+        }
+        if let Some(ref kv) = self.kv {
+            let kv = kv.trim();
+            if !kv.is_empty() {
+                out.push(OsString::from("--kv"));
+                out.push(OsString::from(kv));
+            }
+        }
         if let Some(ref name) = self.served_model_name {
             out.push(OsString::from("--served-model-name"));
             out.push(OsString::from(name));
@@ -3439,6 +3457,28 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["--lora", "models/loras/pi:0.80"]));
         assert!(args.windows(2).any(|w| w == ["--api-key", "sk-strata-secret123456"]));
         assert!(args.iter().any(|a| a == "--qr"));
+        assert!(!args.iter().any(|a| a == "--gpu"));
+        assert!(!args.iter().any(|a| a == "--kv"));
+
+        cfg.gpus = Some(vec![0]);
+        cfg.kv = Some("k8v4".to_string());
+        let args_with_gpu_kv: Vec<String> = cfg
+            .build_serve_args()
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(args_with_gpu_kv.windows(2).any(|w| w == ["--gpu", "0"]));
+        assert!(args_with_gpu_kv.windows(2).any(|w| w == ["--kv", "k8v4"]));
+
+        cfg.gpus = Some(vec![0, 1]);
+        cfg.kv = Some("  ".to_string());
+        let args_multi_gpu: Vec<String> = cfg
+            .build_serve_args()
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(args_multi_gpu.windows(2).any(|w| w == ["--gpu", "0,1"]));
+        assert!(!args_multi_gpu.iter().any(|a| a == "--kv"));
     }
 
     #[test]
