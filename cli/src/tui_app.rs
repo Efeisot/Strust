@@ -226,16 +226,28 @@ impl TuiTheme {
 }
 
 pub fn theme_config_path() -> Option<std::path::PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    if home.is_empty() {
+    if let Some(p) = std::env::var_os("STRATA_TUI_THEME_PATH") {
+        if !p.is_empty() {
+            return Some(std::path::PathBuf::from(p));
+        }
+    }
+    #[cfg(test)]
+    {
         return None;
     }
-    Some(
-        std::path::PathBuf::from(home)
-            .join(".config")
-            .join("strata")
-            .join("tui_theme"),
-    )
+    #[cfg(not(test))]
+    {
+        let home = std::env::var_os("HOME")?;
+        if home.is_empty() {
+            return None;
+        }
+        Some(
+            std::path::PathBuf::from(home)
+                .join(".config")
+                .join("strata")
+                .join("tui_theme"),
+        )
+    }
 }
 
 pub fn load_tui_theme() -> TuiTheme {
