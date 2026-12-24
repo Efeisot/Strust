@@ -45,9 +45,9 @@ See **[INDEX.md](INDEX.md)** for the full repository map, **[docs/MINICPM5.md](d
 
 > **Co-exists safely with Strata:** Installing `strust` only creates `~/.local/bin/strust` and **never overwrites** an existing `~/.local/bin/strata`.
 
-### Option A — 1-Minute Linux Quick Install (CLI + TUI)
+### Option A — 1-Minute Quick Install (CLI + TUI)
 
-Make sure you have `git`, `rustup` (`cargo`), and `cmake`/`ninja` installed, then run:
+Works with **all Strata engine backends** (NVIDIA CUDA, AMD ROCm/HIP, Apple Metal, Intel SYCL, and CPU). Make sure you have `git` and `rustup` (`cargo`) installed, then run:
 
 ```bash
 git clone https://github.com/Efeisot/Strust.git && cd Strust \
@@ -59,20 +59,26 @@ git clone https://github.com/Efeisot/Strust.git && cd Strust \
 
 *(Ensure `~/.local/bin` is in your `PATH`: `export PATH="$HOME/.local/bin:$PATH"`.)*
 
-### Option B — Build the `strata-minicpm5` Engine (Optional GPU / CPU)
+Then launch the TUI and pick any model:
 
-- **AMD RDNA4 (`gfx1200`, e.g. RX 9060 XT, ROCm HIP):**
-  ```bash
-  cmake -S engine/src/minicpm5 -B /tmp/mc5-hip-build -G Ninja -DCMAKE_BUILD_TYPE=Release -DMC5_ENABLE_HIP=ON -DCMAKE_HIP_ARCHITECTURES=gfx1200 \
-    && cmake --build /tmp/mc5-hip-build -j \
-    && mkdir -p engines && cp /tmp/mc5-hip-build/strata-minicpm5 engines/strata-minicpm5
-  ```
-- **CPU-Only (any Linux machine):**
-  ```bash
-  cmake -S engine/src/minicpm5 -B /tmp/mc5-cpu-build -G Ninja -DCMAKE_BUILD_TYPE=Release -DMC5_ENABLE_HIP=OFF \
-    && cmake --build /tmp/mc5-cpu-build -j \
-    && mkdir -p engines && cp /tmp/mc5-cpu-build/strata-minicpm5 engines/strata-minicpm5
-  ```
+```bash
+strust launch
+```
+
+<details>
+<summary><strong>Optional: Building the standalone <code>strata-minicpm5</code> engine from source</strong></summary>
+
+If you specifically want to run **MiniCPM5-15B-A2.5B** with our standalone `strata-minicpm5` engine (ROCm HIP or CPU), see [docs/MINICPM5.md](docs/MINICPM5.md) or build it with CMake + Ninja:
+
+```bash
+# AMD ROCm HIP (adjust -DCMAKE_HIP_ARCHITECTURES to your GPU, e.g. gfx1200 / gfx1100)
+cmake -S engine/src/minicpm5 -B /tmp/mc5-build -G Ninja -DCMAKE_BUILD_TYPE=Release -DMC5_ENABLE_HIP=ON -DCMAKE_HIP_ARCHITECTURES=gfx1200 \
+  && cmake --build /tmp/mc5-build -j \
+  && mkdir -p engines && cp /tmp/mc5-build/strata-minicpm5 engines/strata-minicpm5
+
+# Or CPU-only: replace -DMC5_ENABLE_HIP=ON with -DMC5_ENABLE_HIP=OFF
+```
+</details>
 
 ### Keeping Strust Up to Date (`strust update`)
 
