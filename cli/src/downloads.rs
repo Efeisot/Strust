@@ -322,6 +322,39 @@ pub const CATALOG: &[CatalogEntry] = &[
         notes: "Qwen4-35B-A3B GSQ-RCO Q4_K_S (4.5 bpw K-quant)",
     },
     CatalogEntry {
+        id: "qwen4-gsq-vision",
+        category: Category::Models,
+        repo: "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+        family: "qwen4",
+        default_file: Some("mmproj-Qwen4-35B-A3B-BF16.gguf"),
+        approx_gb: Some(0.84),
+        harness: None,
+        format: "gguf",
+        notes: "Qwen4-35B-A3B GSQ-RCO Vision mmproj (BF16)",
+    },
+    CatalogEntry {
+        id: "qwen4-gsq-ngram-q8",
+        category: Category::Models,
+        repo: "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+        family: "qwen4",
+        default_file: Some("ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf"),
+        approx_gb: Some(20.27),
+        harness: None,
+        format: "gguf",
+        notes: "Qwen4-35B-A3B GSQ-RCO n-gram PLE table (Q8_0)",
+    },
+    CatalogEntry {
+        id: "qwen4-gsq-ngram-bf16",
+        category: Category::Models,
+        repo: "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+        family: "qwen4",
+        default_file: Some("ngram/Qwen4-35B-A3B-ngram-BF16.gguf"),
+        approx_gb: Some(38.15),
+        harness: None,
+        format: "gguf",
+        notes: "Qwen4-35B-A3B GSQ-RCO n-gram PLE table (BF16)",
+    },
+    CatalogEntry {
         id: "qwen4-gsq-iq2-s-abl",
         category: Category::Models,
         repo: "SC117/Qwen4-35B-A3B-abliterated-GSQ-RCO-GGUF",
@@ -465,6 +498,83 @@ pub const CATALOG: &[CatalogEntry] = &[
         format: "gguf",
         notes: "NemoChonk-Nano-95B-A7B GSQ-RCO 3.25-bit GGUF (pending public URL)",
     },
+    CatalogEntry {
+        id: "nemochonk-gsq-iq2-xxs",
+        category: Category::Models,
+        repo: "ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF",
+        family: "nemochonk",
+        default_file: Some("NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XXS.gguf"),
+        approx_gb: Some(26.21),
+        harness: None,
+        format: "gguf",
+        notes: "NemoChonk-Nano-95B-A7B Preview GSQ-RCO IQ2_XXS (ISTA-DASLab)",
+    },
+    CatalogEntry {
+        id: "nemochonk-gsq-iq2-xs",
+        category: Category::Models,
+        repo: "ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF",
+        family: "nemochonk",
+        default_file: Some("NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XS.gguf"),
+        approx_gb: Some(28.95),
+        harness: None,
+        format: "gguf",
+        notes: "NemoChonk-Nano-95B-A7B Preview GSQ-RCO IQ2_XS (ISTA-DASLab)",
+    },
+    CatalogEntry {
+        id: "nemochonk-gsq-iq2-s",
+        category: Category::Models,
+        repo: "ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF",
+        family: "nemochonk",
+        default_file: Some("NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_S.gguf"),
+        approx_gb: Some(31.71),
+        harness: None,
+        format: "gguf",
+        notes: "NemoChonk-Nano-95B-A7B Preview GSQ-RCO IQ2_S (ISTA-DASLab)",
+    },
+    CatalogEntry {
+        id: "nemochonk-gsq-iq3-xxs",
+        category: Category::Models,
+        repo: "ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF",
+        family: "nemochonk",
+        default_file: Some("NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_XXS.gguf"),
+        approx_gb: Some(34.47),
+        harness: None,
+        format: "gguf",
+        notes: "NemoChonk-Nano-95B-A7B Preview GSQ-RCO IQ3_XXS (ISTA-DASLab)",
+    },
+    CatalogEntry {
+        id: "nemochonk-gsq-iq3-s",
+        category: Category::Models,
+        repo: "ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF",
+        family: "nemochonk",
+        default_file: Some("NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf"),
+        approx_gb: Some(37.22),
+        harness: None,
+        format: "gguf",
+        notes: "NemoChonk-Nano-95B-A7B Preview GSQ-RCO IQ3_S (ISTA-DASLab)",
+    },
+    CatalogEntry {
+        id: "nemochonk-gsq-vision",
+        category: Category::Models,
+        repo: "ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF",
+        family: "nemochonk",
+        default_file: Some("mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf"),
+        approx_gb: Some(1.70),
+        harness: None,
+        format: "gguf",
+        notes: "NemoChonk-Nano-95B-A7B Preview Vision mmproj (Q8_0)",
+    },
+    CatalogEntry {
+        id: "nemochonk-gsq-vision-bf16",
+        category: Category::Models,
+        repo: "ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF",
+        family: "nemochonk",
+        default_file: Some("mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf"),
+        approx_gb: Some(3.14),
+        harness: None,
+        format: "gguf",
+        notes: "NemoChonk-Nano-95B-A7B Preview Vision mmproj (BF16)",
+    },
     // --- Models: DeepSeek-V4.1-Flash-1214 (v0.2.40 official 5-shard GSQ-RCO GGUF) ---
     CatalogEntry {
         id: "dsv41-gsq-iq1-s",
@@ -554,6 +664,73 @@ pub const CATALOG: &[CatalogEntry] = &[
         format: "safetensors",
         notes: "DeepSeek-V4.1-Flash-1214 official weights (MXFP8 Engram model-00047/00048)",
     },
+    // --- Models: DeepSeek-V4.1-Flash-1017 (ISTA-DASLab GSQ-RCO + Coder GGUF) ---
+    CatalogEntry {
+        id: "dsv41-1017-gsq-iq1-m",
+        category: Category::Models,
+        repo: "ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF",
+        family: "deepseek41",
+        default_file: Some("DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ1_M-0000*-of-00006.gguf"),
+        approx_gb: Some(112.43),
+        harness: None,
+        format: "gguf",
+        notes: "DeepSeek-V4.1-Flash-1017 GSQ-RCO IQ1_M (shards 1-5 of 6)",
+    },
+    CatalogEntry {
+        id: "dsv41-1017-gsq-iq2-xxs",
+        category: Category::Models,
+        repo: "ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF",
+        family: "deepseek41",
+        default_file: Some("DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XXS-0000*-of-00006.gguf"),
+        approx_gb: Some(128.75),
+        harness: None,
+        format: "gguf",
+        notes: "DeepSeek-V4.1-Flash-1017 GSQ-RCO IQ2_XXS (shards 1-5 of 6)",
+    },
+    CatalogEntry {
+        id: "dsv41-1017-gsq-iq2-xs",
+        category: Category::Models,
+        repo: "ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF",
+        family: "deepseek41",
+        default_file: Some("DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XS-0000*-of-00006.gguf"),
+        approx_gb: Some(144.57),
+        harness: None,
+        format: "gguf",
+        notes: "DeepSeek-V4.1-Flash-1017 GSQ-RCO IQ2_XS (shards 1-5 of 6)",
+    },
+    CatalogEntry {
+        id: "dsv41-1017-engram-iq4",
+        category: Category::Models,
+        repo: "ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF",
+        family: "deepseek41",
+        default_file: Some("DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf"),
+        approx_gb: Some(103.00),
+        harness: None,
+        format: "gguf",
+        notes: "DeepSeek-V4.1-Flash-1017 Engram table (IQ4_NL GGUF)",
+    },
+    CatalogEntry {
+        id: "dsv41-1017-vision",
+        category: Category::Models,
+        repo: "ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF",
+        family: "deepseek41",
+        default_file: Some("mmproj-DeepSeek-V4.1-Flash-1017-BF16.gguf"),
+        approx_gb: Some(0.91),
+        harness: None,
+        format: "gguf",
+        notes: "DeepSeek-V4.1-Flash-1017 Vision mmproj (BF16)",
+    },
+    CatalogEntry {
+        id: "dsv41-1017-coder-iq2-xxs",
+        category: Category::Models,
+        repo: "ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-GGUF",
+        family: "deepseek41",
+        default_file: Some("IQ2_XXS/*"),
+        approx_gb: Some(67.17),
+        harness: None,
+        format: "gguf",
+        notes: "DeepSeek-V4.1-Flash-1017 Coder GSQ-RCO IQ2_XXS (shards 1-5 of 6)",
+    },
     // --- Models: Inkling-2-Mini ---
     CatalogEntry {
         id: "inkling2-mini",
@@ -611,6 +788,50 @@ pub const CATALOG: &[CatalogEntry] = &[
         notes: "Inkling-2-Mini GSQ-RCO IQ3_S (3.5-bit GGUF)",
     },
     CatalogEntry {
+        id: "inkling2-gsq-iq2-s",
+        category: Category::Models,
+        repo: "ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF",
+        family: "inkling2",
+        default_file: Some("Inkling-2-Mini-GSQ-RCO-IQ2_S.gguf"),
+        approx_gb: Some(8.36),
+        harness: None,
+        format: "gguf",
+        notes: "Inkling-2-Mini GSQ-RCO IQ2_S (ISTA-DASLab)",
+    },
+    CatalogEntry {
+        id: "inkling2-gsq-q2-k-xl",
+        category: Category::Models,
+        repo: "ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF",
+        family: "inkling2",
+        default_file: Some("Inkling-2-Mini-GSQ-RCO-Q2_K_XL.gguf"),
+        approx_gb: Some(9.12),
+        harness: None,
+        format: "gguf",
+        notes: "Inkling-2-Mini GSQ-RCO Q2_K_XL (ISTA-DASLab)",
+    },
+    CatalogEntry {
+        id: "inkling2-gsq-iq3-xxs",
+        category: Category::Models,
+        repo: "ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF",
+        family: "inkling2",
+        default_file: Some("Inkling-2-Mini-GSQ-RCO-IQ3_XXS.gguf"),
+        approx_gb: Some(9.88),
+        harness: None,
+        format: "gguf",
+        notes: "Inkling-2-Mini GSQ-RCO IQ3_XXS (ISTA-DASLab)",
+    },
+    CatalogEntry {
+        id: "inkling2-gsq-vision",
+        category: Category::Models,
+        repo: "ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF",
+        family: "inkling2",
+        default_file: Some("mmproj-Inkling-2-Mini-BF16.gguf"),
+        approx_gb: Some(0.60),
+        harness: None,
+        format: "gguf",
+        notes: "Inkling-2-Mini GSQ-RCO Vision mmproj (BF16)",
+    },
+    CatalogEntry {
         id: "inkling2-ud-q4-k-xl",
         category: Category::Models,
         repo: "unsloth/Inkling-2-Mini-GGUF",
@@ -632,6 +853,116 @@ pub const CATALOG: &[CatalogEntry] = &[
         harness: None,
         format: "gguf/safetensors",
         notes: "Muse-Glimmer 1.5 30B GSQ-RCO",
+    },
+    CatalogEntry {
+        id: "glimmer-gsq-iq2-xs",
+        category: Category::Models,
+        repo: "ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF",
+        family: "glimmer",
+        default_file: Some("Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_XS.gguf"),
+        approx_gb: Some(10.23),
+        harness: None,
+        format: "gguf",
+        notes: "Muse-Glimmer-1.5-30B GSQ-RCO IQ2_XS (ISTA-DASLab)",
+    },
+    CatalogEntry {
+        id: "glimmer-gsq-iq2-s",
+        category: Category::Models,
+        repo: "ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF",
+        family: "glimmer",
+        default_file: Some("Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_S.gguf"),
+        approx_gb: Some(10.99),
+        harness: None,
+        format: "gguf",
+        notes: "Muse-Glimmer-1.5-30B GSQ-RCO IQ2_S (ISTA-DASLab)",
+    },
+    CatalogEntry {
+        id: "glimmer-gsq-iq3-xxs",
+        category: Category::Models,
+        repo: "ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF",
+        family: "glimmer",
+        default_file: Some("Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf"),
+        approx_gb: Some(11.76),
+        harness: None,
+        format: "gguf",
+        notes: "Muse-Glimmer-1.5-30B GSQ-RCO IQ3_XXS (ISTA-DASLab)",
+    },
+    CatalogEntry {
+        id: "glimmer-gsq-iq3-s",
+        category: Category::Models,
+        repo: "ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF",
+        family: "glimmer",
+        default_file: Some("Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf"),
+        approx_gb: Some(12.52),
+        harness: None,
+        format: "gguf",
+        notes: "Muse-Glimmer-1.5-30B GSQ-RCO IQ3_S (ISTA-DASLab)",
+    },
+    CatalogEntry {
+        id: "glimmer-vision",
+        category: Category::Models,
+        repo: "ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF",
+        family: "glimmer",
+        default_file: Some("mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf"),
+        approx_gb: Some(1.91),
+        harness: None,
+        format: "gguf",
+        notes: "Muse-Glimmer-1.5-30B Vision mmproj (Q8_0)",
+    },
+    CatalogEntry {
+        id: "glimmer-vision-bf16",
+        category: Category::Models,
+        repo: "ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF",
+        family: "glimmer",
+        default_file: Some("mmproj-Muse-Glimmer-1.5-30B-BF16.gguf"),
+        approx_gb: Some(3.59),
+        harness: None,
+        format: "gguf",
+        notes: "Muse-Glimmer-1.5-30B Vision mmproj (BF16)",
+    },
+    CatalogEntry {
+        id: "glimmer-chips-iq2-xs",
+        category: Category::Models,
+        repo: "Kujirachan/Muse-Glimmer-1.5-30B-GSQ-RCO-CHiPS-Abliterated-GGUF",
+        family: "glimmer",
+        default_file: Some("Muse-Glimmer-1.5-30B-GSQ-RCO-CHiPS-Abliterated-IQ2_XS.gguf"),
+        approx_gb: Some(10.23),
+        harness: None,
+        format: "gguf",
+        notes: "Muse-Glimmer-1.5-30B GSQ-RCO CHiPS-Abliterated IQ2_XS (Kujirachan)",
+    },
+    CatalogEntry {
+        id: "glimmer-chips-iq2-s",
+        category: Category::Models,
+        repo: "Kujirachan/Muse-Glimmer-1.5-30B-GSQ-RCO-CHiPS-Abliterated-GGUF",
+        family: "glimmer",
+        default_file: Some("Muse-Glimmer-1.5-30B-GSQ-RCO-CHiPS-Abliterated-IQ2_S.gguf"),
+        approx_gb: Some(10.99),
+        harness: None,
+        format: "gguf",
+        notes: "Muse-Glimmer-1.5-30B GSQ-RCO CHiPS-Abliterated IQ2_S (Kujirachan)",
+    },
+    CatalogEntry {
+        id: "glimmer-chips-iq3-xxs",
+        category: Category::Models,
+        repo: "Kujirachan/Muse-Glimmer-1.5-30B-GSQ-RCO-CHiPS-Abliterated-GGUF",
+        family: "glimmer",
+        default_file: Some("Muse-Glimmer-1.5-30B-GSQ-RCO-CHiPS-Abliterated-IQ3_XXS.gguf"),
+        approx_gb: Some(11.76),
+        harness: None,
+        format: "gguf",
+        notes: "Muse-Glimmer-1.5-30B GSQ-RCO CHiPS-Abliterated IQ3_XXS (Kujirachan)",
+    },
+    CatalogEntry {
+        id: "glimmer-chips-iq3-s",
+        category: Category::Models,
+        repo: "Kujirachan/Muse-Glimmer-1.5-30B-GSQ-RCO-CHiPS-Abliterated-GGUF",
+        family: "glimmer",
+        default_file: Some("Muse-Glimmer-1.5-30B-GSQ-RCO-CHiPS-Abliterated-IQ3_S.gguf"),
+        approx_gb: Some(12.52),
+        harness: None,
+        format: "gguf",
+        notes: "Muse-Glimmer-1.5-30B GSQ-RCO CHiPS-Abliterated IQ3_S (Kujirachan)",
     },
     CatalogEntry {
         id: "hy4-sq-64",
@@ -755,6 +1086,17 @@ pub const CATALOG: &[CatalogEntry] = &[
         harness: None,
         format: "gguf",
         notes: "Qwen3.8-Flash-Next GSQ-RCO IQ3_S (3.33 bpw experts)",
+    },
+    CatalogEntry {
+        id: "qwen38-flash-vision",
+        category: Category::Models,
+        repo: "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF",
+        family: "qwen",
+        default_file: Some("mmproj-Qwen3.8-Flash-Next-BF16.gguf"),
+        approx_gb: Some(0.85),
+        harness: None,
+        format: "gguf",
+        notes: "Qwen3.8-Flash-Next Vision mmproj (BF16)",
     },
     CatalogEntry {
         id: "qwen38-swift-q2-0",
@@ -987,6 +1329,106 @@ pub const CATALOG: &[CatalogEntry] = &[
         format: "safetensors",
         notes: "Qwen3.8-Flash-Next FP4-Local ModelOpt (NVIDIA only)",
     },
+    // --- Models: Qwen3.8-27B (ISTA-DASLab GSQ-RCO GGUF) ---
+    CatalogEntry {
+        id: "qwen38-27b-gsq-iq2-xs",
+        category: Category::Models,
+        repo: "ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF",
+        family: "qwen38",
+        default_file: Some("Qwen3.8-27B-GSQ-RCO-IQ2_XS.gguf"),
+        approx_gb: Some(7.84),
+        harness: None,
+        format: "gguf",
+        notes: "Qwen3.8-27B GSQ-RCO IQ2_XS (ISTA-DASLab)",
+    },
+    CatalogEntry {
+        id: "qwen38-27b-gsq-iq2-xs-mtp",
+        category: Category::Models,
+        repo: "ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF",
+        family: "qwen38",
+        default_file: Some("Qwen3.8-27B-GSQ-RCO-IQ2_XS-mtp.gguf"),
+        approx_gb: Some(8.17),
+        harness: None,
+        format: "gguf",
+        notes: "Qwen3.8-27B GSQ-RCO IQ2_XS with MTP (ISTA-DASLab)",
+    },
+    CatalogEntry {
+        id: "qwen38-27b-gsq-iq2-s",
+        category: Category::Models,
+        repo: "ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF",
+        family: "qwen38",
+        default_file: Some("Qwen3.8-27B-GSQ-RCO-IQ2_S.gguf"),
+        approx_gb: Some(8.62),
+        harness: None,
+        format: "gguf",
+        notes: "Qwen3.8-27B GSQ-RCO IQ2_S (ISTA-DASLab)",
+    },
+    CatalogEntry {
+        id: "qwen38-27b-gsq-iq2-s-mtp",
+        category: Category::Models,
+        repo: "ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF",
+        family: "qwen38",
+        default_file: Some("Qwen3.8-27B-GSQ-RCO-IQ2_S-mtp.gguf"),
+        approx_gb: Some(8.95),
+        harness: None,
+        format: "gguf",
+        notes: "Qwen3.8-27B GSQ-RCO IQ2_S with MTP (ISTA-DASLab)",
+    },
+    CatalogEntry {
+        id: "qwen38-27b-gsq-iq3-xxs",
+        category: Category::Models,
+        repo: "ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF",
+        family: "qwen38",
+        default_file: Some("Qwen3.8-27B-GSQ-RCO-IQ3_XXS.gguf"),
+        approx_gb: Some(9.40),
+        harness: None,
+        format: "gguf",
+        notes: "Qwen3.8-27B GSQ-RCO IQ3_XXS (ISTA-DASLab)",
+    },
+    CatalogEntry {
+        id: "qwen38-27b-gsq-iq3-xxs-mtp",
+        category: Category::Models,
+        repo: "ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF",
+        family: "qwen38",
+        default_file: Some("Qwen3.8-27B-GSQ-RCO-IQ3_XXS-mtp.gguf"),
+        approx_gb: Some(9.73),
+        harness: None,
+        format: "gguf",
+        notes: "Qwen3.8-27B GSQ-RCO IQ3_XXS with MTP (ISTA-DASLab)",
+    },
+    CatalogEntry {
+        id: "qwen38-27b-gsq-iq3-s",
+        category: Category::Models,
+        repo: "ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF",
+        family: "qwen38",
+        default_file: Some("Qwen3.8-27B-GSQ-RCO-IQ3_S.gguf"),
+        approx_gb: Some(10.96),
+        harness: None,
+        format: "gguf",
+        notes: "Qwen3.8-27B GSQ-RCO IQ3_S (ISTA-DASLab)",
+    },
+    CatalogEntry {
+        id: "qwen38-27b-gsq-iq3-s-mtp",
+        category: Category::Models,
+        repo: "ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF",
+        family: "qwen38",
+        default_file: Some("Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf"),
+        approx_gb: Some(11.29),
+        harness: None,
+        format: "gguf",
+        notes: "Qwen3.8-27B GSQ-RCO IQ3_S with MTP (ISTA-DASLab)",
+    },
+    CatalogEntry {
+        id: "qwen38-27b-vision",
+        category: Category::Models,
+        repo: "ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF",
+        family: "qwen38",
+        default_file: Some("mmproj-Qwen3.8-27B-BF16.gguf"),
+        approx_gb: Some(0.87),
+        harness: None,
+        format: "gguf",
+        notes: "Qwen3.8-27B Vision mmproj (BF16)",
+    },
     // --- Drafters (DSpark, MTP, DMTP5, DFlash2) ---
     CatalogEntry {
         id: "minicpm5-dspark",
@@ -1075,6 +1517,50 @@ pub const CATALOG: &[CatalogEntry] = &[
         harness: None,
         format: "gguf",
         notes: "DeepSeek-V4.1-Flash-1214 DSpark-3 MoE drafter (MXFP4; adaptive)",
+    },
+    CatalogEntry {
+        id: "nemochonk-gsq-mtp",
+        category: Category::Drafters,
+        repo: "ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF",
+        family: "nemochonk",
+        default_file: Some("mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"),
+        approx_gb: Some(3.29),
+        harness: None,
+        format: "gguf",
+        notes: "NemoChonk-Nano-95B-A7B Preview MTP drafter (MXFP4)",
+    },
+    CatalogEntry {
+        id: "glimmer-dflash",
+        category: Category::Drafters,
+        repo: "ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF",
+        family: "glimmer",
+        default_file: Some("dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf"),
+        approx_gb: Some(1.75),
+        harness: None,
+        format: "gguf",
+        notes: "Muse-Glimmer-1.5-30B DFlash drafter (Q4_K)",
+    },
+    CatalogEntry {
+        id: "inkling2-dspark-q8",
+        category: Category::Drafters,
+        repo: "ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF",
+        family: "inkling2",
+        default_file: Some("dspark-Inkling-2-Mini-Q8_0.gguf"),
+        approx_gb: Some(0.38),
+        harness: None,
+        format: "gguf",
+        notes: "Inkling-2-Mini DSpark drafter (Q8_0)",
+    },
+    CatalogEntry {
+        id: "inkling2-dspark-bf16",
+        category: Category::Drafters,
+        repo: "ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF",
+        family: "inkling2",
+        default_file: Some("dspark-Inkling-2-Mini-BF16.gguf"),
+        approx_gb: Some(0.70),
+        harness: None,
+        format: "gguf",
+        notes: "Inkling-2-Mini DSpark drafter (BF16)",
     },
     // --- Harness LoRA Adapters ---
     CatalogEntry {
@@ -1968,11 +2454,11 @@ mod tests {
     #[test]
     fn filters_by_category_and_family() {
         let drafters = filter_catalog(Some(Category::Drafters), None);
-        assert_eq!(drafters.len(), 8);
+        assert_eq!(drafters.len(), 12);
         assert!(drafters.iter().all(|e| e.category == Category::Drafters));
 
         let dsv41_models = filter_catalog(Some(Category::Models), Some("deepseek41"));
-        assert_eq!(dsv41_models.len(), 8);
+        assert_eq!(dsv41_models.len(), 14);
         assert!(dsv41_models.iter().all(|e| e.family == "deepseek41"));
         assert_eq!(
             find_catalog_entry("dsv41-gsq-iq1-s").unwrap().default_file,
@@ -1984,7 +2470,7 @@ mod tests {
         );
 
         let nemochonk_models = filter_catalog(Some(Category::Models), Some("nemochonk"));
-        assert_eq!(nemochonk_models.len(), 7);
+        assert_eq!(nemochonk_models.len(), 14);
 
         let qwen4_loras = filter_catalog(Some(Category::Loras), Some("QWEN4"));
         assert_eq!(qwen4_loras.len(), 4);
@@ -1998,6 +2484,88 @@ mod tests {
 
         let hy4_models = filter_catalog(Some(Category::Models), Some("hy4-flash"));
         assert_eq!(hy4_models.len(), 5);
+    }
+
+    #[test]
+    fn gsq_rco_and_chips_entries_are_unique_and_cover_all_families() {
+        let mut seen = HashSet::new();
+        for entry in CATALOG {
+            assert!(
+                seen.insert(entry.id),
+                "duplicate catalog id '{}'",
+                entry.id
+            );
+        }
+
+        let ista_gsq_entries: Vec<&CatalogEntry> = CATALOG
+            .iter()
+            .filter(|e| e.repo.starts_with("ISTA-DASLab/") && e.repo.contains("GSQ-RCO"))
+            .collect();
+        let families: HashSet<&str> = ista_gsq_entries.iter().map(|e| e.family).collect();
+        for expected_family in [
+            "glimmer",
+            "qwen4",
+            "deepseek41",
+            "nemochonk",
+            "qwen",
+            "coder",
+            "qwen38",
+            "inkling2",
+        ] {
+            assert!(
+                families.contains(expected_family),
+                "missing ISTA-DASLab GSQ-RCO coverage for family '{expected_family}'"
+            );
+        }
+
+        for expected_repo in [
+            "ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF",
+            "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+            "ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF",
+            "ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF",
+            "ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-GGUF",
+            "ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF",
+            "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF",
+            "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF",
+            "ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF",
+            "ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF",
+            "Kujirachan/Muse-Glimmer-1.5-30B-GSQ-RCO-CHiPS-Abliterated-GGUF",
+        ] {
+            assert!(
+                CATALOG.iter().any(|e| e.repo == expected_repo),
+                "missing catalog entries for repo '{expected_repo}'"
+            );
+        }
+
+        for id in [
+            "glimmer-gsq-iq2-xs",
+            "glimmer-gsq-iq3-s",
+            "glimmer-dflash",
+            "glimmer-chips-iq2-xs",
+            "glimmer-chips-iq3-s",
+            "qwen4-gsq-vision",
+            "qwen4-gsq-ngram-q8",
+            "dsv41-1017-gsq-iq1-m",
+            "dsv41-1017-gsq-iq2-xxs",
+            "dsv41-1017-gsq-iq2-xs",
+            "dsv41-1017-coder-iq2-xxs",
+            "nemochonk-gsq-iq2-xxs",
+            "nemochonk-gsq-iq3-s",
+            "nemochonk-gsq-mtp",
+            "qwen38-flash-vision",
+            "qwen38-27b-gsq-iq2-xs",
+            "qwen38-27b-gsq-iq3-s-mtp",
+            "qwen38-27b-vision",
+            "inkling2-gsq-iq2-s",
+            "inkling2-gsq-q2-k-xl",
+            "inkling2-gsq-iq3-xxs",
+            "inkling2-dspark-q8",
+            "inkling2-dspark-bf16",
+        ] {
+            let entry = find_catalog_entry(id).unwrap_or_else(|| panic!("missing id '{id}'"));
+            assert!(entry.default_file.is_some(), "missing default_file for '{id}'");
+            assert!(entry.approx_gb.is_some(), "missing approx_gb for '{id}'");
+        }
     }
 
     #[test]

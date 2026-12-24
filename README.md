@@ -11,7 +11,7 @@
 
 ---
 
-**Strust** is built on top of upstream [**Strata**](https://github.com/Niko1221/Strata) (synced through **v0.2.40** / control **0.1.92** / engine **0.1.91**, including **DeepSeek-V4.1-Flash-1214 (`dsv41`)**, **NemoChonk GSQ-RCO HIP**, **Qwen4-35B-A3B**, **Inkling-2-Mini**, **Glimmer**, and **Ling-3.2-Air**) via [`Efeisot/Strata`](https://github.com/Efeisot/Strata), with the Electron desktop app (`app/`) and Python CLI completely replaced by **native Rust** and **Flutter**.
+**Strust** is built on top of upstream [**Strata**](https://github.com/Niko1221/Strata) (synced through **v0.2.41** / engine **0.1.93**, including **DeepSeek-V4.1-Flash (`1214` & `1017`)**, **NemoChonk-Nano-95B GSQ-RCO HIP**, **Muse-Glimmer 1.5 30B**, **Qwen4-35B-A3B**, **Qwen3.8-Flash-Next & 27B**, **Inkling-2-Mini**, and **Ling-3.2-Air**) via [`Efeisot/Strata`](https://github.com/Efeisot/Strata), with the Electron desktop app (`app/`) and Python CLI completely replaced by **native Rust** and **Flutter**.
 
 See **[INDEX.md](INDEX.md)** for the full repository map, **[docs/MINICPM5.md](docs/MINICPM5.md)** for real RX 9060 XT benchmarks, **[docs/RUST_CLI.md](docs/RUST_CLI.md)** for CLI reference, and **[docs/README.md](docs/README.md)** for the complete indexed documentation.
 
@@ -27,7 +27,67 @@ See **[INDEX.md](INDEX.md)** for the full repository map, **[docs/MINICPM5.md](d
 - **Android 16/17 Material 3 Expressive Client (`mobile/`):**
   - **7 Color Themes** (`Dynamic / Wallpaper`, `Obsidian Copper`, `Ocean Blue`, `Emerald Forest`, `Amethyst Purple`, `Crimson Rose`, `Monochrome Slate`), TR/EN localization, searchable **Chat History Drawer**, **Vision image upload**, **QR scanner** + **UDP LAN discovery**, and live GPU/telemetry monitor.
 
-## Installation
+## Strust vs. Strata — Component Comparison
+
+| Component | Upstream **Strata** (`v0.2.41`) | **Strust** (`v0.2.41`) | What We Changed / Added |
+| :--- | :--- | :--- | :--- |
+| **CLI & TUI Launcher** | Python (`terminal/strata_cli/`) + thin Rust wrapper | **100% Native Rust** (`cli/`, `ratatui`) | Zero Python dependency; full 9-menu preset editor, collapsible Model Tree Picker, inline editable Advanced flags, 9 TUI themes (incl. **AMOLED** & **Gruvbox**), `116` unit tests |
+| **Live Monitor** | Python Rich/Textual monitor | **Native Rust 7-Tab TUI** (`strust monitor`) | `[1] Overview` gauges/sparklines, `[2] Detail`, `[3] Slots`, `[4] Hardware`, `[5] Tuning`, `[6] Logs`, `[7] Connect` (QR + live post-launch Harness Connect) |
+| **Desktop / Mobile UI** | Electron desktop app (`app/`) | **Flutter Android/Linux Client** (`mobile/`) | Replaced Electron with Android 16/17 Material 3 Expressive app (7 color themes, TR/EN, Chat History, Vision upload, QR + UDP LAN discovery) |
+| **MiniCPM5-15B-A2.5B Engine** | Not included *(PR [#11138](https://github.com/Niko1221/Strata/pull/11138) opened upstream)* | **Standalone `strata-minicpm5`** (`engine/src/minicpm5/`) | RDNA4 `gfx1200` Wave32 FP16 WMMA FlashAttention-2 (`3,618 tok/s` pp), Split-K FlashDecoding, lazy 16K-chunk `256K` KV, DSpark BF16→Q8_0 drafter (`147.9 tok/s`), universal PEFT/GGUF LoRA |
+| **Core Strata Engines** | `qwen4`, `nemochonk`, `inkling2`, `glimmer`, `ling32`, `dsv41` | **Synced 1:1 through `v0.2.41`** (`engine 0.1.93`) | All upstream CUDA/HIP/Metal/SYCL/CPU engines & tests synced cleanly while preserving `strata-minicpm5` |
+| **Model Catalog (`downloads`)** | Official Strata catalog | **Strata + 44 `ISTA-DASLab` GSQ-RCO & `Kujirachan` CHiPS-Abliterated** | Added `ISTA-DASLab/*-GSQ-RCO-GGUF` (Muse-Glimmer, Qwen4, DeepSeek-V4.1-Flash 1214/1017/Coder, NemoChonk, Qwen3.8-27B/Flash, Inkling-2-Mini), `mmproj`, `DSpark`/`DFlash`/`MTP` drafters & live HF LoRA search |
+| **Coding Harness Integration** | `strata connect` (Python) | **Native Rust `strust connect` + Monitor `[7] Connect`** | Direct 1-click config writer for OpenCode (fixed singular `provider` schema), Pi, Claude Code, Codex, Continue, Cline, Roo Code, Aider, Cursor |
+| **Auto-Tune & Benchmarking** | `strata tune` / `bench` (Python) | **Native Rust `strust tune` & `bench`** | `--mode quick\|thorough`, `--apply`, `--vram-reserve-mib`, auto-runs before launch when enabled in Menu 7 (`Tuning`), durable JSON jobs & rollback |
+| **Self-Updater** | Python updater pointing to `Niko1221/Strata` | **Native Rust `strust update`** | Checks `Efeisot/Strust` GitHub Releases & git `origin/main`; auto-updates via `--from-source` (`git pull` + `cargo build`) or `--from-release` without touching `~/.local/bin/strata` |
+
+## Easy Installation (Quick Start)
+
+> **Co-exists safely with Strata:** Installing `strust` only creates `~/.local/bin/strust` and **never overwrites** an existing `~/.local/bin/strata`.
+
+### Option A — 1-Minute Linux Quick Install (CLI + TUI)
+
+Make sure you have `git`, `rustup` (`cargo`), and `cmake`/`ninja` installed, then run:
+
+```bash
+git clone https://github.com/Efeisot/Strust.git && cd Strust \
+  && cargo build --release --manifest-path cli/Cargo.toml \
+  && mkdir -p ~/.local/bin \
+  && ln -sf "$(pwd)/cli/target/release/strust" ~/.local/bin/strust \
+  && strust --version
+```
+
+*(Ensure `~/.local/bin` is in your `PATH`: `export PATH="$HOME/.local/bin:$PATH"`.)*
+
+### Option B — Build the `strata-minicpm5` Engine (Optional GPU / CPU)
+
+- **AMD RDNA4 (`gfx1200`, e.g. RX 9060 XT, ROCm HIP):**
+  ```bash
+  cmake -S engine/src/minicpm5 -B /tmp/mc5-hip-build -G Ninja -DCMAKE_BUILD_TYPE=Release -DMC5_ENABLE_HIP=ON -DCMAKE_HIP_ARCHITECTURES=gfx1200 \
+    && cmake --build /tmp/mc5-hip-build -j \
+    && mkdir -p engines && cp /tmp/mc5-hip-build/strata-minicpm5 engines/strata-minicpm5
+  ```
+- **CPU-Only (any Linux machine):**
+  ```bash
+  cmake -S engine/src/minicpm5 -B /tmp/mc5-cpu-build -G Ninja -DCMAKE_BUILD_TYPE=Release -DMC5_ENABLE_HIP=OFF \
+    && cmake --build /tmp/mc5-cpu-build -j \
+    && mkdir -p engines && cp /tmp/mc5-cpu-build/strata-minicpm5 engines/strata-minicpm5
+  ```
+
+### Keeping Strust Up to Date (`strust update`)
+
+```bash
+# Check for updates (GitHub Releases + git origin/main)
+strust update --check
+
+# Preview what will be updated without changing anything
+strust update --dry-run
+
+# Update Strust automatically (git pull + release build + atomic symlink refresh)
+strust update
+```
+
+## Detailed Setup & Usage
 
 ### Prerequisites
 
@@ -35,48 +95,7 @@ See **[INDEX.md](INDEX.md)** for the full repository map, **[docs/MINICPM5.md](d
 - **CMake 3.22+**, **Ninja**, **C++17/20 compiler** (`g++`/`clang++`), and **ROCm 6.x/7.x (`hipcc`, `hipblaslt`)** for AMD GPU acceleration (or CPU-only fallback)
 - **Optional:** `qrencode` for terminal QR codes; **Flutter 3.24+** only if building the Android/Linux app from source
 
-### 1. Clone & Build the Native Rust CLI (`strust`)
-
-```bash
-git clone https://github.com/Efeisot/Strust.git
-cd Strust
-
-# Run tests & build release binary
-cargo test --release --manifest-path cli/Cargo.toml
-cargo build --release --manifest-path cli/Cargo.toml
-
-# Install `strust` to ~/.local/bin (does NOT overwrite an existing `strata` installation)
-mkdir -p ~/.local/bin
-ln -sf "$(pwd)/cli/target/release/strust" ~/.local/bin/strust
-strust --version
-```
-
-### 2. Build the `strata-minicpm5` Engine
-
-#### AMD Radeon RX 9060 XT / RDNA4 (`gfx1200`, ROCm HIP)
-```bash
-cmake -S engine/src/minicpm5 -B /tmp/mc5-hip-build -G Ninja \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DMC5_ENABLE_HIP=ON \
-  -DCMAKE_HIP_ARCHITECTURES=gfx1200
-cmake --build /tmp/mc5-hip-build -j
-/tmp/mc5-hip-build/minicpm5_unit_test
-mkdir -p engines
-cp /tmp/mc5-hip-build/strata-minicpm5 engines/strata-minicpm5
-```
-
-#### CPU-Only Reference Build
-```bash
-cmake -S engine/src/minicpm5 -B /tmp/mc5-cpu-build -G Ninja \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DMC5_ENABLE_HIP=OFF
-cmake --build /tmp/mc5-cpu-build -j
-ctest --test-dir /tmp/mc5-cpu-build --output-on-failure
-mkdir -p engines
-cp /tmp/mc5-cpu-build/strata-minicpm5 engines/strata-minicpm5
-```
-
-### 3. Launch, Download Models & Connect Harnesses
+### 1. Launch, Download Models & Connect Harnesses
 
 ```bash
 # Open the full-screen 9-menu TUI launcher (pick models, Extras/LoRAs, test & launch)
