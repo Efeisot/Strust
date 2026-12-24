@@ -2,7 +2,7 @@
 //! and `mtree.py`, bridged with Strust's `crate::downloads` catalog and local MiniCPM5 /
 //! DSpark / PEFT+GGUF LoRA asset discovery.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -405,15 +405,102 @@ pub fn find_models_root() -> Option<PathBuf> {
     None
 }
 
+fn push_unique_dir(
+    roots: &mut Vec<PathBuf>,
+    seen_canon: &mut HashSet<PathBuf>,
+    cand: PathBuf,
+) {
+    if !cand.is_dir() {
+        return;
+    }
+    let canon = fs::canonicalize(&cand).unwrap_or_else(|_| cand.clone());
+    if seen_canon.insert(canon) {
+        roots.push(cand);
+    }
+}
+
+fn push_data_dir_candidates(cands: &mut Vec<PathBuf>, base: PathBuf) {
+    if base.as_os_str().is_empty() {
+        return;
+    }
+    cands.push(base.clone());
+    cands.push(base.join("models"));
+    cands.push(base.join("packs"));
+}
+
+fn extract_data_dirs_from_json(value: &serde_json::Value, out: &mut Vec<PathBuf>) {
+    let Some(obj) = value.as_object() else {
+        return;
+    };
+    if let Some(dir) = obj.get("data_dir").and_then(|v| v.as_str()) {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() {
+            out.push(PathBuf::from(trimmed));
+        }
+    }
+    if let Some(presets) = obj.get("presets").and_then(|v| v.as_array()) {
+        for preset in presets {
+            if let Some(dir) = preset.get("data_dir").and_then(|v| v.as_str()) {
+                let trimmed = dir.trim();
+                if !trimmed.is_empty() {
+                    out.push(PathBuf::from(trimmed));
+                }
+            }
+        }
+    }
+}
+
+fn read_data_dirs_from_json_file(path: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw.trim_start_matches('\u{feff}'))
+    else {
+        return;
+    };
+    extract_data_dirs_from_json(&val, out);
+}
+
 pub fn default_model_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
+    let mut seen_canon = HashSet::new();
+
     if let Some(root) = find_models_root() {
-        roots.push(root);
+        push_unique_dir(&mut roots, &mut seen_canon, root);
     }
     for extra in downloads::default_local_roots() {
-        if extra.is_dir() && !roots.iter().any(|r| r == &extra) {
-            roots.push(extra);
+        push_unique_dir(&mut roots, &mut seen_canon, extra);
+    }
+
+    let mut strata_candidates = Vec::new();
+    if let Some(data_dir) = env::var_os("STRATA_DATA_DIR") {
+        let p = PathBuf::from(data_dir);
+        if !p.as_os_str().is_empty() {
+            push_data_dir_candidates(&mut strata_candidates, p);
         }
+    }
+
+    let mut json_data_dirs = Vec::new();
+    let presets_path = crate::tui_store::presets_path();
+    read_data_dirs_from_json_file(&presets_path, &mut json_data_dirs);
+    if let Some(home) = env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from) {
+        let cfg_dir = home.join(".config").join("strata");
+        for cfg_name in ["presets.json", "config.json", "settings.json"] {
+            let p = cfg_dir.join(cfg_name);
+            if p != presets_path {
+                read_data_dirs_from_json_file(&p, &mut json_data_dirs);
+            }
+        }
+        push_data_dir_candidates(&mut strata_candidates, home.join("StrataGit").join("models"));
+        strata_candidates.push(home.join(".local").join("share").join("strata").join("models"));
+        strata_candidates.push(home.join(".local").join("share").join("strata").join("packs"));
+    }
+    for d in json_data_dirs {
+        push_data_dir_candidates(&mut strata_candidates, d);
+    }
+
+    for cand in strata_candidates {
+        push_unique_dir(&mut roots, &mut seen_canon, cand);
     }
     roots
 }
@@ -1006,7 +1093,7 @@ fn detect_intel_arc_gpus() -> Vec<GpuCard> {
     cards
 }
 
-fn detect_ram_mib() -> u64 {
+pub fn detect_ram_mib() -> u64 {
     if let Ok(meminfo) = fs::read_to_string("/proc/meminfo") {
         for line in meminfo.lines() {
             if let Some(rest) = line.strip_prefix("MemTotal:") {
@@ -1261,5 +1348,55 @@ GPU[1]\t\t: PCI Bus: 0000:73:00.0
     fn hardware_summary_returns_valid_struct() {
         let hw = detect_hardware_summary();
         assert!(!hw.one_line().is_empty());
+    }
+
+    #[test]
+    fn extracts_data_dirs_and_deduplicates_symlink_roots() {
+        let presets_json: serde_json::Value = serde_json::json!({
+            "schema": "strata.launch.presets/1",
+            "presets": [
+                { "name": "a", "data_dir": "/data/one" },
+                { "name": "b", "data_dir": "  " },
+                { "name": "c", "data_dir": "/data/two" }
+            ]
+        });
+        let config_json: serde_json::Value = serde_json::json!({
+            "data_dir": "/data/three"
+        });
+        let mut extracted = Vec::new();
+        extract_data_dirs_from_json(&presets_json, &mut extracted);
+        extract_data_dirs_from_json(&config_json, &mut extracted);
+        assert_eq!(
+            extracted,
+            vec![
+                PathBuf::from("/data/one"),
+                PathBuf::from("/data/two"),
+                PathBuf::from("/data/three"),
+            ]
+        );
+
+        #[cfg(unix)]
+        {
+            let tmp = env::temp_dir().join(format!(
+                "strust_catalog_dedup_{}_{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            ));
+            let real_dir = tmp.join("real_models");
+            let link_dir = tmp.join("link_models");
+            fs::create_dir_all(&real_dir).unwrap();
+            std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+
+            let mut roots = Vec::new();
+            let mut seen = HashSet::new();
+            push_unique_dir(&mut roots, &mut seen, link_dir.clone());
+            push_unique_dir(&mut roots, &mut seen, real_dir.clone());
+            assert_eq!(roots, vec![link_dir]);
+
+            let _ = fs::remove_dir_all(&tmp);
+        }
     }
 }

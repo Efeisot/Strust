@@ -2447,6 +2447,20 @@ fn dir_size_bytes(path: &Path) -> u64 {
     total
 }
 
+/// Returns `true` if `path` itself is a symbolic link (even if dangling).
+pub fn is_symlink_path(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+/// Remove only the symbolic link at `path`, leaving its target untouched.
+pub fn delete_symlink_only(path: &Path) -> Result<(), String> {
+    if !is_symlink_path(path) {
+        return Err(format!("not a symlink: {}", path.display()));
+    }
+    fs::remove_file(path)
+        .map_err(|e| format!("failed to remove symlink '{}': {e}", path.display()))
+}
+
 /// Resolve a single file or directory path into the list of files/dirs to delete and total bytes.
 pub fn remove_targets_for_path(path: &Path) -> (Vec<PathBuf>, u64) {
     if !path.exists() {
@@ -3109,6 +3123,35 @@ mod tests {
             Some(ExitCode::SUCCESS)
         );
         assert!(!unrelated.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_detection_and_unlink_preserves_target() {
+        let dir = temp_dir("symlink_only");
+        let target = dir.join("real-model.gguf");
+        let link = dir.join("linked-model.gguf");
+        fs::write(&target, b"important-weights").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        assert!(is_symlink_path(&link));
+        assert!(!is_symlink_path(&target));
+        assert!(delete_symlink_only(&target).is_err());
+        assert!(target.exists());
+
+        delete_symlink_only(&link).unwrap();
+        assert!(!is_symlink_path(&link));
+        assert!(target.exists());
+        assert_eq!(fs::read(&target).unwrap(), b"important-weights");
+
+        // Dangling symlink is still detected and cleanly removed.
+        let dangling = dir.join("dangling.gguf");
+        std::os::unix::fs::symlink(dir.join("missing.gguf"), &dangling).unwrap();
+        assert!(is_symlink_path(&dangling));
+        delete_symlink_only(&dangling).unwrap();
+        assert!(!is_symlink_path(&dangling));
 
         let _ = fs::remove_dir_all(&dir);
     }

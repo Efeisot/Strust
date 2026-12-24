@@ -677,6 +677,8 @@ pub enum AppModal {
         target_path: PathBuf,
         shards: Vec<PathBuf>,
         size_bytes: u64,
+        is_symlink: bool,
+        symlink_target: Option<PathBuf>,
         return_to_picker: Option<(usize, BTreeSet<String>)>,
     },
     TestResult {
@@ -2142,19 +2144,11 @@ fn handle_modal_key(state: &mut AppState, key: KeyEvent) -> PendingAction {
                         }
                         if let Some(lp) = row.local_path.filter(|_| row.installed) {
                             let target = PathBuf::from(&lp);
-                            let (shards, size_bytes) = downloads::remove_targets_for_path(&target);
-                            let label = target
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or(&row.label)
-                                .to_string();
-                            state.modal = AppModal::ConfirmDeleteModel {
-                                label,
-                                target_path: target,
-                                shards,
-                                size_bytes,
-                                return_to_picker: Some((*selected, collapsed.clone())),
-                            };
+                            state.modal = open_confirm_delete_model(
+                                target,
+                                &row.label,
+                                Some((*selected, collapsed.clone())),
+                            );
                         } else {
                             state.set_status("Only locally installed models can be deleted.", C_AMBER);
                         }
@@ -2384,80 +2378,181 @@ fn handle_modal_key(state: &mut AppState, key: KeyEvent) -> PendingAction {
             target_path,
             shards,
             size_bytes,
+            is_symlink,
+            symlink_target,
             return_to_picker,
-        } => match key.code {
-            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
-                let lbl = label.clone();
-                let target = target_path.clone();
-                let expected_shards = shards.clone();
-                let _expected_bytes = *size_bytes;
-                let back_picker = return_to_picker.clone();
-                match downloads::delete_local_model_path(&target) {
-                    Ok((deleted, freed)) => {
-                        let deleted_set: BTreeSet<String> = deleted
-                            .iter()
-                            .chain(expected_shards.iter())
-                            .map(|p| p.to_string_lossy().to_string())
-                            .collect();
-                        let clear_if_deleted = |slot: &mut Option<String>, dirty: &mut bool| {
-                            if let Some(ref cur) = slot {
-                                if deleted_set.contains(cur) || cur == &target.to_string_lossy().to_string() {
-                                    *slot = None;
-                                    *dirty = true;
-                                }
-                            }
-                        };
-                        clear_if_deleted(&mut state.editor_config.model_path, &mut state.editor_dirty);
-                        clear_if_deleted(&mut state.editor_config.draft_model, &mut state.editor_dirty);
-                        clear_if_deleted(&mut state.editor_config.vision_mmproj, &mut state.editor_dirty);
-                        clear_if_deleted(&mut state.editor_config.lora, &mut state.editor_dirty);
+        } => {
+            let clear_and_finish = |state: &mut AppState,
+                                    deleted_set: &BTreeSet<String>,
+                                    target: &Path,
+                                    back_picker: Option<(usize, BTreeSet<String>)>,
+                                    msg: String,
+                                    color: Color| {
+                let target_str = target.to_string_lossy().to_string();
+                let clear_if_deleted = |slot: &mut Option<String>, dirty: &mut bool| {
+                    if let Some(ref cur) = slot {
+                        if deleted_set.contains(cur) || cur == &target_str {
+                            *slot = None;
+                            *dirty = true;
+                        }
+                    }
+                };
+                clear_if_deleted(&mut state.editor_config.model_path, &mut state.editor_dirty);
+                clear_if_deleted(&mut state.editor_config.draft_model, &mut state.editor_dirty);
+                clear_if_deleted(&mut state.editor_config.vision_mmproj, &mut state.editor_dirty);
+                clear_if_deleted(&mut state.editor_config.lora, &mut state.editor_dirty);
 
-                        state.refresh_local_inventory();
-                        if let Some((sel, collapsed)) = back_picker {
-                            let rows_len = build_model_picker_rows(&state.catalog, &state.local, &collapsed).len();
-                            let clamped = if rows_len == 0 { 0 } else { sel.min(rows_len - 1) };
-                            state.modal = AppModal::ModelPicker {
-                                selected: clamped,
-                                collapsed,
-                            };
-                        } else {
-                            state.modal = AppModal::None;
-                        }
-                        if deleted.len() > 1 {
-                            state.set_status(
-                                format!("Deleted '{lbl}' ({} shards, freed {}).", deleted.len(), format_size(freed)),
-                                C_AMBER,
-                            );
-                        } else {
-                            state.set_status(
-                                format!("Deleted '{lbl}' (freed {}).", format_size(freed)),
-                                C_AMBER,
-                            );
-                        }
-                    }
-                    Err(e) => {
-                        if let Some((selected, collapsed)) = back_picker {
-                            state.modal = AppModal::ModelPicker { selected, collapsed };
-                        } else {
-                            state.modal = AppModal::None;
-                        }
-                        state.set_status(format!("Delete failed: {e}"), C_RED);
-                    }
-                }
-                PendingAction::None
-            }
-            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-                let back_picker = return_to_picker.clone();
-                if let Some((selected, collapsed)) = back_picker {
-                    state.modal = AppModal::ModelPicker { selected, collapsed };
+                state.refresh_local_inventory();
+                if let Some((sel, collapsed)) = back_picker {
+                    let rows_len =
+                        build_model_picker_rows(&state.catalog, &state.local, &collapsed).len();
+                    let clamped = if rows_len == 0 {
+                        0
+                    } else {
+                        sel.min(rows_len - 1)
+                    };
+                    state.modal = AppModal::ModelPicker {
+                        selected: clamped,
+                        collapsed,
+                    };
                 } else {
                     state.modal = AppModal::None;
                 }
-                state.set_status("Delete cancelled.", C_MUTED);
-                PendingAction::None
+                state.set_status(msg, color);
+            };
+            let restore_after_error =
+                |state: &mut AppState,
+                 back_picker: Option<(usize, BTreeSet<String>)>,
+                 msg: String| {
+                    if let Some((selected, collapsed)) = back_picker {
+                        state.modal = AppModal::ModelPicker { selected, collapsed };
+                    } else {
+                        state.modal = AppModal::None;
+                    }
+                    state.set_status(msg, C_RED);
+                };
+
+            match key.code {
+                KeyCode::Char('s') | KeyCode::Char('S') if *is_symlink => {
+                    let lbl = label.clone();
+                    let target = target_path.clone();
+                    let back_picker = return_to_picker.clone();
+                    match downloads::delete_symlink_only(&target) {
+                        Ok(()) => {
+                            let mut deleted_set = BTreeSet::new();
+                            deleted_set.insert(target.to_string_lossy().to_string());
+                            clear_and_finish(
+                                state,
+                                &deleted_set,
+                                &target,
+                                back_picker,
+                                format!("Removed symlink '{lbl}' (target kept)."),
+                                C_AMBER,
+                            );
+                        }
+                        Err(e) => {
+                            restore_after_error(
+                                state,
+                                back_picker,
+                                format!("Remove symlink failed: {e}"),
+                            );
+                        }
+                    }
+                    PendingAction::None
+                }
+                KeyCode::Char('a') | KeyCode::Char('A') if *is_symlink => {
+                    let lbl = label.clone();
+                    let target = target_path.clone();
+                    let raw_link_target = symlink_target.clone();
+                    let back_picker = return_to_picker.clone();
+                    let resolved_target = fs::canonicalize(&target).ok().or_else(|| {
+                        raw_link_target
+                            .as_deref()
+                            .map(|t| resolve_symlink_target(&target, t))
+                    });
+
+                    let mut deleted_set = BTreeSet::new();
+                    deleted_set.insert(target.to_string_lossy().to_string());
+                    let mut freed = 0u64;
+                    let mut err_msg: Option<String> = None;
+
+                    if let Some(ref real_target) = resolved_target {
+                        if real_target.exists() || downloads::is_symlink_path(real_target) {
+                            match downloads::delete_local_model_path(real_target) {
+                                Ok((deleted, bytes)) => {
+                                    freed = bytes;
+                                    for p in deleted {
+                                        deleted_set.insert(p.to_string_lossy().to_string());
+                                    }
+                                    deleted_set.insert(real_target.to_string_lossy().to_string());
+                                }
+                                Err(e) => err_msg = Some(e),
+                            }
+                        }
+                    }
+                    if err_msg.is_none() {
+                        if let Err(e) = downloads::delete_symlink_only(&target) {
+                            err_msg = Some(e);
+                        }
+                    }
+
+                    if let Some(e) = err_msg {
+                        restore_after_error(state, back_picker, format!("Delete failed: {e}"));
+                    } else {
+                        clear_and_finish(
+                            state,
+                            &deleted_set,
+                            &target,
+                            back_picker,
+                            format!("Deleted symlink '{lbl}' and target (freed {}).", format_size(freed)),
+                            C_AMBER,
+                        );
+                    }
+                    PendingAction::None
+                }
+                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter if !*is_symlink => {
+                    let lbl = label.clone();
+                    let target = target_path.clone();
+                    let expected_shards = shards.clone();
+                    let _expected_bytes = *size_bytes;
+                    let back_picker = return_to_picker.clone();
+                    match downloads::delete_local_model_path(&target) {
+                        Ok((deleted, freed)) => {
+                            let deleted_set: BTreeSet<String> = deleted
+                                .iter()
+                                .chain(expected_shards.iter())
+                                .map(|p| p.to_string_lossy().to_string())
+                                .collect();
+                            let msg = if deleted.len() > 1 {
+                                format!(
+                                    "Deleted '{lbl}' ({} shards, freed {}).",
+                                    deleted.len(),
+                                    format_size(freed)
+                                )
+                            } else {
+                                format!("Deleted '{lbl}' (freed {}).", format_size(freed))
+                            };
+                            clear_and_finish(state, &deleted_set, &target, back_picker, msg, C_AMBER);
+                        }
+                        Err(e) => {
+                            restore_after_error(state, back_picker, format!("Delete failed: {e}"));
+                        }
+                    }
+                    PendingAction::None
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                    let back_picker = return_to_picker.clone();
+                    if let Some((selected, collapsed)) = back_picker {
+                        state.modal = AppModal::ModelPicker { selected, collapsed };
+                    } else {
+                        state.modal = AppModal::None;
+                    }
+                    state.set_status("Delete cancelled.", C_MUTED);
+                    PendingAction::None
+                }
+                _ => PendingAction::None,
             }
-            _ => PendingAction::None,
-        },
+        }
         AppModal::ConfirmDelete { name } => match key.code {
             KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
                 let target = name.clone();
@@ -3526,19 +3621,7 @@ fn handle_catalog_key(state: &mut AppState, key: KeyEvent) -> PendingAction {
                 }
                 if let Some(lp) = find_installed_path_for_extra(&state.local, &id, &repo) {
                     let target = PathBuf::from(&lp);
-                    let (shards, size_bytes) = downloads::remove_targets_for_path(&target);
-                    let label = target
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or(&id)
-                        .to_string();
-                    state.modal = AppModal::ConfirmDeleteModel {
-                        label,
-                        target_path: target,
-                        shards,
-                        size_bytes,
-                        return_to_picker: None,
-                    };
+                    state.modal = open_confirm_delete_model(target, &id, None);
                 } else {
                     state.set_status(format!("Could not locate local file for '{id}'."), C_RED);
                 }
@@ -3563,6 +3646,82 @@ fn handle_catalog_key(state: &mut AppState, key: KeyEvent) -> PendingAction {
 // ---------------------------------------------------------------------------
 // Terminal lifecycle & process runners
 // ---------------------------------------------------------------------------
+
+fn resolve_symlink_target(link_path: &Path, raw_target: &Path) -> PathBuf {
+    if raw_target.is_absolute() {
+        raw_target.to_path_buf()
+    } else if let Some(parent) = link_path.parent() {
+        parent.join(raw_target)
+    } else {
+        raw_target.to_path_buf()
+    }
+}
+
+fn open_confirm_delete_model(
+    target: PathBuf,
+    fallback_label: &str,
+    return_to_picker: Option<(usize, BTreeSet<String>)>,
+) -> AppModal {
+    let is_symlink = downloads::is_symlink_path(&target);
+    let symlink_target = if is_symlink {
+        fs::read_link(&target).ok()
+    } else {
+        None
+    };
+    let (shards, size_bytes) = downloads::remove_targets_for_path(&target);
+    let label = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(fallback_label)
+        .to_string();
+    AppModal::ConfirmDeleteModel {
+        label,
+        target_path: target,
+        shards,
+        size_bytes,
+        is_symlink,
+        symlink_target,
+        return_to_picker,
+    }
+}
+
+fn prepare_terminal_for_subprocess() {
+    let _ = disable_raw_mode();
+    let mut stdout = io::stdout();
+    let _ = execute!(stdout, LeaveAlternateScreen, crossterm::cursor::Show);
+    let _ = stdout.flush();
+}
+
+fn format_tune_gpu_label(cfg: &PresetConfig) -> String {
+    cfg.gpus
+        .as_ref()
+        .filter(|g| !g.is_empty())
+        .map(|g| {
+            g.iter()
+                .map(|i| i.to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .unwrap_or_else(|| "auto".to_string())
+}
+
+fn compute_tune_leave_ram(cfg: &PresetConfig, ram_mib: u64) -> u8 {
+    let total_ram_gib = (ram_mib > 0).then(|| ram_mib as f64 / 1024.0);
+    crate::tune::compute_leave_ram_pct(None, cfg.ram_budget, total_ram_gib)
+}
+
+fn format_tune_banner(
+    mode: &str,
+    preset_name: &str,
+    model_path: &str,
+    gpu_label: &str,
+    leave_ram_pct: u8,
+) -> String {
+    let model_filename = basename_str(model_path);
+    format!(
+        "Strust Auto-Tune ({mode}) — Preset: {preset_name} | Model: {model_filename} | GPU: {gpu_label} | Leave RAM: {leave_ram_pct}%"
+    )
+}
 
 struct TerminalGuard {
     active: bool,
@@ -4209,11 +4368,20 @@ pub fn launch_preset_with_monitor_detail(preset: &Preset) -> (ExitCode, Option<S
                 draft_model,
                 launch_preset.config.vram_reserve_mib,
             );
+            let gpu_label = format_tune_gpu_label(&launch_preset.config);
+            let leave_ram_pct =
+                compute_tune_leave_ram(&launch_preset.config, crate::tui_catalog::detect_ram_mib());
+            prepare_terminal_for_subprocess();
             let mut stdout = io::stdout();
-            let _ = execute!(stdout, crossterm::cursor::Show);
             println!(
-                "Strust Auto-Tune ({tune_mode}) — tuning '{}' before launch...\n",
-                launch_preset.name
+                "{}\n",
+                format_tune_banner(
+                    tune_mode,
+                    &launch_preset.name,
+                    &model_path,
+                    &gpu_label,
+                    leave_ram_pct,
+                )
             );
             let _ = stdout.flush();
 
@@ -4403,10 +4571,15 @@ fn run_tune_subprocess(
     mode: &str,
     draft_model: Option<&str>,
     vram_reserve_mib: Option<u64>,
+    gpu_label: &str,
+    leave_ram_pct: u8,
 ) -> Result<std::process::ExitStatus, String> {
+    prepare_terminal_for_subprocess();
     let mut stdout = io::stdout();
-    let _ = execute!(stdout, crossterm::cursor::Show);
-    println!("Strust Auto-Tune ({mode}) — Tuning '{preset_name}' ({model_path})\n");
+    println!(
+        "{}\n",
+        format_tune_banner(mode, preset_name, model_path, gpu_label, leave_ram_pct)
+    );
     let _ = stdout.flush();
 
     let exe = std::env::current_exe()
@@ -4543,12 +4716,34 @@ pub fn run_tui_app() -> ExitCode {
                 draft_model,
                 vram_reserve_mib,
             } => {
+                let (gpu_label, leave_ram_pct) = state
+                    .store
+                    .get(&preset_name)
+                    .map(|p| {
+                        (
+                            format_tune_gpu_label(&p.config),
+                            compute_tune_leave_ram(&p.config, state.hardware.ram_mib),
+                        )
+                    })
+                    .unwrap_or_else(|| {
+                        (
+                            "auto".to_string(),
+                            crate::tune::compute_leave_ram_pct(
+                                None,
+                                None,
+                                (state.hardware.ram_mib > 0)
+                                    .then(|| state.hardware.ram_mib as f64 / 1024.0),
+                            ),
+                        )
+                    });
                 let res = run_tune_subprocess(
                     &model_path,
                     &preset_name,
                     &mode,
                     draft_model.as_deref(),
                     vram_reserve_mib,
+                    &gpu_label,
+                    leave_ram_pct,
                 );
                 if let Ok(reloaded) = PresetStore::load() {
                     state.store = reloaded;
@@ -6369,28 +6564,50 @@ fn render_modal(f: &mut Frame, area: Rect, state: &AppState) {
             label,
             shards,
             size_bytes,
+            is_symlink,
+            symlink_target,
             ..
         } => {
-            let modal_area = centered_rect(58, 26, area);
+            let modal_area = centered_rect(if *is_symlink { 68 } else { 58 }, 28, area);
             f.render_widget(Clear, modal_area);
-            let mut lines = vec![
-                Line::from(""),
-                Line::from(Span::styled(
+            let mut lines = vec![Line::from("")];
+            if *is_symlink {
+                let target_disp = symlink_target
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "<unknown>".to_string());
+                lines.push(Line::from(Span::styled(
+                    format!("'{label}' is a symlink -> {target_disp}"),
+                    Style::default().fg(C_AMBER).add_modifier(Modifier::BOLD),
+                )));
+                if *size_bytes > 0 {
+                    lines.push(Line::from(Span::styled(
+                        format!("Target size: {}", format_size(*size_bytes)),
+                        Style::default().fg(C_MUTED),
+                    )));
+                }
+                lines.push(Line::from(""));
+                lines.push(Line::from(Span::styled(
+                    "[s] Remove symlink only (keep target) · [a] Delete symlink & target · [n/Esc] Cancel",
+                    Style::default().fg(C_MUTED),
+                )));
+            } else {
+                lines.push(Line::from(Span::styled(
                     format!("Delete '{label}' ({})? [y/N]", format_size(*size_bytes)),
                     Style::default().fg(C_AMBER).add_modifier(Modifier::BOLD),
-                )),
-            ];
-            if shards.len() > 1 {
+                )));
+                if shards.len() > 1 {
+                    lines.push(Line::from(Span::styled(
+                        format!("Includes all {} matching shard files in this directory.", shards.len()),
+                        Style::default().fg(C_MUTED),
+                    )));
+                }
+                lines.push(Line::from(""));
                 lines.push(Line::from(Span::styled(
-                    format!("Includes all {} matching shard files in this directory.", shards.len()),
+                    "[y] Delete · [n/Esc] Cancel",
                     Style::default().fg(C_MUTED),
                 )));
             }
-            lines.push(Line::from(""));
-            lines.push(Line::from(Span::styled(
-                "y / Enter Confirm delete · n / Esc Cancel",
-                Style::default().fg(C_MUTED),
-            )));
             let block = Block::default()
                 .title(Span::styled(
                     " Delete Local Model ",
@@ -7636,5 +7853,79 @@ mod tests {
         assert!(strs.contains(&"--apply".to_string()));
         assert!(strs.windows(2).any(|w| w == ["--draft", "/models/d.gguf"]));
         assert!(strs.windows(2).any(|w| w == ["--vram-reserve-mib", "4000"]));
+
+        let banner = format_tune_banner("quick", "Preset 23", "/models/m.gguf", "0", 15);
+        assert_eq!(
+            banner,
+            "Strust Auto-Tune (quick) — Preset: Preset 23 | Model: m.gguf | GPU: 0 | Leave RAM: 15%"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn confirm_delete_model_symlink_keys_s_vs_a_vs_cancel() {
+        let dir = std::env::temp_dir().join(format!(
+            "strust_tui_symlink_del_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        // Case 1: 'n' cancels and leaves both intact.
+        let target_cancel = dir.join("real-cancel.gguf");
+        let link_cancel = dir.join("link-cancel.gguf");
+        fs::write(&target_cancel, b"keep-both").unwrap();
+        std::os::unix::fs::symlink(&target_cancel, &link_cancel).unwrap();
+
+        let mut state = make_state();
+        state.modal = open_confirm_delete_model(link_cancel.clone(), "link-cancel.gguf", None);
+        let backend = TestBackend::new(140, 36);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| render_app_frame(f, &state)).unwrap();
+        let rendered = buffer_text(&terminal);
+        assert!(rendered.contains("is a symlink ->"));
+        assert!(rendered.contains("[s] Remove symlink only (keep target)"));
+        assert!(rendered.contains("[a] Delete symlink & target"));
+        assert!(rendered.contains("[n/Esc] Cancel"));
+
+        // Pressing 'y' on a symlink must NOT delete anything.
+        handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert!(matches!(state.modal, AppModal::ConfirmDeleteModel { .. }));
+        assert!(downloads::is_symlink_path(&link_cancel));
+        assert!(target_cancel.exists());
+
+        // Pressing 'n' cancels cleanly.
+        handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+        assert!(matches!(state.modal, AppModal::None));
+        assert!(downloads::is_symlink_path(&link_cancel));
+        assert!(target_cancel.exists());
+
+        // Case 2: 's' removes only the symlink and preserves the target file.
+        state.editor_config.model_path = Some(link_cancel.to_string_lossy().to_string());
+        state.modal = open_confirm_delete_model(link_cancel.clone(), "link-cancel.gguf", None);
+        handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+        assert!(matches!(state.modal, AppModal::None));
+        assert!(!downloads::is_symlink_path(&link_cancel));
+        assert!(target_cancel.exists());
+        assert!(state.editor_config.model_path.is_none());
+
+        // Case 3: 'a' deletes both symlink and target file.
+        let target_all = dir.join("real-all.gguf");
+        let link_all = dir.join("link-all.gguf");
+        fs::write(&target_all, b"delete-both").unwrap();
+        std::os::unix::fs::symlink(&target_all, &link_all).unwrap();
+
+        state.editor_config.model_path = Some(link_all.to_string_lossy().to_string());
+        state.modal = open_confirm_delete_model(link_all.clone(), "link-all.gguf", None);
+        handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        assert!(matches!(state.modal, AppModal::None));
+        assert!(!downloads::is_symlink_path(&link_all));
+        assert!(!target_all.exists());
+        assert!(state.editor_config.model_path.is_none());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
