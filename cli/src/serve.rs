@@ -283,11 +283,89 @@ pub(crate) fn format_gpu_env_prefix(gpu_list: Option<&str>) -> String {
     }
 }
 
+/// Detect a mixed-quant sharded GGUF inside a Strata `<data_dir>/models/<family_dir>/`
+/// layout (e.g. `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf` paired with a
+/// differently-named `-00002-of-00002.gguf` PLE shard). Upstream `strata launch` rejects
+/// `--model-path <shard1>` when shard 2 has a different prefix, but accepts
+/// `--family <family_dir> --model <quant> --data-dir <data_dir>`.
+fn resolve_strata_mixed_shard(model: &Path) -> Option<(String, String, PathBuf)> {
+    let fname = model.file_name()?.to_str()?;
+    let lower = fname.to_ascii_lowercase();
+    if !lower.ends_with(".gguf") {
+        return None;
+    }
+    let stem = &fname[..fname.len() - 5];
+    // Look for `-00001-of-0000N` suffix.
+    if stem.len() <= 15 {
+        return None;
+    }
+    let suffix = &stem[stem.len() - 15..];
+    let sb = suffix.as_bytes();
+    if !(sb[0] == b'-'
+        && sb[1..6] == *b"00001"
+        && sb[6..10].eq_ignore_ascii_case(b"-of-")
+        && sb[10..15].iter().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    let prefix = &stem[..stem.len() - 15];
+    let parent = model.parent()?;
+    // If the matching `-00002-of-0000N.gguf` exists, `--model-path` works directly.
+    let sibling2 = parent.join(format!("{prefix}-00002-of-{}.gguf", &suffix[10..15]));
+    if sibling2.is_file() {
+        return None;
+    }
+    let family_dir = parent.file_name()?.to_str()?;
+    let models_dir = parent.parent()?;
+    if !models_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("models"))
+    {
+        return None;
+    }
+    let data_dir = models_dir.parent()?.to_path_buf();
+    let fl = family_dir.to_ascii_lowercase();
+    let known_family = matches!(
+        fl.as_str(),
+        "qwen4-35b-a3b"
+            | "qwen"
+            | "inkling-2-mini"
+            | "ling-3.2-air"
+            | "nemochonk"
+            | "glimmer"
+            | "deepseek41"
+            | "hy4-flash"
+    );
+    if !known_family {
+        return None;
+    }
+    // Strip leading `<family_dir>-` (case-insensitive) from `prefix` to get the quant name.
+    let quant = if prefix.len() > family_dir.len() + 1
+        && prefix[..family_dir.len()].eq_ignore_ascii_case(family_dir)
+        && prefix.as_bytes()[family_dir.len()] == b'-'
+    {
+        prefix[family_dir.len() + 1..].to_string()
+    } else {
+        prefix.to_string()
+    };
+    Some((family_dir.to_string(), quant, data_dir))
+}
+
 pub fn build_strata_launch_args(cfg: &ServeConfig) -> Vec<OsString> {
     let mut out = Vec::new();
     out.push(OsString::from("launch"));
-    out.push(OsString::from("--model-path"));
-    out.push(cfg.model.as_os_str().to_os_string());
+    if let Some((family, quant, data_dir)) = resolve_strata_mixed_shard(&cfg.model) {
+        out.push(OsString::from("--family"));
+        out.push(OsString::from(family));
+        out.push(OsString::from("--model"));
+        out.push(OsString::from(quant));
+        out.push(OsString::from("--data-dir"));
+        out.push(data_dir.into_os_string());
+    } else {
+        out.push(OsString::from("--model-path"));
+        out.push(cfg.model.as_os_str().to_os_string());
+    }
     if cfg.show_plan {
         out.push(OsString::from("--plan"));
     } else {
