@@ -637,7 +637,10 @@ fn fetch_file(
     };
     let mut reader = response.into_reader();
     let mut total = have;
+    let started_at = Instant::now();
+    let session_start_bytes = have;
     let mut last = Instant::now();
+    let mut drew_bar = false;
     let mut buffer = vec![0u8; 1 << 20];
     loop {
         let n = reader
@@ -649,15 +652,25 @@ fn fetch_file(
         out.write_all(&buffer[..n])
             .map_err(|e| format!("could not write {}: {e}", part.display()))?;
         total += n as u64;
-        if !quiet && last.elapsed() >= Duration::from_secs(2) {
-            match expected {
-                Some(size) if size > 0 => {
-                    eprintln!("  {:.1} / {:.1} GB", total as f64 / 1e9, size as f64 / 1e9)
-                }
-                _ => eprintln!("  {:.1} GB", total as f64 / 1e9),
-            }
+        if !quiet && last.elapsed() >= Duration::from_millis(150) {
+            let elapsed = started_at.elapsed().as_secs_f64().max(0.001);
+            let speed_bps = (total.saturating_sub(session_start_bytes)) as f64 / elapsed;
+            eprint!(
+                "\r\x1b[2K{}",
+                format_download_progress_bar(total, expected, speed_bps)
+            );
+            let _ = std::io::stderr().flush();
+            drew_bar = true;
             last = Instant::now();
         }
+    }
+    if !quiet && drew_bar {
+        let elapsed = started_at.elapsed().as_secs_f64().max(0.001);
+        let speed_bps = (total.saturating_sub(session_start_bytes)) as f64 / elapsed;
+        eprintln!(
+            "\r\x1b[2K{}",
+            format_download_progress_bar(total, expected, speed_bps)
+        );
     }
     out.sync_all()
         .map_err(|e| format!("could not finish {}: {e}", part.display()))?;
@@ -762,6 +775,55 @@ fn hub_help() -> String {
      variants are ordinary model files; --merged leaves the LoRA files out).  No network call is made until a hub\n\
      command runs."
         .to_string()
+}
+
+fn format_eta(seconds: f64) -> String {
+    if !seconds.is_finite() || seconds < 0.0 {
+        return "--:--".to_string();
+    }
+    let secs = seconds.round() as u64;
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    if h > 0 {
+        format!("{h:02}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
+}
+
+fn format_download_progress_bar(downloaded: u64, expected: Option<u64>, speed_bps: f64) -> String {
+    const BAR_WIDTH: usize = 30;
+    let speed_mbs = speed_bps / 1_000_000.0;
+    match expected {
+        Some(size) if size > 0 => {
+            let frac = (downloaded as f64 / size as f64).clamp(0.0, 1.0);
+            let filled = (frac * BAR_WIDTH as f64).round() as usize;
+            let empty = BAR_WIDTH.saturating_sub(filled);
+            let bar = format!("{}{}", "█".repeat(filled), "░".repeat(empty));
+            let pct = frac * 100.0;
+            let eta = if speed_bps > 1.0 && downloaded < size {
+                format_eta((size - downloaded) as f64 / speed_bps)
+            } else if downloaded >= size {
+                "00:00".to_string()
+            } else {
+                "--:--".to_string()
+            };
+            format!(
+                "  [{bar}] {pct:5.1}% · {:.2}/{:.2} GB · {:.1} MB/s · ETA {eta}",
+                downloaded as f64 / 1e9,
+                size as f64 / 1e9,
+                speed_mbs
+            )
+        }
+        _ => format!(
+            "  [{:<width$}] {:.2} GB · {:.1} MB/s",
+            "▒".repeat(BAR_WIDTH / 3),
+            downloaded as f64 / 1e9,
+            speed_mbs,
+            width = BAR_WIDTH
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -873,5 +935,18 @@ mod tests {
             safe_join(Path::new("/tmp/hub"), "adapter/a.gguf").unwrap(),
             Path::new("/tmp/hub/adapter/a.gguf")
         );
+    }
+
+    #[test]
+    fn formats_single_line_download_progress_bar() {
+        let half = format_download_progress_bar(5_000_000_000, Some(10_000_000_000), 100_000_000.0);
+        assert!(half.contains("50.0%"));
+        assert!(half.contains("5.00/10.00 GB"));
+        assert!(half.contains("100.0 MB/s"));
+        assert!(half.contains("ETA 00:50"));
+        assert!(half.contains('█') && half.contains('░'));
+        let done = format_download_progress_bar(10_000_000_000, Some(10_000_000_000), 50_000_000.0);
+        assert!(done.contains("100.0%"));
+        assert!(done.contains("ETA 00:00"));
     }
 }
