@@ -404,10 +404,12 @@ pub struct MonitorState {
     pub show_quit_modal: bool,
     pub show_api_key: bool,
     pub has_child: bool,
+    pub daemonized: bool,
     pub qr_cached_payload: Option<String>,
     pub qr_cached_matrix: Option<String>,
     pub connect_harness_idx: usize,
     pub connect_status: Option<(String, bool)>,
+    show_key_attempted: bool,
     child: Option<Child>,
     log_rx: Option<Receiver<String>>,
 }
@@ -461,10 +463,12 @@ impl MonitorState {
             show_quit_modal: false,
             show_api_key: false,
             has_child,
+            daemonized: false,
             qr_cached_payload: None,
             qr_cached_matrix: None,
             connect_harness_idx: 0,
             connect_status: None,
+            show_key_attempted: false,
             child: cfg.child,
             log_rx: cfg.log_rx,
         };
@@ -600,7 +604,39 @@ impl MonitorState {
         }
     }
 
-    fn poll_child_exit(&mut self) {
+    /// Returns `true` when this monitor owns either a direct child engine or a
+    /// daemonized Strata server launched by the child.
+    pub fn owns_server(&self) -> bool {
+        self.has_child || self.daemonized
+    }
+
+    /// Handle child process exit. Returns `true` when exit code `0` marks the
+    /// launcher as daemonized so live telemetry monitoring continues.
+    pub(crate) fn apply_child_exit(&mut self, code: Option<i32>) -> bool {
+        self.child = None;
+        self.has_child = false;
+        if code == Some(0) {
+            self.daemonized = true;
+            if self.phase == MonitorPhase::Loading {
+                self.phase = MonitorPhase::Running;
+            }
+            self.loading.stage = "Daemonized — attached to live server".to_string();
+            self.push_log_line("[strust] launcher daemonized (exit 0); attached to live server");
+            return true;
+        }
+        self.daemonized = false;
+        self.phase = MonitorPhase::Exited(code);
+        self.view.status = "EXITED".to_string();
+        let msg = match code {
+            Some(c) => format!("engine process exited with code {c}"),
+            None => "engine process terminated by signal".to_string(),
+        };
+        self.loading.stage = msg.clone();
+        self.push_log_line(&format!("[strust] {msg}"));
+        false
+    }
+
+    fn poll_child_exit(&mut self) -> bool {
         let mut exit_result: Option<Option<i32>> = None;
         if let Some(ref mut child) = self.child {
             match child.try_wait() {
@@ -614,20 +650,27 @@ impl MonitorState {
             }
         }
         if let Some(code) = exit_result {
-            self.child = None;
-            self.has_child = false;
-            self.phase = MonitorPhase::Exited(code);
-            self.view.status = "EXITED".to_string();
-            let msg = match code {
-                Some(c) => format!("engine process exited with code {c}"),
-                None => "engine process terminated by signal".to_string(),
-            };
-            self.loading.stage = msg.clone();
-            self.push_log_line(&format!("[strust] {msg}"));
+            return self.apply_child_exit(code);
         }
+        false
     }
 
-    fn stop_child(&mut self) {
+    fn try_fetch_strata_api_key(&mut self) -> bool {
+        if self.show_key_attempted {
+            return false;
+        }
+        self.show_key_attempted = true;
+        if let Some(key) = fetch_strata_api_key() {
+            let changed = self.api_key.as_deref() != Some(key.as_str());
+            self.api_key = Some(key);
+            self.refresh_qr_cache();
+            self.push_log_line("[strust] loaded active API key from strata launcher");
+            return changed;
+        }
+        false
+    }
+
+    fn stop_child(&mut self) -> Option<String> {
         if let Some(mut child) = self.child.take() {
             #[cfg(unix)]
             unsafe {
@@ -649,12 +692,115 @@ impl MonitorState {
             }
         }
         self.has_child = false;
+        if self.daemonized {
+            self.daemonized = false;
+            return stop_daemonized_strata(Duration::from_secs(15)).err();
+        }
+        None
     }
 
     fn detach_child(&mut self) {
         // Dropping `std::process::Child` keeps the child running in the background.
         let _ = self.child.take();
         self.has_child = false;
+        self.daemonized = false;
+    }
+}
+
+/// Extract an active Strata API key (`sk-...`) from `strata launch --show-key` stdout.
+pub fn parse_strata_show_key_output(stdout: &str) -> Option<String> {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("sk-") && !trimmed.contains(char::is_whitespace) {
+        return Some(trimmed.to_string());
+    }
+    for line in stdout.lines() {
+        let l = line.trim();
+        if l.starts_with("sk-") && !l.contains(char::is_whitespace) {
+            return Some(l.to_string());
+        }
+    }
+    None
+}
+
+fn is_auth_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("authentication")
+        || lower.contains("permission")
+        || lower.contains("unauthorized")
+        || lower.contains("forbidden")
+        || lower.contains("401")
+        || lower.contains("403")
+}
+
+fn fetch_strata_api_key() -> Option<String> {
+    let bin = crate::serve::resolve_strata_runtime(None)?;
+    let output = Command::new(&bin)
+        .args(["launch", "--show-key"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_strata_show_key_output(&stdout)
+}
+
+fn stop_daemonized_strata(timeout: Duration) -> Result<(), String> {
+    let bin = crate::serve::resolve_strata_runtime(None)
+        .ok_or_else(|| "could not locate strata runtime binary".to_string())?;
+    let mut child = Command::new(&bin)
+        .args(["launch", "--stop"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| format!("failed to run '{} launch --stop': {err}", bin.display()))?;
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(50));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "'{} launch --stop' timed out after {}s",
+                    bin.display(),
+                    timeout.as_secs()
+                ));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "failed waiting for '{} launch --stop': {err}",
+                    bin.display()
+                ));
+            }
+        }
+    };
+    if status.success() {
+        Ok(())
+    } else {
+        let mut stderr_buf = String::new();
+        if let Some(mut stderr) = child.stderr.take() {
+            use std::io::Read;
+            let _ = stderr.read_to_string(&mut stderr_buf);
+        }
+        let msg = stderr_buf.trim();
+        if msg.is_empty() {
+            Err(format!("'{} launch --stop' exited with {status}", bin.display()))
+        } else {
+            Err(format!("'{} launch --stop' failed: {msg}", bin.display()))
+        }
     }
 }
 
@@ -746,7 +892,12 @@ pub fn run_tui_monitor_with_detail(cfg: MonitorLaunchConfig) -> (ExitCode, Optio
 
     loop {
         state.drain_logs();
-        state.poll_child_exit();
+        if state.poll_child_exit() {
+            next_poll = Instant::now();
+            if state.api_key.is_none() {
+                state.try_fetch_strata_api_key();
+            }
+        }
 
         // Drain completed async polls.
         while let Ok(msg) = poll_rx.try_recv() {
@@ -766,9 +917,17 @@ pub fn run_tui_monitor_with_detail(cfg: MonitorLaunchConfig) -> (ExitCode, Optio
                     state.apply_activity(&val);
                 }
                 PollMsg::Error(err) => {
-                    state.last_error = Some(err);
-                    if state.phase == MonitorPhase::Running {
-                        state.view.status = "OFFLINE".to_string();
+                    if is_auth_error(&err)
+                        && !state.has_child
+                        && state.try_fetch_strata_api_key()
+                    {
+                        state.last_error = None;
+                        next_poll = Instant::now();
+                    } else {
+                        state.last_error = Some(err);
+                        if state.phase == MonitorPhase::Running {
+                            state.view.status = "OFFLINE".to_string();
+                        }
                     }
                 }
             }
@@ -869,7 +1028,7 @@ pub fn run_tui_monitor_with_detail(cfg: MonitorLaunchConfig) -> (ExitCode, Optio
                     if key.modifiers.contains(KeyModifiers::CONTROL)
                         && key.code == KeyCode::Char('c')
                     {
-                        if state.has_child {
+                        if state.owns_server() {
                             state.show_quit_modal = true;
                         } else {
                             break;
@@ -886,7 +1045,14 @@ pub fn run_tui_monitor_with_detail(cfg: MonitorLaunchConfig) -> (ExitCode, Optio
                                 }
                             }
                             QuitAction::StopAndExit => {
-                                state.stop_child();
+                                if state.daemonized {
+                                    guard.restore();
+                                    eprintln!("[strust] stopping Strata server...");
+                                }
+                                if let Some(err) = state.stop_child() {
+                                    guard.restore();
+                                    eprintln!("[strust] {err}");
+                                }
                                 break;
                             }
                             QuitAction::DetachAndExit => {
@@ -933,7 +1099,7 @@ pub fn handle_key_event(state: &mut MonitorState, key: KeyEvent) -> QuitAction {
 
     match key.code {
         KeyCode::Char('q') | KeyCode::Esc => {
-            if state.has_child {
+            if state.owns_server() {
                 state.show_quit_modal = true;
                 QuitAction::None
             } else {
@@ -1319,7 +1485,7 @@ fn render_footer(f: &mut Frame, area: Rect, state: &MonitorState) {
     hints.push(Span::styled(" refresh  ", Style::default().fg(C_MUTED)));
     hints.push(Span::styled("q/Esc", Style::default().fg(C_ACCENT).add_modifier(Modifier::BOLD)));
     hints.push(Span::styled(
-        if state.has_child { " menu" } else { " quit" },
+        if state.owns_server() { " menu" } else { " quit" },
         Style::default().fg(C_MUTED),
     ));
 
@@ -5065,5 +5231,73 @@ mod tests {
             state.last_meaningful_log_line().as_deref(),
             Some("error: address already in use")
         );
+    }
+
+    #[test]
+    fn child_exit_zero_daemonizes_instead_of_exiting() {
+        let mut state = make_state(true);
+        let daemonized = state.apply_child_exit(Some(0));
+        assert!(daemonized);
+        assert!(state.daemonized);
+        assert!(!state.has_child);
+        assert!(state.owns_server());
+        assert_eq!(state.phase, MonitorPhase::Running);
+        assert_ne!(state.view.status, "EXITED");
+        assert!(state
+            .logs
+            .iter()
+            .any(|l| l.contains("launcher daemonized (exit 0); attached to live server")));
+
+        // Pressing 'q' while daemonized must still open the quit modal so the user can stop it.
+        let act = handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
+        assert_eq!(act, QuitAction::None);
+        assert!(state.show_quit_modal);
+        assert_eq!(
+            handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE)),
+            QuitAction::StopAndExit
+        );
+    }
+
+    #[test]
+    fn child_exit_nonzero_transitions_to_exited() {
+        let mut state = make_state(true);
+        let daemonized = state.apply_child_exit(Some(2));
+        assert!(!daemonized);
+        assert!(!state.daemonized);
+        assert!(!state.has_child);
+        assert!(!state.owns_server());
+        assert_eq!(state.phase, MonitorPhase::Exited(Some(2)));
+        assert_eq!(state.view.status, "EXITED");
+        assert!(state
+            .logs
+            .iter()
+            .any(|l| l.contains("engine process exited with code 2")));
+
+        // Signal termination (None) is also treated as exited.
+        let mut state_sig = make_state(true);
+        assert!(!state_sig.apply_child_exit(None));
+        assert!(!state_sig.daemonized);
+        assert_eq!(state_sig.phase, MonitorPhase::Exited(None));
+    }
+
+    #[test]
+    fn parse_strata_show_key_output_extracts_key_and_ignores_invalid() {
+        assert_eq!(
+            parse_strata_show_key_output("sk-strata-abc123XYZ\n").as_deref(),
+            Some("sk-strata-abc123XYZ")
+        );
+        assert_eq!(
+            parse_strata_show_key_output("  sk-live-987654  \r\n").as_deref(),
+            Some("sk-live-987654")
+        );
+        assert_eq!(
+            parse_strata_show_key_output("active key below:\nsk-strata-multiline-key\n").as_deref(),
+            Some("sk-strata-multiline-key")
+        );
+        assert_eq!(parse_strata_show_key_output(""), None);
+        assert_eq!(parse_strata_show_key_output("   \n\t  "), None);
+        assert_eq!(parse_strata_show_key_output("error: server not running\n"), None);
+        assert_eq!(parse_strata_show_key_output("no api key configured"), None);
+        assert_eq!(parse_strata_show_key_output("sk-not a valid key"), None);
     }
 }
