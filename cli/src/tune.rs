@@ -1543,6 +1543,30 @@ pub fn run(args: &[OsString]) -> Option<ExitCode> {
     }
 }
 
+/// Convert `resolved.model` into a safe positional `target` for `strata tune auto`.
+///
+/// Upstream `strata_cli/tune_commands.py:_load_target()` treats any existing file path
+/// as a JSON run-config and calls `read_text()` on it — passing a multi-GB `.gguf` file
+/// path causes Python to read the entire model weights into RAM (100+ GiB OOM!).
+/// Only `.json` paths or non-path model identifiers/stems may be passed as `target`.
+fn safe_strata_tune_target(model: &Path) -> OsString {
+    let ext = model
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    let is_json = matches!(ext.as_deref(), Some("json"));
+    let is_binary_weight = matches!(
+        ext.as_deref(),
+        Some("gguf" | "safetensors" | "strata" | "bin" | "pt" | "pth")
+    );
+    if is_binary_weight || (!is_json && model.is_file()) {
+        if let Some(stem) = model.file_stem().filter(|s| !s.is_empty()) {
+            return stem.to_os_string();
+        }
+    }
+    model.as_os_str().to_os_string()
+}
+
 fn build_strata_tune_args(
     opts: &TuneCommonOpts,
     resolved: &ResolvedTuneTarget,
@@ -1598,7 +1622,7 @@ fn build_strata_tune_args(
         out.push(OsString::from("--output"));
         out.push(OsString::from("json"));
     }
-    out.push(resolved.model.as_os_str().to_os_string());
+    out.push(safe_strata_tune_target(&resolved.model));
     out
 }
 
@@ -2400,7 +2424,7 @@ mod tests {
                 "--no-quiet-check",
                 "--output",
                 "json",
-                "/m/Qwen4.gguf",
+                "Qwen4",
             ]
         );
 
@@ -2421,7 +2445,7 @@ mod tests {
                 .collect();
         assert_eq!(
             run_args,
-            vec!["tune", "auto", "--mode", "quick", "--leave-ram", "15", "/m/Qwen4.gguf"]
+            vec!["tune", "auto", "--mode", "quick", "--leave-ram", "15", "Qwen4"]
         );
     }
 
