@@ -845,7 +845,7 @@ impl AppState {
         };
         self.catalog = curated_entries_with_local(&self.local);
         for addon in &mut self.hf_loras {
-            let lp = find_installed_path_for_extra(&self.local, &addon.download_id, &addon.repo);
+            let lp = find_installed_path_for_extra(&self.local, &addon.download_id, &addon.repo, None);
             addon.installed = lp.is_some();
             addon.local_path = lp;
         }
@@ -868,7 +868,14 @@ impl AppState {
 
     pub fn extras_addons(&self) -> Vec<ExtraAddon> {
         let fam = active_family_for_extras(&self.editor_config);
-        build_extras_addons(&self.catalog, &self.local, &self.hf_loras, fam.as_deref())
+        let model_path = self.editor_config.model_path.as_deref().map(Path::new);
+        build_extras_addons_for_model(
+            &self.catalog,
+            &self.local,
+            &self.hf_loras,
+            fam.as_deref(),
+            model_path,
+        )
     }
 
     pub fn filtered_catalog(&self) -> Vec<&CuratedEntry> {
@@ -1156,15 +1163,78 @@ fn find_installed_path_for_id(local: &LocalAssets, id: &str) -> Option<String> {
         .map(|a| a.path.to_string_lossy().to_string())
 }
 
+/// Locate an existing `mmproj*.gguf` sibling file in `model_path`'s directory
+/// (or `model_path` itself if it is a directory). Sorted deterministically.
+fn find_sibling_mmproj(model_path: &Path) -> Option<String> {
+    let dir = if model_path.is_dir() {
+        model_path
+    } else {
+        model_path.parent()?
+    };
+    let mut matches: Vec<PathBuf> = fs::read_dir(dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
+                    let low = name.to_ascii_lowercase();
+                    low.starts_with("mmproj") && low.ends_with(".gguf")
+                })
+        })
+        .collect();
+    matches.sort_by(|a, b| {
+        let ka = a
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let kb = b
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        ka.cmp(&kb)
+    });
+    matches
+        .into_iter()
+        .next()
+        .map(|p| p.to_string_lossy().to_string())
+}
+
+fn is_mmproj_target(id: &str, default_file: Option<&str>) -> bool {
+    let id_low = id.to_ascii_lowercase();
+    if id_low.contains("vision") || id_low.contains("mmproj") {
+        return true;
+    }
+    default_file.is_some_and(|f| {
+        let fl = f.to_ascii_lowercase();
+        fl.contains("vision") || fl.contains("mmproj")
+    })
+}
+
 fn find_installed_path_for_extra(
     local: &LocalAssets,
     download_id: &str,
     repo: &str,
+    model_path: Option<&Path>,
 ) -> Option<String> {
+    let catalog_entry = downloads::find_catalog_entry(download_id);
+    let is_mmproj = match catalog_entry {
+        Some(entry) => is_mmproj_target(entry.id, entry.default_file),
+        None => is_mmproj_target(download_id, None),
+    };
+    if is_mmproj {
+        if let Some(mp) = model_path {
+            if let Some(sibling) = find_sibling_mmproj(mp) {
+                return Some(sibling);
+            }
+        }
+    }
     if let Some(p) = find_installed_path_for_id(local, download_id) {
         return Some(p);
     }
-    if let Some(entry) = downloads::find_catalog_entry(download_id) {
+    if let Some(entry) = catalog_entry {
         if let Some(df) = entry.default_file {
             if !df.contains('*') && !df.contains('?') && !df.contains('/') {
                 let df_low = df.to_ascii_lowercase();
@@ -1264,7 +1334,13 @@ pub fn apply_default_addons_for_model(
     if defaults.is_empty() {
         return 0;
     }
-    let extras = build_extras_addons(catalog, local, &[], Some(family));
+    let model_path = cfg
+        .model_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(Path::new);
+    let extras = build_extras_addons_for_model(catalog, local, &[], Some(family), model_path);
     let mut enabled = 0usize;
     for want_id in defaults {
         if let Some(addon) = extras
@@ -1324,14 +1400,7 @@ pub fn active_family_for_extras(cfg: &PresetConfig) -> Option<String> {
 }
 
 pub fn is_mmproj_entry(entry: &CuratedEntry) -> bool {
-    let id_low = entry.id.to_ascii_lowercase();
-    if id_low.contains("vision") || id_low.contains("mmproj") {
-        return true;
-    }
-    entry.default_file.is_some_and(|f| {
-        let fl = f.to_ascii_lowercase();
-        fl.contains("vision") || fl.contains("mmproj")
-    })
+    is_mmproj_target(entry.id, entry.default_file)
 }
 
 /// Returns `true` for non-standalone sidecar shards (vision/mmproj, engram, and PLE tables)
@@ -1475,7 +1544,13 @@ pub fn apply_downloaded_extra(
     local: &LocalAssets,
     addon: &ExtraAddon,
 ) -> Option<String> {
-    let lp = find_installed_path_for_extra(local, &addon.download_id, &addon.repo)?;
+    let model_path = cfg
+        .model_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(Path::new);
+    let lp = find_installed_path_for_extra(local, &addon.download_id, &addon.repo, model_path)?;
     match addon.kind {
         ExtraKind::Mmproj => {
             cfg.vision = Some("on".to_string());
@@ -1505,6 +1580,16 @@ pub fn build_extras_addons(
     local: &LocalAssets,
     hf_loras: &[ExtraAddon],
     active_family: Option<&str>,
+) -> Vec<ExtraAddon> {
+    build_extras_addons_for_model(catalog, local, hf_loras, active_family, None)
+}
+
+fn build_extras_addons_for_model(
+    catalog: &[CuratedEntry],
+    local: &LocalAssets,
+    hf_loras: &[ExtraAddon],
+    active_family: Option<&str>,
+    model_path: Option<&Path>,
 ) -> Vec<ExtraAddon> {
     let mut curated_candidates: Vec<(&CuratedEntry, ExtraKind)> = Vec::new();
     for entry in catalog {
@@ -1554,7 +1639,7 @@ pub fn build_extras_addons(
     let mut seen_repos = BTreeSet::new();
 
     for (entry, kind) in chosen {
-        let local_path = find_installed_path_for_extra(local, entry.id, entry.repo);
+        let local_path = find_installed_path_for_extra(local, entry.id, entry.repo, model_path);
         let installed = entry.installed || local_path.is_some();
         if let Some(ref lp) = local_path {
             seen_local_paths.insert(lp.clone());
@@ -1651,7 +1736,7 @@ pub fn parse_hf_lora_search_json(
         }
         let downloads = item.get("downloads").and_then(|v| v.as_u64());
         let likes = item.get("likes").and_then(|v| v.as_u64());
-        let local_path = find_installed_path_for_extra(local, id, id);
+        let local_path = find_installed_path_for_extra(local, id, id, None);
         let installed = local_path.is_some();
         out.push(ExtraAddon {
             kind: ExtraKind::Lora,
@@ -1789,6 +1874,7 @@ fn is_non_primary_filename(candidate: &str) -> bool {
             return true;
         }
         if tok.starts_with("mmproj")
+            || tok.starts_with("trunk")
             || tok.starts_with("dspark")
             || tok.starts_with("dflash")
             || tok.starts_with("ngram")
@@ -1840,6 +1926,18 @@ fn find_installed_path_for_model_entry(local: &LocalAssets, entry: &CuratedEntry
         .iter()
         .filter(|a| !is_non_primary_local_model(&a.name, &a.path))
         .find(|a| {
+            let asset_fam = a
+                .family
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("local"))
+                .map(ToString::to_string)
+                .or_else(|| infer_family_from_path(&a.path));
+            if let Some(ref fam) = asset_fam {
+                if !family_matches_extra(fam, entry.family) {
+                    return false;
+                }
+            }
             let p = a.path.to_string_lossy().to_ascii_lowercase();
             let n = a.name.to_ascii_lowercase();
             p.contains(&needle)
@@ -3773,7 +3871,7 @@ fn handle_catalog_key(state: &mut AppState, key: KeyEvent) -> PendingAction {
                     state.set_status(format!("'{id}' is not installed locally."), C_AMBER);
                     return PendingAction::None;
                 }
-                if let Some(lp) = find_installed_path_for_extra(&state.local, &id, &repo) {
+                if let Some(lp) = find_installed_path_for_extra(&state.local, &id, &repo, None) {
                     let target = PathBuf::from(&lp);
                     state.modal = open_confirm_delete_model(target, &id, None);
                 } else {
@@ -4229,6 +4327,7 @@ fn inspect_extra_launch_asset(
     field: LaunchAssetField,
     raw_value: Option<&str>,
     local: &LocalAssets,
+    model_path: Option<&Path>,
 ) -> (Option<String>, Option<MissingLaunchAsset>) {
     let Some(val) = raw_value.map(str::trim).filter(|s| !s.is_empty()) else {
         return (None, None);
@@ -4243,6 +4342,11 @@ fn inspect_extra_launch_asset(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
+        if field == LaunchAssetField::VisionMmproj {
+            if let Some(sibling) = model_path.and_then(find_sibling_mmproj) {
+                return (Some(sibling), None);
+            }
+        }
         if let Some(entry) = downloads::find_catalog_entry(stripped) {
             if let Some(lp) = resolve_local_path_for_target(
                 local,
@@ -4280,6 +4384,12 @@ fn inspect_extra_launch_asset(
 
     if Path::new(val).exists() {
         return (None, None);
+    }
+
+    if field == LaunchAssetField::VisionMmproj {
+        if let Some(sibling) = model_path.and_then(find_sibling_mmproj) {
+            return (Some(sibling), None);
+        }
     }
 
     if let Some(entry) = downloads::find_catalog_entry(val) {
@@ -4341,13 +4451,24 @@ fn prepare_launch_assets(cfg: &mut PresetConfig, local: &LocalAssets) -> (bool, 
     }
 
     // 2. Extras: `draft_model`, `vision_mmproj`, `lora`.
+    let active_model_path = cfg
+        .model_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
     let extras = [
         (LaunchAssetField::DraftModel, cfg.draft_model.clone()),
         (LaunchAssetField::VisionMmproj, cfg.vision_mmproj.clone()),
         (LaunchAssetField::Lora, cfg.lora.clone()),
     ];
     for (field, raw) in extras {
-        let (resolved, need_dl) = inspect_extra_launch_asset(field, raw.as_deref(), local);
+        let (resolved, need_dl) = inspect_extra_launch_asset(
+            field,
+            raw.as_deref(),
+            local,
+            active_model_path.as_deref(),
+        );
         if let Some(lp) = resolved {
             apply_resolved_launch_asset(cfg, field, lp);
             changed = true;
@@ -8253,5 +8374,237 @@ mod tests {
             .find(|r| r.local_path.as_deref() == Some("/models/Custom-Flash-IQ3_S-00001-of-00002.gguf"))
             .expect("primary local shard must appear in Model Tree Picker");
         assert_eq!(custom_row.label, "Custom-Flash-IQ3_S");
+    }
+
+    #[test]
+    fn trunk_files_excluded_from_model_picker() {
+        for excluded in [
+            "trunk40-GSQ-RCO-IQ3_XXS.gguf",
+            "trunk-layer-0.gguf",
+            "Model-trunk.gguf",
+        ] {
+            assert!(
+                is_non_primary_local_model(excluded, Path::new(excluded)),
+                "{excluded} must be filtered as non-primary"
+            );
+        }
+
+        let trunk_path = "/models/qwen4-35b-a3b/trunk40-GSQ-RCO-IQ3_XXS.gguf";
+        let local = LocalAssets {
+            roots: vec![PathBuf::from("/models")],
+            models: vec![LocalAsset {
+                name: "trunk40-GSQ-RCO-IQ3_XXS.gguf".to_string(),
+                category: Category::Models,
+                format: "gguf".to_string(),
+                path: PathBuf::from(trunk_path),
+                bytes: 1024 * 1024,
+                family: Some("qwen4".to_string()),
+                lora_rank: None,
+                lora_alpha: None,
+                base_model: None,
+            }],
+            drafters: Vec::new(),
+            loras: Vec::new(),
+        };
+        let rows = build_model_picker_rows(&[], &local, &BTreeSet::new());
+        assert!(
+            !rows
+                .iter()
+                .any(|r| r.local_path.as_deref() == Some(trunk_path)),
+            "trunk40-GSQ-RCO-IQ3_XXS.gguf must not appear in Model Tree Picker"
+        );
+    }
+
+    #[test]
+    fn reuses_sibling_mmproj_without_redownloading() {
+        let unique = format!(
+            "strust-sibling-mmproj-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique).join("qwen4-35b-a3b");
+        fs::create_dir_all(&dir).unwrap();
+        let model_file = dir.join("Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf");
+        let mmproj_file = dir.join("mmproj-BF16.gguf");
+        let mmproj_done = dir.join("mmproj-BF16.gguf.done");
+        fs::write(&model_file, b"model").unwrap();
+        fs::write(&mmproj_file, b"mmproj").unwrap();
+        fs::write(&mmproj_done, b"done").unwrap();
+
+        let expected_mmproj = mmproj_file.to_string_lossy().to_string();
+        let local = LocalAssets {
+            roots: vec![dir.parent().unwrap().to_path_buf()],
+            models: vec![LocalAsset {
+                name: "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf".to_string(),
+                category: Category::Models,
+                format: "gguf".to_string(),
+                path: model_file.clone(),
+                bytes: 5,
+                family: Some("qwen4".to_string()),
+                lora_rank: None,
+                lora_alpha: None,
+                base_model: None,
+            }],
+            drafters: Vec::new(),
+            loras: Vec::new(),
+        };
+
+        // 1. `find_installed_path_for_extra` resolves sibling mmproj*.gguf directly.
+        assert_eq!(
+            find_installed_path_for_extra(
+                &local,
+                "qwen4-gsq-vision",
+                "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+                Some(&model_file),
+            ),
+            Some(expected_mmproj.clone())
+        );
+
+        // 2. `apply_default_addons_for_model` selects the sibling file, not `hf:...`.
+        let catalog = curated_entries_with_local(&local);
+        let mut cfg = PresetConfig::default();
+        cfg.family = Some("qwen4".to_string());
+        cfg.model = Some("qwen4-gsq-iq3-xxs".to_string());
+        cfg.model_path = Some(model_file.to_string_lossy().to_string());
+        let ticked = apply_default_addons_for_model(
+            &mut cfg,
+            &catalog,
+            &local,
+            "qwen4",
+            Some("qwen4-gsq-iq3-xxs"),
+        );
+        assert_eq!(ticked, 1);
+        assert_eq!(cfg.vision.as_deref(), Some("on"));
+        assert_eq!(cfg.vision_mmproj.as_deref(), Some(expected_mmproj.as_str()));
+
+        // 3. `prepare_launch_assets` resolves `hf:qwen4-gsq-vision` and `qwen4-gsq-vision`
+        // to the sibling mmproj*.gguf with no download queued.
+        for raw_ref in ["hf:qwen4-gsq-vision", "qwen4-gsq-vision"] {
+            let mut launch_cfg = PresetConfig::default();
+            launch_cfg.family = Some("qwen4".to_string());
+            launch_cfg.model = Some("qwen4-gsq-iq3-xxs".to_string());
+            launch_cfg.model_path = Some(model_file.to_string_lossy().to_string());
+            launch_cfg.vision_mmproj = Some(raw_ref.to_string());
+            let (changed, missing) = prepare_launch_assets(&mut launch_cfg, &local);
+            assert!(changed, "expected {raw_ref} to resolve to sibling mmproj");
+            assert!(
+                missing.is_empty(),
+                "must not queue download when sibling mmproj exists (got {missing:?})"
+            );
+            assert_eq!(
+                launch_cfg.vision_mmproj.as_deref(),
+                Some(expected_mmproj.as_str())
+            );
+            assert_eq!(launch_cfg.vision.as_deref(), Some("on"));
+        }
+
+        // 4. Folder `model_path` also resolves sibling mmproj*.gguf.
+        let mut dir_cfg = PresetConfig::default();
+        dir_cfg.model_path = Some(dir.to_string_lossy().to_string());
+        dir_cfg.vision_mmproj = Some("hf:qwen4-gsq-vision".to_string());
+        let (changed, missing) = prepare_launch_assets(&mut dir_cfg, &local);
+        assert!(changed);
+        assert!(missing.is_empty());
+        assert_eq!(dir_cfg.vision_mmproj.as_deref(), Some(expected_mmproj.as_str()));
+
+        let _ = fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[test]
+    fn no_cross_family_iq3_xxs_false_installed_match() {
+        let make_asset = |name: &str, path: &str, family: Option<&str>| LocalAsset {
+            name: name.to_string(),
+            category: Category::Models,
+            format: "gguf".to_string(),
+            path: PathBuf::from(path),
+            bytes: 1024 * 1024,
+            family: family.map(ToString::to_string),
+            lora_rank: None,
+            lora_alpha: None,
+            base_model: None,
+        };
+
+        let qwen4_path = "/models/qwen4-35b-a3b/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf";
+        let trunk_path = "/models/qwen4-35b-a3b/trunk40-GSQ-RCO-IQ3_XXS.gguf";
+        let local_with_family = LocalAssets {
+            roots: vec![PathBuf::from("/models")],
+            models: vec![
+                make_asset("Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf", qwen4_path, Some("qwen4")),
+                make_asset("trunk40-GSQ-RCO-IQ3_XXS.gguf", trunk_path, None),
+            ],
+            drafters: Vec::new(),
+            loras: Vec::new(),
+        };
+        let local_inferred_family = LocalAssets {
+            roots: vec![PathBuf::from("/models")],
+            models: vec![
+                make_asset("Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf", qwen4_path, None),
+                make_asset("trunk40-GSQ-RCO-IQ3_XXS.gguf", trunk_path, None),
+            ],
+            drafters: Vec::new(),
+            loras: Vec::new(),
+        };
+
+        let foreign_entry = CuratedEntry {
+            id: "iq3-xxs",
+            category: Category::Models,
+            repo: "example/Other-Model-GGUF",
+            family: "nemochonk",
+            family_title: "NemoChonk".to_string(),
+            group: "nemochonk".to_string(),
+            group_title: "NemoChonk".to_string(),
+            default_file: None,
+            approx_gb: Some(20.0),
+            harness: Some("strata"),
+            format: "gguf",
+            notes: "Foreign iq3-xxs entry",
+            vision: false,
+            installed: false,
+        };
+        let qwen4_entry = CuratedEntry {
+            id: "qwen4-gsq-iq3-xxs",
+            category: Category::Models,
+            repo: "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+            family: "qwen4",
+            family_title: "Qwen4".to_string(),
+            group: "qwen4".to_string(),
+            group_title: "Qwen4".to_string(),
+            default_file: Some("Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"),
+            approx_gb: Some(15.0),
+            harness: Some("strata"),
+            format: "gguf",
+            notes: "Qwen4 GSQ IQ3_XXS",
+            vision: true,
+            installed: false,
+        };
+        let other_iq3_entries = [
+            ("nemochonk-gsq-iq3-xxs", "nemochonk"),
+            ("inkling2-gsq-iq3-xxs", "inkling2"),
+            ("glimmer-gsq-iq3-xxs", "glimmer"),
+            ("qwen38-iq3-xxs", "qwen38"),
+        ];
+
+        for local in [&local_with_family, &local_inferred_family] {
+            assert_eq!(
+                find_installed_path_for_model_entry(local, &foreign_entry),
+                None,
+                "qwen4/trunk iq3-xxs must not falsely match a different family's iq3-xxs entry"
+            );
+            for (id, fam) in other_iq3_entries {
+                let entry = CuratedEntry {
+                    id,
+                    family: fam,
+                    ..foreign_entry.clone()
+                };
+                assert_eq!(find_installed_path_for_model_entry(local, &entry), None);
+            }
+            assert_eq!(
+                find_installed_path_for_model_entry(local, &qwen4_entry),
+                Some(qwen4_path.to_string())
+            );
+        }
     }
 }
