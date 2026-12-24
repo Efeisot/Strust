@@ -8,8 +8,9 @@
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
+use std::fs;
 use std::io::{self, BufRead, BufReader, Stdout, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::mpsc;
 use std::thread;
@@ -34,7 +35,8 @@ use crate::downloads::{self, Category};
 use crate::serve::resolve_engine;
 use crate::tui_catalog::{
     curated_entries_with_local, detect_hardware_summary, fit_on, format_size, scan_local_assets,
-    verdict_for, CuratedEntry, FitVerdict, GpuCard, HardwareSummary, LocalAssets,
+    scan_local_assets_in, verdict_for, CuratedEntry, FitVerdict, GpuCard, HardwareSummary,
+    LocalAssets,
 };
 use crate::tui_monitor::{run_tui_monitor, run_tui_monitor_with_detail, MonitorLaunchConfig};
 use crate::tui_settings::{
@@ -486,6 +488,155 @@ pub struct PreLaunchReport {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileBrowserEntry {
+    pub name: String,
+    pub path: PathBuf,
+    pub is_dir: bool,
+    pub is_parent: bool,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileBrowserState {
+    pub field_id: String,
+    pub label: String,
+    pub help: String,
+    pub current_dir: PathBuf,
+    pub entries: Vec<FileBrowserEntry>,
+    pub selected: usize,
+    pub error: Option<String>,
+}
+
+impl FileBrowserState {
+    pub fn open(
+        field_id: impl Into<String>,
+        label: impl Into<String>,
+        help: impl Into<String>,
+        current_value: &str,
+        model_roots: &[PathBuf],
+    ) -> Self {
+        let mut preselect_name: Option<String> = None;
+        let start_dir = {
+            let trimmed = current_value.trim();
+            if !trimmed.is_empty() {
+                let p = PathBuf::from(trimmed);
+                if p.is_dir() {
+                    Some(p)
+                } else if let Some(parent) = p.parent().filter(|par| !par.as_os_str().is_empty() && par.is_dir()) {
+                    preselect_name = p.file_name().and_then(|n| n.to_str()).map(ToString::to_string);
+                    Some(parent.to_path_buf())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+        .or_else(|| model_roots.iter().find(|r| r.is_dir()).cloned())
+        .or_else(|| {
+            let m = PathBuf::from("models");
+            m.is_dir().then_some(m)
+        })
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|h| h.is_dir())
+        })
+        .unwrap_or_else(|| PathBuf::from("."));
+
+        let mut fb = Self {
+            field_id: field_id.into(),
+            label: label.into(),
+            help: help.into(),
+            current_dir: start_dir,
+            entries: Vec::new(),
+            selected: 0,
+            error: None,
+        };
+        fb.reload();
+        if let Some(target_name) = preselect_name {
+            if let Some(idx) = fb
+                .entries
+                .iter()
+                .position(|e| !e.is_parent && e.name == target_name)
+            {
+                fb.selected = idx;
+            }
+        }
+        fb
+    }
+
+    pub fn reload(&mut self) {
+        self.entries.clear();
+        self.error = None;
+        if let Some(parent) = self.current_dir.parent() {
+            if parent != self.current_dir {
+                self.entries.push(FileBrowserEntry {
+                    name: "..".to_string(),
+                    path: parent.to_path_buf(),
+                    is_dir: true,
+                    is_parent: true,
+                    size_bytes: 0,
+                });
+            }
+        }
+        match fs::read_dir(&self.current_dir) {
+            Ok(rd) => {
+                let mut dirs = Vec::new();
+                let mut files = Vec::new();
+                for item in rd.flatten() {
+                    let path = item.path();
+                    let name = item.file_name().to_string_lossy().to_string();
+                    let meta = fs::metadata(&path).ok();
+                    let is_dir = meta.as_ref().is_some_and(|m| m.is_dir()) || path.is_dir();
+                    let size_bytes = if is_dir {
+                        0
+                    } else {
+                        meta.map(|m| m.len()).unwrap_or(0)
+                    };
+                    let entry = FileBrowserEntry {
+                        name,
+                        path,
+                        is_dir,
+                        is_parent: false,
+                        size_bytes,
+                    };
+                    if is_dir {
+                        dirs.push(entry);
+                    } else {
+                        files.push(entry);
+                    }
+                }
+                dirs.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+                files.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+                self.entries.extend(dirs);
+                self.entries.extend(files);
+            }
+            Err(e) => {
+                self.error = Some(format!("Cannot read directory: {e}"));
+            }
+        }
+        if self.selected >= self.entries.len() {
+            self.selected = self.entries.len().saturating_sub(1);
+        }
+    }
+
+    pub fn enter_dir(&mut self, dir: PathBuf) {
+        self.current_dir = dir;
+        self.selected = 0;
+        self.reload();
+    }
+
+    pub fn go_up(&mut self) {
+        if let Some(parent) = self.current_dir.parent().map(Path::to_path_buf) {
+            if parent != self.current_dir {
+                self.enter_dir(parent);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppModal {
     None,
     TextEdit {
@@ -496,6 +647,7 @@ pub enum AppModal {
         secret: bool,
         error: Option<String>,
     },
+    FileBrowser(FileBrowserState),
     AddExtraFlag {
         buffer: String,
         error: Option<String>,
@@ -519,6 +671,13 @@ pub enum AppModal {
     },
     ConfirmDelete {
         name: String,
+    },
+    ConfirmDeleteModel {
+        label: String,
+        target_path: PathBuf,
+        shards: Vec<PathBuf>,
+        size_bytes: u64,
+        return_to_picker: Option<(usize, BTreeSet<String>)>,
     },
     TestResult {
         report: PreLaunchReport,
@@ -665,7 +824,11 @@ impl AppState {
     }
 
     pub fn refresh_local_inventory(&mut self) {
-        self.local = scan_local_assets();
+        self.local = if !self.local.roots.is_empty() {
+            scan_local_assets_in(&self.local.roots)
+        } else {
+            scan_local_assets()
+        };
         self.catalog = curated_entries_with_local(&self.local);
         for addon in &mut self.hf_loras {
             let lp = find_installed_path_for_extra(&self.local, &addon.download_id, &addon.repo);
@@ -786,12 +949,10 @@ impl AppState {
     }
 
     pub fn open_editor_for_new(&mut self, name: String) {
-        let mut cfg = build_default_preset(&self.local)
-            .map(|p| p.config)
-            .unwrap_or_default();
-        if cfg.family.is_none() && cfg.model_path.is_none() {
-            cfg.family = Some("minicpm5".to_string());
-        }
+        let mut cfg = PresetConfig::default();
+        cfg.model = None;
+        cfg.model_path = None;
+        cfg.family = None;
         self.editor_preset_name = name.trim().to_string();
         self.editor_original_name = None;
         self.editor_config = cfg;
@@ -803,7 +964,7 @@ impl AppState {
         self.modal = AppModal::None;
         self.screen = AppScreen::PresetEditor;
         self.set_status(
-            format!("New preset '{}' — configure the 9 menus, then Ctrl+S or s to save", self.editor_preset_name),
+            format!("New preset '{}' — choose a model or browse a file, then Ctrl+S or s to save", self.editor_preset_name),
             C_CYAN,
         );
     }
@@ -989,6 +1150,32 @@ fn find_installed_path_for_extra(
     if let Some(p) = find_installed_path_for_id(local, download_id) {
         return Some(p);
     }
+    if let Some(entry) = downloads::find_catalog_entry(download_id) {
+        if let Some(df) = entry.default_file {
+            if !df.contains('*') && !df.contains('?') && !df.contains('/') {
+                let df_low = df.to_ascii_lowercase();
+                if let Some(p) = local
+                    .models
+                    .iter()
+                    .chain(&local.drafters)
+                    .chain(&local.loras)
+                    .find(|a| {
+                        a.name.to_ascii_lowercase() == df_low
+                            || a.path
+                                .to_string_lossy()
+                                .to_ascii_lowercase()
+                                .ends_with(&df_low)
+                    })
+                    .map(|a| a.path.to_string_lossy().to_string())
+                {
+                    return Some(p);
+                }
+            }
+            // Do not fall back to repo name for curated entries with a distinct default_file,
+            // since GSQ repos bundle weights, vision mmproj, and drafters together.
+            return None;
+        }
+    }
     if let Some((_, repo_name)) = repo.rsplit_once('/') {
         if !repo_name.is_empty() {
             if let Some(p) = find_installed_path_for_id(local, repo_name) {
@@ -997,6 +1184,97 @@ fn find_installed_path_for_extra(
         }
     }
     None
+}
+
+pub fn infer_family_from_path(path: &Path) -> Option<String> {
+    let probe = path.to_string_lossy().to_ascii_lowercase();
+    for (needle, fam) in [
+        ("minicpm5", "minicpm5"),
+        ("nemochonk", "nemochonk"),
+        ("glimmer", "glimmer"),
+        ("hy4", "hy4-flash"),
+        ("inkling", "inkling2"),
+        ("qwen4", "qwen4"),
+        ("qwen3.8", "qwen38"),
+        ("qwen38", "qwen38"),
+        ("deepseek-v4.1", "deepseek41"),
+        ("deepseek41", "deepseek41"),
+        ("dsv41", "deepseek41"),
+        ("ling-3.2", "ling32"),
+        ("ling32", "ling32"),
+    ] {
+        if probe.contains(needle) {
+            return Some(fam.to_string());
+        }
+    }
+    None
+}
+
+/// Default recommended add-on catalog IDs for a newly selected model family / ID.
+pub fn default_addons_for_model(family: &str, model_id: Option<&str>) -> Vec<&'static str> {
+    let fam = family.trim().to_ascii_lowercase();
+    let is_gsq = model_id.is_some_and(|m| m.to_ascii_lowercase().contains("gsq"));
+    match fam.as_str() {
+        "nemochonk" => {
+            if is_gsq {
+                vec!["nemochonk-gsq-vision", "nemochonk-gsq-mtp"]
+            } else {
+                vec!["nemochonk-vision"]
+            }
+        }
+        "minicpm5" => vec!["minicpm5-dspark"],
+        "glimmer" | "hy4" | "hy4-flash" => vec!["glimmer-vision", "glimmer-dflash"],
+        "inkling2" | "inkling" => {
+            if is_gsq {
+                vec!["inkling2-gsq-vision", "inkling2-dspark-q8"]
+            } else {
+                vec!["inkling2-vision", "inkling2-dspark-q8"]
+            }
+        }
+        "qwen4" => vec!["qwen4-gsq-vision"],
+        "deepseek41" | "dsv41" | "deepseek-v4.1" => vec!["dsv41-vision", "dsv41-dspark"],
+        _ => Vec::new(),
+    }
+}
+
+/// Auto-tick default recommended add-ons for the selected model family, preferring already-installed
+/// local files when present and otherwise using curated `hf:<catalog-id>` references.
+pub fn apply_default_addons_for_model(
+    cfg: &mut PresetConfig,
+    catalog: &[CuratedEntry],
+    local: &LocalAssets,
+    family: &str,
+    model_id: Option<&str>,
+) -> usize {
+    let defaults = default_addons_for_model(family, model_id);
+    if defaults.is_empty() {
+        return 0;
+    }
+    let extras = build_extras_addons(catalog, local, &[], Some(family));
+    let mut enabled = 0usize;
+    for want_id in defaults {
+        if let Some(addon) = extras
+            .iter()
+            .find(|a| a.download_id.eq_ignore_ascii_case(want_id))
+        {
+            if !is_extra_ticked(cfg, addon) {
+                if want_id == "minicpm5-dspark" && !addon.installed {
+                    if let Some(local_dspark) = local.drafters.iter().find(|d| {
+                        let dl = d.name.to_ascii_lowercase();
+                        dl.contains("minicpm5") && dl.contains("dspark")
+                    }) {
+                        cfg.draft_model = Some(local_dspark.path.to_string_lossy().to_string());
+                        cfg.drafting = Some("on".to_string());
+                        enabled += 1;
+                        continue;
+                    }
+                }
+                toggle_extra_addon(cfg, addon);
+                enabled += 1;
+            }
+        }
+    }
+    enabled
 }
 
 pub fn active_family_for_extras(cfg: &PresetConfig) -> Option<String> {
@@ -1088,6 +1366,9 @@ pub fn extra_target_value(addon: &ExtraAddon) -> String {
             return lp.clone();
         }
     }
+    if !addon.from_hf && downloads::find_catalog_entry(&addon.download_id).is_some() {
+        return format!("hf:{}", addon.download_id);
+    }
     format!("hf:{}", addon.repo)
 }
 
@@ -1106,15 +1387,20 @@ pub fn is_extra_ticked(cfg: &PresetConfig, addon: &ExtraAddon) -> bool {
             return true;
         }
     }
+    let hf_id_ref = format!("hf:{}", addon.download_id);
+    if val.eq_ignore_ascii_case(&addon.download_id) || val.eq_ignore_ascii_case(&hf_id_ref) {
+        return true;
+    }
     if addon.kind == ExtraKind::Sidecar {
-        let hf_id_ref = format!("hf:{}", addon.download_id);
-        return val.eq_ignore_ascii_case(&addon.download_id)
-            || val.eq_ignore_ascii_case(&hf_id_ref);
+        return false;
+    }
+    if !addon.from_hf && downloads::find_catalog_entry(&addon.download_id).is_some() {
+        // Curated catalog add-ons may share a Hugging Face repo with weights or sibling add-ons;
+        // match them strictly by catalog ID or local path.
+        return false;
     }
     let hf_ref = format!("hf:{}", addon.repo);
-    val.eq_ignore_ascii_case(&hf_ref)
-        || val.eq_ignore_ascii_case(&addon.repo)
-        || val.eq_ignore_ascii_case(&addon.download_id)
+    val.eq_ignore_ascii_case(&hf_ref) || val.eq_ignore_ascii_case(&addon.repo)
 }
 
 /// Toggle an Extras add-on checkbox on/off in `cfg`. Returns `true` if now ticked.
@@ -1848,6 +2134,33 @@ fn handle_modal_key(state: &mut AppState, key: KeyEvent) -> PendingAction {
                     }
                     PendingAction::None
                 }
+                KeyCode::Char('x') | KeyCode::Char('X') | KeyCode::Delete => {
+                    if let Some(row) = rows.get(*selected).cloned() {
+                        if row.is_group {
+                            state.set_status("Select an installed model (not a family header) to delete.", C_MUTED);
+                            return PendingAction::None;
+                        }
+                        if let Some(lp) = row.local_path.filter(|_| row.installed) {
+                            let target = PathBuf::from(&lp);
+                            let (shards, size_bytes) = downloads::remove_targets_for_path(&target);
+                            let label = target
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or(&row.label)
+                                .to_string();
+                            state.modal = AppModal::ConfirmDeleteModel {
+                                label,
+                                target_path: target,
+                                shards,
+                                size_bytes,
+                                return_to_picker: Some((*selected, collapsed.clone())),
+                            };
+                        } else {
+                            state.set_status("Only locally installed models can be deleted.", C_AMBER);
+                        }
+                    }
+                    PendingAction::None
+                }
                 KeyCode::Enter => {
                     if let Some(row) = rows.get(*selected).cloned() {
                         if row.is_group {
@@ -1940,6 +2253,207 @@ fn handle_modal_key(state: &mut AppState, key: KeyEvent) -> PendingAction {
                         }
                     }
                 }
+                PendingAction::None
+            }
+            _ => PendingAction::None,
+        },
+        AppModal::FileBrowser(fb) => {
+            let len = fb.entries.len();
+            if len > 0 && fb.selected >= len {
+                fb.selected = len - 1;
+            }
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('Q') => {
+                    state.modal = AppModal::None;
+                    state.set_status("File Manager cancelled.", C_MUTED);
+                    PendingAction::None
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    if len > 0 {
+                        fb.selected = if fb.selected == 0 { len - 1 } else { fb.selected - 1 };
+                    }
+                    PendingAction::None
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if len > 0 {
+                        fb.selected = (fb.selected + 1) % len;
+                    }
+                    PendingAction::None
+                }
+                KeyCode::PageUp => {
+                    fb.selected = fb.selected.saturating_sub(8);
+                    PendingAction::None
+                }
+                KeyCode::PageDown => {
+                    if len > 0 {
+                        fb.selected = (fb.selected + 8).min(len - 1);
+                    }
+                    PendingAction::None
+                }
+                KeyCode::Home => {
+                    fb.selected = 0;
+                    PendingAction::None
+                }
+                KeyCode::End => {
+                    if len > 0 {
+                        fb.selected = len - 1;
+                    }
+                    PendingAction::None
+                }
+                KeyCode::Backspace | KeyCode::Left | KeyCode::Char('h') => {
+                    fb.go_up();
+                    PendingAction::None
+                }
+                KeyCode::Right | KeyCode::Char('l') => {
+                    if let Some(entry) = fb.entries.get(fb.selected).cloned() {
+                        if entry.is_dir {
+                            fb.enter_dir(entry.path);
+                        }
+                    }
+                    PendingAction::None
+                }
+                KeyCode::Char('s') | KeyCode::Char('S') => {
+                    let field_id = fb.field_id.clone();
+                    let label = fb.label.clone();
+                    let chosen_dir = fb.current_dir.clone();
+                    let val = chosen_dir.to_string_lossy().to_string();
+                    if let Err(err) = state.editor_config.set_value(&field_id, &val) {
+                        fb.error = Some(err);
+                        return PendingAction::None;
+                    }
+                    if field_id == "model_path" {
+                        if let Some(fam) = infer_family_from_path(&chosen_dir) {
+                            state.editor_config.family = Some(fam);
+                        }
+                    }
+                    state.editor_dirty = true;
+                    state.modal = AppModal::None;
+                    state.set_status(format!("{label} → {val}"), C_ACCENT);
+                    PendingAction::None
+                }
+                KeyCode::Char('e') | KeyCode::Char('E') | KeyCode::Char('o') | KeyCode::Char('O') => {
+                    let field_id = fb.field_id.clone();
+                    let label = fb.label.clone();
+                    let help = fb.help.clone();
+                    let raw = state.editor_config.get_raw(&field_id);
+                    let buffer = if raw.trim().is_empty() {
+                        fb.current_dir.to_string_lossy().to_string()
+                    } else {
+                        raw
+                    };
+                    state.modal = AppModal::TextEdit {
+                        field_id,
+                        label,
+                        help,
+                        buffer,
+                        secret: false,
+                        error: None,
+                    };
+                    PendingAction::None
+                }
+                KeyCode::Enter => {
+                    if let Some(entry) = fb.entries.get(fb.selected).cloned() {
+                        if entry.is_dir {
+                            fb.enter_dir(entry.path);
+                        } else {
+                            let field_id = fb.field_id.clone();
+                            let label = fb.label.clone();
+                            let chosen = entry.path;
+                            let val = chosen.to_string_lossy().to_string();
+                            if let Err(err) = state.editor_config.set_value(&field_id, &val) {
+                                fb.error = Some(err);
+                                return PendingAction::None;
+                            }
+                            if field_id == "model_path" {
+                                if let Some(fam) = infer_family_from_path(&chosen) {
+                                    state.editor_config.family = Some(fam);
+                                }
+                            }
+                            state.editor_dirty = true;
+                            state.modal = AppModal::None;
+                            state.set_status(format!("{label} → {val}"), C_ACCENT);
+                        }
+                    }
+                    PendingAction::None
+                }
+                _ => PendingAction::None,
+            }
+        }
+        AppModal::ConfirmDeleteModel {
+            label,
+            target_path,
+            shards,
+            size_bytes,
+            return_to_picker,
+        } => match key.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                let lbl = label.clone();
+                let target = target_path.clone();
+                let expected_shards = shards.clone();
+                let _expected_bytes = *size_bytes;
+                let back_picker = return_to_picker.clone();
+                match downloads::delete_local_model_path(&target) {
+                    Ok((deleted, freed)) => {
+                        let deleted_set: BTreeSet<String> = deleted
+                            .iter()
+                            .chain(expected_shards.iter())
+                            .map(|p| p.to_string_lossy().to_string())
+                            .collect();
+                        let clear_if_deleted = |slot: &mut Option<String>, dirty: &mut bool| {
+                            if let Some(ref cur) = slot {
+                                if deleted_set.contains(cur) || cur == &target.to_string_lossy().to_string() {
+                                    *slot = None;
+                                    *dirty = true;
+                                }
+                            }
+                        };
+                        clear_if_deleted(&mut state.editor_config.model_path, &mut state.editor_dirty);
+                        clear_if_deleted(&mut state.editor_config.draft_model, &mut state.editor_dirty);
+                        clear_if_deleted(&mut state.editor_config.vision_mmproj, &mut state.editor_dirty);
+                        clear_if_deleted(&mut state.editor_config.lora, &mut state.editor_dirty);
+
+                        state.refresh_local_inventory();
+                        if let Some((sel, collapsed)) = back_picker {
+                            let rows_len = build_model_picker_rows(&state.catalog, &state.local, &collapsed).len();
+                            let clamped = if rows_len == 0 { 0 } else { sel.min(rows_len - 1) };
+                            state.modal = AppModal::ModelPicker {
+                                selected: clamped,
+                                collapsed,
+                            };
+                        } else {
+                            state.modal = AppModal::None;
+                        }
+                        if deleted.len() > 1 {
+                            state.set_status(
+                                format!("Deleted '{lbl}' ({} shards, freed {}).", deleted.len(), format_size(freed)),
+                                C_AMBER,
+                            );
+                        } else {
+                            state.set_status(
+                                format!("Deleted '{lbl}' (freed {}).", format_size(freed)),
+                                C_AMBER,
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        if let Some((selected, collapsed)) = back_picker {
+                            state.modal = AppModal::ModelPicker { selected, collapsed };
+                        } else {
+                            state.modal = AppModal::None;
+                        }
+                        state.set_status(format!("Delete failed: {e}"), C_RED);
+                    }
+                }
+                PendingAction::None
+            }
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                let back_picker = return_to_picker.clone();
+                if let Some((selected, collapsed)) = back_picker {
+                    state.modal = AppModal::ModelPicker { selected, collapsed };
+                } else {
+                    state.modal = AppModal::None;
+                }
+                state.set_status("Delete cancelled.", C_MUTED);
                 PendingAction::None
             }
             _ => PendingAction::None,
@@ -2212,17 +2726,9 @@ fn handle_home_key(state: &mut AppState, key: KeyEvent) -> PendingAction {
 
 fn apply_model_picker_selection(state: &mut AppState, row: &ModelPickerRow) {
     let prev_family = state.editor_config.family.clone();
+    let prev_model = state.editor_config.model.clone();
     if !row.family.is_empty() && row.family != "local" {
         state.editor_config.family = Some(row.family.clone());
-    }
-    if state.editor_config.family != prev_family {
-        state.hf_loras.clear();
-        state.hf_loras_family = None;
-        state.hf_loras_error = None;
-        state.extras_selected = 0;
-        state.editor_config.draft_model = None;
-        state.editor_config.vision_mmproj = None;
-        state.editor_config.lora = None;
     }
     let selected_id = if let Some(ref cid) = row.curated_id {
         cid.clone()
@@ -2233,15 +2739,59 @@ fn apply_model_picker_selection(state: &mut AppState, row: &ModelPickerRow) {
             .unwrap_or(&row.label)
             .to_string()
     };
+    let family_changed = state.editor_config.family != prev_family;
+    let model_changed = prev_model.as_deref() != Some(selected_id.as_str());
+    if family_changed || model_changed {
+        if family_changed {
+            state.hf_loras.clear();
+            state.hf_loras_family = None;
+            state.hf_loras_error = None;
+            state.extras_selected = 0;
+        }
+        state.editor_config.draft_model = None;
+        state.editor_config.drafting = None;
+        state.editor_config.vision_mmproj = None;
+        state.editor_config.vision = None;
+        state.editor_config.lora = None;
+        state.editor_config.extra.remove("--ple-gguf");
+        state.editor_config.extra.remove("--engram");
+        state.editor_config.extra.remove("--sidecar");
+    }
     state.editor_config.model = Some(selected_id.clone());
     state.editor_config.model_path = row.local_path.clone();
+
+    let active_fam = state
+        .editor_config
+        .family
+        .clone()
+        .or_else(|| active_family_for_extras(&state.editor_config));
+    let auto_ticked = if let Some(ref fam) = active_fam {
+        apply_default_addons_for_model(
+            &mut state.editor_config,
+            &state.catalog,
+            &state.local,
+            fam,
+            Some(&selected_id),
+        )
+    } else {
+        0
+    };
+
     state.editor_dirty = true;
     state.modal = AppModal::None;
+    let addon_note = if auto_ticked > 0 {
+        format!(" · {auto_ticked} default add-on(s) ticked in Extras")
+    } else {
+        String::new()
+    };
     if row.installed || row.local_path.is_some() {
-        state.set_status(format!("Selected model '{}'.", row.label), C_ACCENT);
+        state.set_status(
+            format!("Selected model '{}'{addon_note}.", row.label),
+            C_ACCENT,
+        );
     } else {
         state.set_status(
-            format!("Selected {selected_id} (will download on launch)"),
+            format!("Selected {selected_id} (will download on launch){addon_note}"),
             C_AMBER,
         );
     }
@@ -2820,14 +3370,14 @@ fn handle_editor_key(state: &mut AppState, key: KeyEvent) -> PendingAction {
                 .get(state.editor_field_idx)
                 .cloned()
             {
-                // Menu 1 (Model): Enter on `model` or `model_path` opens the interactive Model Tree Picker.
-                if state.editor_menu_idx == 0 && (field.id == "model" || field.id == "model_path") {
+                // Menu 1 (Model): Enter on `model` opens the interactive Model Tree Picker.
+                if state.editor_menu_idx == 0 && field.id == "model" {
                     state.modal = AppModal::ModelPicker {
                         selected: 0,
                         collapsed: BTreeSet::new(),
                     };
                     state.set_status(
-                        "Model Tree Picker — ↑/↓ choose, Enter select, d download, o custom path, Esc close",
+                        "Model Tree Picker — ↑/↓ choose, Enter select, d download, x delete, o custom path, Esc close",
                         C_CYAN,
                     );
                     return PendingAction::None;
@@ -2842,8 +3392,22 @@ fn handle_editor_key(state: &mut AppState, key: KeyEvent) -> PendingAction {
                             Err(e) => state.set_status(e, C_RED),
                         }
                     }
+                    SettingKind::Path => {
+                        let current = state.editor_config.get_raw(field.id);
+                        let fb = FileBrowserState::open(
+                            field.id,
+                            field.label,
+                            field.help,
+                            &current,
+                            &state.local.roots,
+                        );
+                        state.modal = AppModal::FileBrowser(fb);
+                        state.set_status(
+                            "File Manager — ↑/↓ move, Enter open/select, Backspace up, s select dir, e type path, Esc cancel",
+                            C_CYAN,
+                        );
+                    }
                     SettingKind::Text
-                    | SettingKind::Path
                     | SettingKind::Int { .. }
                     | SettingKind::Float { .. } => {
                         let current = state.editor_config.get_raw(field.id);
@@ -2948,6 +3512,37 @@ fn handle_catalog_key(state: &mut AppState, key: KeyEvent) -> PendingAction {
         KeyCode::Char('r') | KeyCode::Char('R') => {
             state.refresh_local_inventory();
             state.set_status("Refreshed local model inventory.", C_ACCENT);
+            PendingAction::None
+        }
+        KeyCode::Char('x') | KeyCode::Char('X') | KeyCode::Delete => {
+            let selected_info = state
+                .filtered_catalog()
+                .get(state.catalog_selected)
+                .map(|e| (e.id.to_string(), e.repo.to_string(), e.installed));
+            if let Some((id, repo, installed)) = selected_info {
+                if !installed {
+                    state.set_status(format!("'{id}' is not installed locally."), C_AMBER);
+                    return PendingAction::None;
+                }
+                if let Some(lp) = find_installed_path_for_extra(&state.local, &id, &repo) {
+                    let target = PathBuf::from(&lp);
+                    let (shards, size_bytes) = downloads::remove_targets_for_path(&target);
+                    let label = target
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(&id)
+                        .to_string();
+                    state.modal = AppModal::ConfirmDeleteModel {
+                        label,
+                        target_path: target,
+                        shards,
+                        size_bytes,
+                        return_to_picker: None,
+                    };
+                } else {
+                    state.set_status(format!("Could not locate local file for '{id}'."), C_RED);
+                }
+            }
             PendingAction::None
         }
         KeyCode::Enter => {
@@ -4983,7 +5578,7 @@ fn render_preset_editor(f: &mut Frame, area: Rect, state: &AppState) {
 
     let summary_text = if state.editor_menu_idx == 0 {
         format!(
-            "{}  (Enter on Model/Model file opens Model Tree Picker)",
+            "{}  (Enter on Model select opens Model Tree Picker; Enter on Model file/folder opens File Manager)",
             section.summary
         )
     } else {
@@ -5007,9 +5602,7 @@ fn render_preset_editor(f: &mut Frame, area: Rect, state: &AppState) {
         .enumerate()
         .map(|(idx, field)| {
             let value = state.editor_config.get_display(field.id);
-            let kind_hint = if state.editor_menu_idx == 0
-                && (field.id == "model" || field.id == "model_path")
-            {
+            let kind_hint = if state.editor_menu_idx == 0 && field.id == "model" {
                 "[picker]"
             } else {
                 match field.kind {
@@ -5018,7 +5611,7 @@ fn render_preset_editor(f: &mut Frame, area: Rect, state: &AppState) {
                     SettingKind::Int { .. } => "[int]",
                     SettingKind::Float { .. } => "[float]",
                     SettingKind::Text => "[text]",
-                    SettingKind::Path => "[path]",
+                    SettingKind::Path => "[browse]",
                 }
             };
             let label_style = if field.experimental {
@@ -5269,7 +5862,7 @@ fn render_footer(f: &mut Frame, area: Rect, state: &AppState) {
             "Enter Launch · t Test · B Bench · T Tune · p Theme · n New · e Edit · u Dup · r Ren · d Del · c Catalog · m Mon · q Quit"
         }
         AppScreen::PresetEditor => match state.editor_menu_idx {
-            0 => "1..9/Tab Menu · ↑/↓ Field · Enter Model Picker/Edit · ←/→ Cycle · Backspace Reset · t Test · Ctrl+S Save · s Launch · Esc Back",
+            0 => "1..9/Tab Menu · ↑/↓ Field · Enter Picker/File Mgr · ←/→ Cycle · Backspace Reset · t Test · Ctrl+S Save · s Launch · Esc Back",
             4 => "1..9/Tab Menu · ↑/↓ Move · c Focus Checklist · Space/Enter Tick [✓] · f HF LoRAs · d Download · D Download Ticked · Ctrl+S Save · Esc Back",
             6 => "1..9/Tab Menu · ↑/↓ Field · Enter Edit/Toggle · ←/→ Cycle · B Bench · T Tune · t Test · Ctrl+S Save · s Launch · Esc Back",
             7 => "1..9/Tab Menu · ↑/↓ Move · Enter Edit · Backspace Clear · a Add · x Exp · / Filter · Ctrl+S Save · Esc Back",
@@ -5277,7 +5870,15 @@ fn render_footer(f: &mut Frame, area: Rect, state: &AppState) {
             _ => "1..9/Tab Menu · ↑/↓ Field · Enter Edit/Toggle · ←/→ Cycle · Backspace Reset · t Test · Ctrl+S Save · s Launch · Esc Back",
         },
         AppScreen::Catalog => {
-            "[a] All · [m] Models · [d] Drafters · [l] LoRAs · [i] Installed · ←/→ Tab · ↑/↓ Select · Enter Download · r Refresh · Esc Back"
+            let selected_installed = state
+                .filtered_catalog()
+                .get(state.catalog_selected)
+                .is_some_and(|e| e.installed);
+            if selected_installed {
+                "[a] All · [m] Models · [d] Drafters · [l] LoRAs · [i] Installed · ←/→ Tab · ↑/↓ Select · Enter Download · x Delete · r Refresh · Esc Back"
+            } else {
+                "[a] All · [m] Models · [d] Drafters · [l] LoRAs · [i] Installed · ←/→ Tab · ↑/↓ Select · Enter Download · r Refresh · Esc Back"
+            }
         }
     };
 
@@ -5300,7 +5901,12 @@ fn render_footer(f: &mut Frame, area: Rect, state: &AppState) {
 fn render_modal(f: &mut Frame, area: Rect, state: &AppState) {
     let modal = &state.modal;
     let popup = centered_rect(66, 36, area);
-    if !matches!(modal, AppModal::ModelPicker { .. }) {
+    if !matches!(
+        modal,
+        AppModal::ModelPicker { .. }
+            | AppModal::FileBrowser(_)
+            | AppModal::ConfirmDeleteModel { .. }
+    ) {
         f.render_widget(Clear, popup);
     }
 
@@ -5521,14 +6127,155 @@ fn render_modal(f: &mut Frame, area: Rect, state: &AppState) {
                 })
                 .unwrap_or_default();
 
+            let selected_installed = rows_data
+                .get(*selected)
+                .is_some_and(|r| !r.is_group && r.installed && r.local_path.is_some());
+            let picker_keys = if selected_installed {
+                "↑/↓ Select · ←/→ Collapse/Expand · Enter Select · d Download · x Delete · o Custom Path · Esc Cancel"
+            } else {
+                "↑/↓ Select · ←/→ Collapse/Expand · Enter Select · d Download · o Custom Path · Esc Cancel"
+            };
             let hint = Paragraph::new(vec![
                 Line::from(Span::styled(detail, Style::default().fg(C_MUTED))),
-                Line::from(Span::styled(
-                    "↑/↓ Select · ←/→ Collapse/Expand · Enter Select · d Download · o Custom Path · Esc Cancel",
-                    Style::default().fg(C_CYAN),
-                )),
+                Line::from(Span::styled(picker_keys, Style::default().fg(C_CYAN))),
             ]);
             f.render_widget(hint, chunks[1]);
+        }
+        AppModal::FileBrowser(fb) => {
+            let fb_area = centered_rect(84, 76, area);
+            f.render_widget(Clear, fb_area);
+
+            let outer_block = Block::default()
+                .title(Line::from(vec![
+                    Span::styled(
+                        format!(" File Manager — {} ", fb.label),
+                        Style::default().fg(C_CYAN).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("({}) ", fb.entries.len()),
+                        Style::default().fg(C_MUTED),
+                    ),
+                ]))
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(C_CYAN))
+                .style(Style::default().bg(C_MODAL_BG));
+
+            let inner = outer_block.inner(fb_area);
+            f.render_widget(outer_block, fb_area);
+
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Length(1),
+                    Constraint::Min(5),
+                    Constraint::Length(2),
+                ])
+                .split(inner);
+
+            f.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled("Dir: ", Style::default().fg(C_MUTED)),
+                    Span::styled(
+                        fb.current_dir.to_string_lossy().to_string(),
+                        Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+                    ),
+                ])),
+                chunks[0],
+            );
+
+            let table_rows: Vec<Row> = fb
+                .entries
+                .iter()
+                .map(|entry| {
+                    let lower = entry.name.to_ascii_lowercase();
+                    let is_model_file = lower.ends_with(".gguf")
+                        || lower.ends_with(".safetensors")
+                        || lower.ends_with(".json");
+                    if entry.is_parent {
+                        Row::new(vec![
+                            Cell::from("../").style(
+                                Style::default()
+                                    .fg(C_BLUE)
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                            Cell::from("parent").style(Style::default().fg(C_MUTED)),
+                            Cell::from("—").style(Style::default().fg(C_MUTED)),
+                        ])
+                    } else if entry.is_dir {
+                        Row::new(vec![
+                            Cell::from(format!("{}/", entry.name)).style(
+                                Style::default()
+                                    .fg(C_BLUE)
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                            Cell::from("dir").style(Style::default().fg(C_MUTED)),
+                            Cell::from("—").style(Style::default().fg(C_MUTED)),
+                        ])
+                    } else {
+                        let name_style = if lower.ends_with(".gguf") {
+                            Style::default().fg(C_ACCENT).add_modifier(Modifier::BOLD)
+                        } else if lower.ends_with(".safetensors") || lower.ends_with(".json") {
+                            Style::default().fg(C_CYAN)
+                        } else {
+                            Style::default().fg(Color::White)
+                        };
+                        let kind = if lower.ends_with(".gguf") {
+                            "gguf"
+                        } else if lower.ends_with(".safetensors") {
+                            "safetensors"
+                        } else if lower.ends_with(".json") {
+                            "json"
+                        } else if is_model_file {
+                            "model"
+                        } else {
+                            "file"
+                        };
+                        Row::new(vec![
+                            Cell::from(entry.name.clone()).style(name_style),
+                            Cell::from(kind).style(Style::default().fg(C_MUTED)),
+                            Cell::from(format_size(entry.size_bytes)).style(Style::default().fg(C_MUTED)),
+                        ])
+                    }
+                })
+                .collect();
+
+            let header = Row::new(vec!["Name", "Type", "Size"])
+                .style(Style::default().fg(C_MUTED).add_modifier(Modifier::BOLD));
+
+            let table = Table::new(
+                table_rows,
+                [
+                    Constraint::Min(32),
+                    Constraint::Length(12),
+                    Constraint::Length(12),
+                ],
+            )
+            .header(header)
+            .row_highlight_style(Style::default().bg(C_SEL_BG).add_modifier(Modifier::BOLD))
+            .highlight_symbol("▸ ");
+
+            let mut tstate = TableState::default();
+            if !fb.entries.is_empty() {
+                tstate.select(Some(fb.selected.min(fb.entries.len() - 1)));
+            }
+            f.render_stateful_widget(table, chunks[1], &mut tstate);
+
+            let msg_line = if let Some(ref err) = fb.error {
+                Line::from(Span::styled(err.as_str(), Style::default().fg(C_RED)))
+            } else {
+                Line::from(Span::styled(fb.help.as_str(), Style::default().fg(C_MUTED)))
+            };
+            f.render_widget(
+                Paragraph::new(vec![
+                    msg_line,
+                    Line::from(Span::styled(
+                        "↑/↓ Move · Enter Open/Select · Backspace Up · s Select Dir · e Type Path · Esc Cancel",
+                        Style::default().fg(C_CYAN),
+                    )),
+                ]),
+                chunks[2],
+            );
         }
         AppModal::TextEdit {
             label,
@@ -5616,6 +6363,49 @@ fn render_modal(f: &mut Frame, area: Rect, state: &AppState) {
             f.render_widget(
                 Paragraph::new(lines).block(block).wrap(Wrap { trim: true }),
                 popup,
+            );
+        }
+        AppModal::ConfirmDeleteModel {
+            label,
+            shards,
+            size_bytes,
+            ..
+        } => {
+            let modal_area = centered_rect(58, 26, area);
+            f.render_widget(Clear, modal_area);
+            let mut lines = vec![
+                Line::from(""),
+                Line::from(Span::styled(
+                    format!("Delete '{label}' ({})? [y/N]", format_size(*size_bytes)),
+                    Style::default().fg(C_AMBER).add_modifier(Modifier::BOLD),
+                )),
+            ];
+            if shards.len() > 1 {
+                lines.push(Line::from(Span::styled(
+                    format!("Includes all {} matching shard files in this directory.", shards.len()),
+                    Style::default().fg(C_MUTED),
+                )));
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "y / Enter Confirm delete · n / Esc Cancel",
+                Style::default().fg(C_MUTED),
+            )));
+            let block = Block::default()
+                .title(Span::styled(
+                    " Delete Local Model ",
+                    Style::default().fg(C_RED).add_modifier(Modifier::BOLD),
+                ))
+                .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(C_RED))
+                .style(Style::default().bg(C_MODAL_BG));
+            f.render_widget(
+                Paragraph::new(lines)
+                    .block(block)
+                    .alignment(Alignment::Center)
+                    .wrap(Wrap { trim: true }),
+                modal_area,
             );
         }
         AppModal::ConfirmDelete { name } => {
@@ -6560,7 +7350,8 @@ mod tests {
         assert_eq!(resolved.as_deref(), Some("/models/Qwen4-Coding-LoRA"));
         assert_eq!(state.editor_config.lora.as_deref(), Some("/models/Qwen4-Coding-LoRA"));
 
-        // Switching model family clears stale family-specific extras fields.
+        // Switching model family clears stale family-specific extras fields
+        // and auto-ticks default recommended add-ons for the new model family.
         state.editor_config.family = Some("minicpm5".to_string());
         state.editor_config.draft_model = Some("/models/MiniCPM5-DSpark.gguf".to_string());
         state.editor_config.vision_mmproj = Some("/models/MiniCPM5-mmproj.gguf".to_string());
@@ -6572,9 +7363,196 @@ mod tests {
             .clone();
         apply_model_picker_selection(&mut state, &dsv41_row);
         assert_eq!(state.editor_config.family.as_deref(), Some("deepseek41"));
-        assert!(state.editor_config.draft_model.is_none());
-        assert!(state.editor_config.vision_mmproj.is_none());
         assert!(state.editor_config.lora.is_none());
+        assert_eq!(
+            state.editor_config.vision_mmproj.as_deref(),
+            Some("hf:dsv41-vision")
+        );
+        assert_eq!(
+            state.editor_config.draft_model.as_deref(),
+            Some("hf:dsv41-dspark")
+        );
+    }
+
+    #[test]
+    fn end_to_end_new_preset_nemochonk_file_manager_and_delete() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp_root = std::env::temp_dir().join(format!(
+            "strust-tui-e2e-{}-{nanos}",
+            std::process::id()
+        ));
+        let sub_dir = temp_root.join("custom");
+        fs::create_dir_all(&sub_dir).unwrap();
+        let temp_model = sub_dir.join("NemoChonk-Local-Test.gguf");
+        fs::write(&temp_model, vec![7u8; 4096]).unwrap();
+
+        let store_path = temp_root.join("presets.json");
+        let mut local = sample_local_assets();
+        local.roots = vec![temp_root.clone()];
+        local.models.push(LocalAsset {
+            name: "NemoChonk-Local-Test.gguf".to_string(),
+            category: Category::Models,
+            format: "gguf".to_string(),
+            path: temp_model.clone(),
+            bytes: 4096,
+            family: Some("nemochonk".to_string()),
+            lora_rank: None,
+            lora_alpha: None,
+            base_model: None,
+        });
+        let mut state = AppState::new(PresetStore::empty(store_path), sample_hardware(), local);
+
+        // 1. From Home, press `n` (New Preset) -> type name -> Enter.
+        // Verify model AND model_path are None (no stale MiniCPM5 path!).
+        handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+        assert!(matches!(state.modal, AppModal::PresetName { .. }));
+        for c in "NemoChonk-Test".chars() {
+            handle_key_event(&mut state, KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        handle_key_event(&mut state, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(state.screen, AppScreen::PresetEditor);
+        assert_eq!(state.editor_config.model, None);
+        assert_eq!(state.editor_config.model_path, None);
+        assert_eq!(state.editor_config.family, None);
+
+        // 2. In Menu 1 (`1. Model`), Enter on `Model select` (field 0) opens Model Tree Picker
+        // and selects `nemochonk-gsq-iq3-xxs`.
+        assert_eq!(state.editor_menu_idx, 0);
+        state.editor_field_idx = 0;
+        handle_key_event(&mut state, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(state.modal, AppModal::ModelPicker { .. }));
+        let rows = build_model_picker_rows(&state.catalog, &state.local, &BTreeSet::new());
+        let nemo_idx = rows
+            .iter()
+            .position(|r| r.curated_id.as_deref() == Some("nemochonk-gsq-iq3-xxs"))
+            .expect("nemochonk-gsq-iq3-xxs must exist in Model Tree Picker");
+        if let AppModal::ModelPicker { selected, .. } = &mut state.modal {
+            *selected = nemo_idx;
+        }
+        handle_key_event(&mut state, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(state.modal, AppModal::None));
+        assert_eq!(
+            state.editor_config.model.as_deref(),
+            Some("nemochonk-gsq-iq3-xxs")
+        );
+        assert_eq!(state.editor_config.family.as_deref(), Some("nemochonk"));
+
+        // 3. Switch to Menu 5 (`Extras`) -> verify `nemochonk-gsq-vision` and `nemochonk-gsq-mtp`
+        // are automatically ticked `[✓]`!
+        handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('5'), KeyModifiers::NONE));
+        assert_eq!(state.editor_menu_idx, 4);
+        let extras = state.extras_addons();
+        let vision = extras
+            .iter()
+            .find(|a| a.download_id == "nemochonk-gsq-vision")
+            .expect("nemochonk-gsq-vision missing from Extras");
+        let mtp = extras
+            .iter()
+            .find(|a| a.download_id == "nemochonk-gsq-mtp")
+            .expect("nemochonk-gsq-mtp missing from Extras");
+        assert!(is_extra_ticked(&state.editor_config, vision));
+        assert!(is_extra_ticked(&state.editor_config, mtp));
+        let backend = TestBackend::new(120, 38);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| render_app_frame(f, &state)).unwrap();
+        let extras_frame = buffer_text(&terminal);
+        assert!(extras_frame.contains("[✓]"));
+        assert!(extras_frame.contains("nemochonk-gsq-vision"));
+        assert!(extras_frame.contains("nemochonk-gsq-mtp"));
+
+        // 4. Verify `prepare_launch_assets` cleanly queues model + ticked default add-ons for launch.
+        let mut launch_cfg = state.editor_config.clone();
+        let (_changed, missing) = prepare_launch_assets(&mut launch_cfg, &state.local);
+        let missing_ids: BTreeSet<&str> = missing.iter().map(|m| m.download_id.as_str()).collect();
+        assert!(missing_ids.contains("nemochonk-gsq-iq3-xxs"));
+        assert!(missing_ids.contains("nemochonk-gsq-vision"));
+        assert!(missing_ids.contains("nemochonk-gsq-mtp"));
+
+        // 5. Switch back to Menu 1 -> move to `Model file / folder` -> press Enter ->
+        // verify File Manager modal opens (NOT Model Tree Picker!), navigate into `custom/`,
+        // select `NemoChonk-Local-Test.gguf`, and verify `model_path` updates.
+        handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
+        let model_path_idx = state
+            .active_section()
+            .fields
+            .iter()
+            .position(|f| f.id == "model_path")
+            .expect("model_path field missing");
+        state.editor_field_idx = model_path_idx;
+        handle_key_event(&mut state, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(
+            matches!(state.modal, AppModal::FileBrowser(_)),
+            "Enter on model_path must open File Manager, not Model Tree Picker"
+        );
+        terminal.draw(|f| render_app_frame(f, &state)).unwrap();
+        assert!(buffer_text(&terminal).contains("File Manager"));
+        if let AppModal::FileBrowser(ref mut fb) = state.modal {
+            fb.enter_dir(temp_root.clone());
+            let dir_idx = fb
+                .entries
+                .iter()
+                .position(|e| e.is_dir && e.name == "custom")
+                .expect("custom subdir missing");
+            fb.selected = dir_idx;
+        }
+        handle_key_event(&mut state, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        if let AppModal::FileBrowser(ref mut fb) = state.modal {
+            assert_eq!(fb.current_dir, sub_dir);
+            let file_idx = fb
+                .entries
+                .iter()
+                .position(|e| !e.is_dir && e.name == "NemoChonk-Local-Test.gguf")
+                .expect("temp gguf missing");
+            fb.selected = file_idx;
+        }
+        handle_key_event(&mut state, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(state.modal, AppModal::None));
+        assert_eq!(
+            state.editor_config.model_path.as_deref(),
+            Some(temp_model.to_string_lossy().as_ref())
+        );
+
+        // 6. Test Model Deletion in Model Tree Picker (`x` -> confirm `y`).
+        state.editor_field_idx = 0; // model
+        handle_key_event(&mut state, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(state.modal, AppModal::ModelPicker { .. }));
+        let rows_del = build_model_picker_rows(&state.catalog, &state.local, &BTreeSet::new());
+        let local_idx = rows_del
+            .iter()
+            .position(|r| !r.is_group && r.local_path.as_deref() == Some(temp_model.to_string_lossy().as_ref()))
+            .expect("temp local model must appear as installed in Model Tree Picker");
+        if let AppModal::ModelPicker { selected, .. } = &mut state.modal {
+            *selected = local_idx;
+        }
+        terminal.draw(|f| render_app_frame(f, &state)).unwrap();
+        assert!(buffer_text(&terminal).contains("x Delete"));
+
+        handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        assert!(matches!(state.modal, AppModal::ConfirmDeleteModel { .. }));
+        terminal.draw(|f| render_app_frame(f, &state)).unwrap();
+        let confirm_text = buffer_text(&terminal);
+        assert!(confirm_text.contains("Delete 'NemoChonk-Local-Test.gguf'"));
+        assert!(confirm_text.contains("[y/N]"));
+
+        handle_key_event(&mut state, KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert!(!temp_model.exists(), "deleted model file must be removed from disk");
+        assert!(
+            state.editor_config.model_path.is_none(),
+            "model_path pointing to deleted file must be cleared"
+        );
+        assert!(
+            !state
+                .local
+                .models
+                .iter()
+                .any(|m| m.path == temp_model),
+            "inventory must refresh and drop deleted model"
+        );
+
+        let _ = fs::remove_dir_all(&temp_root);
     }
 
     #[test]

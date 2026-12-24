@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use std::env;
 use std::ffi::OsString;
 use std::fs;
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -2279,6 +2280,13 @@ pub fn run(args: &[OsString]) -> Option<ExitCode> {
                 ExitCode::from(2)
             }
         }),
+        "remove" | "rm" | "delete" => Some(match run_remove(rest) {
+            Ok(code) => code,
+            Err(msg) => {
+                eprintln!("strata downloads: {msg}");
+                ExitCode::from(2)
+            }
+        }),
         // Keep Python's background download queue subcommands working via fallback.
         "add" | "pause" | "resume" | "cancel" | "clear" | "worker" => None,
         other => {
@@ -2312,12 +2320,382 @@ fn get_help() -> String {
         .to_string()
 }
 
+fn remove_help() -> String {
+    "strata downloads remove <id-or-path> [--yes|-y] [--dry-run] [--json]\n\
+     aliases: rm, delete\n\
+     \n\
+     Removes an installed curated catalog asset or local model file/folder.\n\
+     For sharded GGUF files (e.g. *-00001-of-00005.gguf), all matching shards in the same\n\
+     directory are removed together."
+        .to_string()
+}
+
+fn format_bytes_human(bytes: u64) -> String {
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const KIB: f64 = 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Split a sharded filename like `model-00001-of-00005.gguf` into `(prefix, total_digits, ext)`.
+fn parse_shard_pattern(file_name: &str) -> Option<(String, String, String)> {
+    let dot = file_name.rfind('.')?;
+    let stem = &file_name[..dot];
+    let ext = &file_name[dot + 1..];
+    if ext.is_empty() {
+        return None;
+    }
+    let of_pos = stem.rfind("-of-")?;
+    let total = &stem[of_pos + 4..];
+    if total.is_empty() || !total.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let before_of = &stem[..of_pos];
+    let dash = before_of.rfind('-')?;
+    let shard = &before_of[dash + 1..];
+    if shard.is_empty() || !shard.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let prefix = &before_of[..dash];
+    if prefix.is_empty() {
+        return None;
+    }
+    Some((
+        prefix.to_ascii_lowercase(),
+        total.to_string(),
+        ext.to_ascii_lowercase(),
+    ))
+}
+
+/// Given a file path, returns all matching shard siblings if it follows `*-NNNNN-of-NNNNN.<ext>`.
+/// Otherwise returns `vec![path.to_path_buf()]` when the path exists.
+pub fn find_matching_shards(path: &Path) -> Vec<PathBuf> {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return if path.exists() {
+            vec![path.to_path_buf()]
+        } else {
+            Vec::new()
+        };
+    };
+    let Some((prefix, total, ext)) = parse_shard_pattern(name) else {
+        return if path.exists() {
+            vec![path.to_path_buf()]
+        } else {
+            Vec::new()
+        };
+    };
+    let Some(parent) = path.parent() else {
+        return if path.exists() {
+            vec![path.to_path_buf()]
+        } else {
+            Vec::new()
+        };
+    };
+    let Ok(rd) = fs::read_dir(parent) else {
+        return if path.exists() {
+            vec![path.to_path_buf()]
+        } else {
+            Vec::new()
+        };
+    };
+    let mut matches = Vec::new();
+    for entry in rd.flatten() {
+        let ep = entry.path();
+        if !ep.is_file() {
+            continue;
+        }
+        let Some(en) = ep.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if let Some((p, t, e)) = parse_shard_pattern(en) {
+            if p == prefix && t == total && e == ext {
+                matches.push(ep);
+            }
+        }
+    }
+    matches.sort();
+    if matches.is_empty() && path.exists() {
+        matches.push(path.to_path_buf());
+    }
+    matches
+}
+
+fn dir_size_bytes(path: &Path) -> u64 {
+    let mut total = 0u64;
+    let Ok(rd) = fs::read_dir(path) else {
+        return 0;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if let Ok(meta) = fs::symlink_metadata(&p) {
+            if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            } else if meta.is_dir() {
+                total = total.saturating_add(dir_size_bytes(&p));
+            }
+        }
+    }
+    total
+}
+
+/// Resolve a single file or directory path into the list of files/dirs to delete and total bytes.
+pub fn remove_targets_for_path(path: &Path) -> (Vec<PathBuf>, u64) {
+    if !path.exists() {
+        return (Vec::new(), 0);
+    }
+    if path.is_dir() {
+        let bytes = dir_size_bytes(path);
+        return (vec![path.to_path_buf()], bytes);
+    }
+    let shards = find_matching_shards(path);
+    let bytes = shards
+        .iter()
+        .filter_map(|p| fs::metadata(p).ok().map(|m| m.len()))
+        .sum();
+    (shards, bytes)
+}
+
+/// Safely delete a local model file (including matching GGUF shards) or directory.
+/// Returns `(deleted_paths, freed_bytes)`.
+pub fn delete_local_model_path(path: &Path) -> Result<(Vec<PathBuf>, u64), String> {
+    let (targets, bytes) = remove_targets_for_path(path);
+    if targets.is_empty() {
+        return Err(format!("path not found: {}", path.display()));
+    }
+    let mut deleted = Vec::new();
+    for target in &targets {
+        let res = if target.is_dir() {
+            fs::remove_dir_all(target)
+        } else {
+            fs::remove_file(target)
+        };
+        if let Err(e) = res {
+            return Err(format!("failed to delete '{}': {e}", target.display()));
+        }
+        deleted.push(target.clone());
+    }
+    Ok((deleted, bytes))
+}
+
+/// Resolve a catalog ID or local path into concrete deletion targets and total byte size.
+pub fn resolve_remove_targets(id_or_path: &str, roots: &[PathBuf]) -> Result<(Vec<PathBuf>, u64), String> {
+    let trimmed = id_or_path.trim();
+    if trimmed.is_empty() {
+        return Err("missing <id-or-path>".to_string());
+    }
+
+    let direct = Path::new(trimmed);
+    if direct.exists() {
+        let (targets, bytes) = remove_targets_for_path(direct);
+        if targets.is_empty() {
+            return Err(format!("nothing found to remove at '{trimmed}'"));
+        }
+        return Ok((targets, bytes));
+    }
+
+    let mut seen = HashSet::new();
+    let mut targets = Vec::new();
+    let push_path = |p: &Path, seen: &mut HashSet<PathBuf>, targets: &mut Vec<PathBuf>| {
+        let (expanded, _) = remove_targets_for_path(p);
+        for t in expanded {
+            if seen.insert(t.clone()) {
+                targets.push(t);
+            }
+        }
+    };
+
+    if let Some(entry) = find_catalog_entry(trimmed) {
+        let id_low = entry.id.to_ascii_lowercase();
+        let exact_df = entry
+            .default_file
+            .filter(|f| !f.contains('*') && !f.contains('?') && !f.contains('/'))
+            .map(|f| f.to_ascii_lowercase());
+
+        for root in roots {
+            let direct_dir = match entry.category {
+                Category::Loras => root.join("loras").join(entry.id),
+                Category::Models | Category::Drafters => root.join(entry.id),
+            };
+            if direct_dir.exists() {
+                push_path(&direct_dir, &mut seen, &mut targets);
+            }
+        }
+
+        let items = scan_local_roots(roots);
+        for item in items {
+            let p = PathBuf::from(&item.path);
+            let p_low = item.path.to_ascii_lowercase();
+            let n_low = item.name.to_ascii_lowercase();
+            let matches_id = p_low.contains(&id_low) || n_low.contains(&id_low);
+            let matches_df = exact_df
+                .as_deref()
+                .is_some_and(|df| n_low == df || p_low.ends_with(df));
+            if matches_id || matches_df {
+                push_path(&p, &mut seen, &mut targets);
+            }
+        }
+
+        if targets.is_empty() {
+            return Err(format!("catalog entry '{}' is not installed locally", entry.id));
+        }
+        targets.sort();
+        let bytes = targets
+            .iter()
+            .map(|p| {
+                if p.is_dir() {
+                    dir_size_bytes(p)
+                } else {
+                    fs::metadata(p).map(|m| m.len()).unwrap_or(0)
+                }
+            })
+            .sum();
+        return Ok((targets, bytes));
+    }
+
+    Err(format!("no installed catalog entry or local file found for '{trimmed}'"))
+}
+
+fn run_remove(args: &[OsString]) -> Result<ExitCode, String> {
+    let mut yes = false;
+    let mut dry_run = false;
+    let mut as_json = false;
+    let mut target: Option<String> = None;
+
+    for arg in args {
+        let s = arg.to_string_lossy();
+        match s.as_ref() {
+            "-h" | "--help" => {
+                println!("{}", remove_help());
+                return Ok(ExitCode::SUCCESS);
+            }
+            "-y" | "--yes" => yes = true,
+            "--dry-run" => dry_run = true,
+            "--json" => as_json = true,
+            other if other.starts_with('-') => {
+                return Err(format!("unknown option '{other}'; try `strata downloads remove --help`"));
+            }
+            other => {
+                if target.is_some() {
+                    return Err(format!("unexpected extra argument '{other}'"));
+                }
+                target = Some(other.to_string());
+            }
+        }
+    }
+
+    let id_or_path = target.ok_or_else(|| {
+        "missing <id-or-path>; try `strata downloads remove --help`".to_string()
+    })?;
+    let roots = default_local_roots();
+    let (targets, total_bytes) = resolve_remove_targets(&id_or_path, &roots)?;
+
+    if dry_run {
+        if as_json {
+            let paths: Vec<String> = targets.iter().map(|p| p.display().to_string()).collect();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "dry_run": true,
+                    "target": id_or_path,
+                    "paths": paths,
+                    "bytes": total_bytes,
+                }))
+                .unwrap_or_else(|_| "{}".to_string())
+            );
+        } else {
+            println!(
+                "Would remove {} item(s) ({}):",
+                targets.len(),
+                format_bytes_human(total_bytes)
+            );
+            for p in &targets {
+                println!("  {}", p.display());
+            }
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    if !yes {
+        if !io::stdin().is_terminal() {
+            return Err(format!(
+                "refusing to delete {} item(s) ({}) without confirmation; pass --yes",
+                targets.len(),
+                format_bytes_human(total_bytes)
+            ));
+        }
+        let display = if targets.len() == 1 {
+            targets[0]
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&id_or_path)
+                .to_string()
+        } else {
+            format!("{} files for '{id_or_path}'", targets.len())
+        };
+        print!("Delete '{display}' ({})? [y/N] ", format_bytes_human(total_bytes));
+        let _ = io::stdout().flush();
+        let mut answer = String::new();
+        io::stdin()
+            .read_line(&mut answer)
+            .map_err(|e| format!("failed to read confirmation: {e}"))?;
+        let trimmed = answer.trim().to_ascii_lowercase();
+        if trimmed != "y" && trimmed != "yes" {
+            println!("Cancelled.");
+            return Ok(ExitCode::SUCCESS);
+        }
+    }
+
+    let mut deleted = Vec::new();
+    for p in &targets {
+        let res = if p.is_dir() {
+            fs::remove_dir_all(p)
+        } else {
+            fs::remove_file(p)
+        };
+        if let Err(e) = res {
+            return Err(format!("failed to delete '{}': {e}", p.display()));
+        }
+        deleted.push(p.display().to_string());
+    }
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "removed": deleted,
+                "bytes_freed": total_bytes,
+            }))
+            .unwrap_or_else(|_| "{}".to_string())
+        );
+    } else {
+        println!(
+            "Removed {} item(s) ({}).",
+            deleted.len(),
+            format_bytes_human(total_bytes)
+        );
+        for d in &deleted {
+            println!("  {d}");
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn downloads_help() -> String {
     "strata downloads - curated catalog and local inventory of models, drafters, and harness LoRA adapters\n\
      \n\
      usage:\n\
        strata downloads [list] [--category models|drafters|loras|all] [--family NAME] [--local] [--json]\n\
        strata downloads get <id-or-repo> [--file GLOB]... [--dest DIR] [--merged] [--dry-run] [--json]\n\
+       strata downloads remove <id-or-path> [--yes|-y] [--dry-run] [--json]   (aliases: rm, delete)\n\
        strata downloads loras [--family NAME] [--local] [--json]\n\
      \n\
      examples:\n\
@@ -2325,6 +2703,7 @@ fn downloads_help() -> String {
        strata downloads list --category drafters\n\
        strata downloads loras --family qwen4\n\
        strata downloads get minicpm5-dspark --dry-run\n\
+       strata downloads remove minicpm5-dspark --dry-run\n\
        strata downloads get qwen4-pi-lora --dry-run"
         .to_string()
 }
@@ -2688,5 +3067,49 @@ mod tests {
         );
         assert_eq!(run(&os(&["unknown-sub"])), Some(ExitCode::from(2)));
         assert_eq!(run(&os(&["add"])), None);
+    }
+
+    #[test]
+    fn remove_command_handles_single_files_and_sharded_ggufs() {
+        let dir = temp_dir("remove_shards");
+        let s1 = dir.join("Demo-IQ3_XXS-00001-of-00003.gguf");
+        let s2 = dir.join("Demo-IQ3_XXS-00002-of-00003.gguf");
+        let s3 = dir.join("Demo-IQ3_XXS-00003-of-00003.gguf");
+        let unrelated = dir.join("Other-00001-of-00003.gguf");
+        fs::write(&s1, vec![1u8; 100]).unwrap();
+        fs::write(&s2, vec![2u8; 200]).unwrap();
+        fs::write(&s3, vec![3u8; 300]).unwrap();
+        fs::write(&unrelated, vec![4u8; 50]).unwrap();
+
+        let shards = find_matching_shards(&s1);
+        assert_eq!(shards, vec![s1.clone(), s2.clone(), s3.clone()]);
+
+        let os = |s: &[&str]| s.iter().map(OsString::from).collect::<Vec<_>>();
+        let s1_str = s1.to_string_lossy().to_string();
+
+        // Dry-run must leave all shards intact.
+        assert_eq!(
+            run(&os(&["remove", &s1_str, "--dry-run", "--json"])),
+            Some(ExitCode::SUCCESS)
+        );
+        assert!(s1.exists() && s2.exists() && s3.exists());
+
+        // Alias `rm --yes` removes all matching shards and spares unrelated files.
+        assert_eq!(
+            run(&os(&["rm", &s1_str, "--yes"])),
+            Some(ExitCode::SUCCESS)
+        );
+        assert!(!s1.exists() && !s2.exists() && !s3.exists());
+        assert!(unrelated.exists());
+
+        // Alias `delete --yes` removes remaining single file.
+        let unrel_str = unrelated.to_string_lossy().to_string();
+        assert_eq!(
+            run(&os(&["delete", &unrel_str, "--yes"])),
+            Some(ExitCode::SUCCESS)
+        );
+        assert!(!unrelated.exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
