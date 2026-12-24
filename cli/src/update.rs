@@ -1333,7 +1333,26 @@ pub fn run(args: &[OsString]) -> Option<ExitCode> {
     };
 
     match result {
-        Ok(payload) => {
+        Ok(mut payload) => {
+            let prune_res = crate::extra_cmds::prune_component_backups(
+                &crate::extra_cmds::default_components_dir(),
+                3,
+                false,
+            );
+            if let Ok(ref rep) = prune_res {
+                if rep.pruned_count > 0 {
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.insert(
+                            "pruned_backups".to_string(),
+                            json!({
+                                "count": rep.pruned_count,
+                                "bytes_freed": rep.total_bytes_freed,
+                            }),
+                        );
+                    }
+                }
+            }
+
             if machine {
                 println!("{payload}");
             } else if !opts.quiet {
@@ -1357,6 +1376,19 @@ pub fn run(args: &[OsString]) -> Option<ExitCode> {
                             );
                         }
                     }
+                }
+                match prune_res {
+                    Ok(rep) if rep.pruned_count > 0 => {
+                        println!(
+                            "Pruned {} old component backup(s), freed {}.",
+                            rep.pruned_count,
+                            crate::tui_catalog::format_size(rep.total_bytes_freed)
+                        );
+                    }
+                    Err(err) => {
+                        eprintln!("strust update: warning: failed to prune old component backups: {err}");
+                    }
+                    _ => {}
                 }
             }
             Some(ExitCode::SUCCESS)

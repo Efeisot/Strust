@@ -1426,6 +1426,85 @@ pub fn run_bench(args: &[OsString]) -> Option<ExitCode> {
     }
 }
 
+pub(crate) fn should_delegate_to_strata(model: &Path, explicit_engine: Option<&Path>) -> bool {
+    if explicit_engine.is_some_and(serve::is_minicpm5_engine_path) {
+        return false;
+    }
+    !serve::is_minicpm5_model(model)
+}
+
+pub(crate) fn build_strata_bench_args(cfg: &BenchConfig, model: &Path) -> Vec<OsString> {
+    let mut out = vec![
+        OsString::from("bench"),
+        OsString::from("run"),
+        OsString::from("--profile"),
+        model.as_os_str().to_os_string(),
+    ];
+    if cfg.json {
+        out.push(OsString::from("--output"));
+        out.push(OsString::from("json"));
+    }
+    out
+}
+
+fn delegate_bench_to_strata(cfg: &BenchConfig, model: &Path) -> ExitCode {
+    let strata_args = build_strata_bench_args(cfg, model);
+    let strata_path = serve::resolve_strata_runtime(cfg.engine.as_deref());
+    let exe_str = strata_path
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "strata".to_string());
+    let cmd_line = format_cmd_line(&exe_str, &strata_args);
+
+    if cfg.dry_run {
+        if cfg.json {
+            let payload = json!({
+                "schema_version": 1,
+                "ok": true,
+                "dry_run": true,
+                "backend": "strata",
+                "command": cmd_line,
+                "model": model.display().to_string(),
+            });
+            println!("{}", serde_json::to_string_pretty(&payload).unwrap_or_default());
+        } else {
+            println!("{cmd_line}");
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    let Some(exe) = strata_path else {
+        let msg = format!(
+            "`strata-minicpm5` only benchmarks MiniCPM5 models, and no Strata runtime binary was found for '{}'. \
+             Install the Strata runtime (`~/.local/bin/strata` or `~/.local/share/strata/terminal/current/bin/strata`) \
+             or set $STRATA_RUNTIME_BIN.",
+            model.display()
+        );
+        if cfg.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "schema_version": 1,
+                    "ok": false,
+                    "error": { "code": "strata_runtime_not_found", "message": msg }
+                }))
+                .unwrap_or_default()
+            );
+        } else {
+            eprintln!("strust bench: {msg}");
+        }
+        return ExitCode::from(5);
+    };
+
+    match Command::new(&exe).args(&strata_args).status() {
+        Ok(st) => ExitCode::from(st.code().unwrap_or(1) as u8),
+        Err(err) => {
+            eprintln!("strust bench: failed to launch '{}': {err}", exe.display());
+            ExitCode::from(5)
+        }
+    }
+}
+
 fn run_bench_exec(cfg: &BenchConfig) -> Option<ExitCode> {
     let local_models: Vec<PathBuf> = if cfg.model.is_none() {
         tui_catalog::scan_local_assets()
@@ -1436,6 +1515,30 @@ fn run_bench_exec(cfg: &BenchConfig) -> Option<ExitCode> {
     } else {
         Vec::new()
     };
+
+    let model = match resolve_bench_model(cfg, &local_models) {
+        Ok(m) => m,
+        Err(msg) => {
+            if cfg.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "schema_version": 1,
+                        "ok": false,
+                        "error": { "code": "bench_setup_failed", "message": msg }
+                    }))
+                    .unwrap_or_default()
+                );
+            } else {
+                eprintln!("strust bench: {msg}");
+            }
+            return Some(ExitCode::from(5));
+        }
+    };
+
+    if should_delegate_to_strata(&model, cfg.engine.as_deref()) {
+        return Some(delegate_bench_to_strata(cfg, &model));
+    }
 
     let engine_path = serve::resolve_engine(cfg.engine.as_deref());
     let (model, engine_args, cmd_line) =
@@ -2604,8 +2707,11 @@ fn print_doctor_help() {
         "strust doctor / components — inspect engine binaries, GPU/RAM, models, and CLI shims\n\n\
          USAGE:\n\
            strust doctor [--json] [--output human|json] [--help]\n\
-           strust components [--json] [--output human|json] [--help]\n\n\
+           strust components [--json] [--output human|json] [--help]\n\
+           strust components prune [--keep N] [--dry-run] [--json] [--output human|json]\n\n\
          OPTIONS:\n\
+           --keep N              Max versions to retain per component category (default: 3)\n\
+           --dry-run             Show which old backups would be removed without deleting them\n\
            --json                Emit machine-readable JSON output\n\
            --output human|json   Output format (default: human)\n\
            -h, --help            Show this help"
@@ -2726,7 +2832,424 @@ pub fn run_doctor(args: &[OsString]) -> Option<ExitCode> {
     Some(ExitCode::SUCCESS)
 }
 
+/// Default Strata components directory (`$STRATA_COMPONENTS_DIR`, or `~/.local/share/strata/components` on Unix).
+pub fn default_components_dir() -> PathBuf {
+    if let Some(explicit) = env::var_os("STRATA_COMPONENTS_DIR") {
+        let p = PathBuf::from(explicit);
+        if !p.as_os_str().is_empty() {
+            return p;
+        }
+    }
+    if cfg!(windows) {
+        let base = env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .or_else(|| home_dir().map(|h| h.join("AppData").join("Local")))
+            .unwrap_or_default();
+        base.join("Strata").join("components")
+    } else {
+        let base = env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| home_dir().map(|h| h.join(".local").join("share")))
+            .unwrap_or_default();
+        base.join("strata").join("components")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PrunedComponent {
+    pub category: String,
+    pub name: String,
+    pub path: String,
+    pub bytes: u64,
+    pub removed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PruneCategoryReport {
+    pub category: String,
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active: Option<String>,
+    pub kept: Vec<String>,
+    pub pruned: Vec<PrunedComponent>,
+    pub bytes_freed: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PruneReport {
+    pub components_dir: String,
+    pub max_keep: usize,
+    pub dry_run: bool,
+    pub categories: Vec<PruneCategoryReport>,
+    pub pruned_count: usize,
+    pub total_bytes_freed: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PruneOptions {
+    keep: usize,
+    dry_run: bool,
+    json: bool,
+}
+
+impl Default for PruneOptions {
+    fn default() -> Self {
+        Self {
+            keep: 3,
+            dry_run: false,
+            json: false,
+        }
+    }
+}
+
+fn dir_size_bytes(path: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(path) else {
+        return 0;
+    };
+    let mut sum = 0u64;
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_file() {
+            sum += entry.metadata().map(|m| m.len()).unwrap_or(0);
+        } else if ft.is_dir() {
+            sum += dir_size_bytes(&entry.path());
+        }
+    }
+    sum
+}
+
+fn detect_active_component(cat_dir: &Path) -> Option<String> {
+    let active_json = cat_dir.join("active.json");
+    if active_json.is_file() {
+        if let Ok(raw) = fs::read_to_string(&active_json) {
+            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                for key in ["folder", "version"] {
+                    if let Some(s) = val.get(key).and_then(Value::as_str).map(str::trim) {
+                        if !s.is_empty() {
+                            return Some(s.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let current = cat_dir.join("current");
+    if let Ok(meta) = fs::symlink_metadata(&current) {
+        if meta.file_type().is_symlink() {
+            if let Ok(target) = fs::read_link(&current) {
+                let resolved = if target.is_absolute() {
+                    target
+                } else {
+                    cat_dir.join(target)
+                };
+                if let Some(name) = resolved.file_name().and_then(|n| n.to_str()) {
+                    if !name.is_empty() {
+                        return Some(name.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+struct ComponentDirEntry {
+    name: String,
+    path: PathBuf,
+    version: Option<Vec<u64>>,
+    mtime: SystemTime,
+}
+
+/// Prune old versioned component backups under `components_dir/{engine,control,terminal}`.
+///
+/// Always preserves the active version (from `active.json` or `current` symlink) and retains
+/// at least the `max_keep` newest versions per category.
+pub fn prune_component_backups(
+    components_dir: &Path,
+    max_keep: usize,
+    dry_run: bool,
+) -> Result<PruneReport, String> {
+    let mut categories = Vec::new();
+    let mut pruned_count = 0usize;
+    let mut total_bytes_freed = 0u64;
+
+    for category in ["engine", "control", "terminal"] {
+        let cat_dir = components_dir.join(category);
+        if !cat_dir.is_dir() {
+            continue;
+        }
+        let active_hint = detect_active_component(&cat_dir);
+
+        let Ok(read_dir) = fs::read_dir(&cat_dir) else {
+            continue;
+        };
+        let mut entries: Vec<ComponentDirEntry> = Vec::new();
+        for entry in read_dir.flatten() {
+            let name_os = entry.file_name();
+            let name = name_os.to_string_lossy().into_owned();
+            if name.starts_with('.') || name == "current" {
+                continue;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() || !ft.is_dir() {
+                continue;
+            }
+            let path = entry.path();
+            let version = crate::update::parse_version_tuple(&name);
+            let mtime = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(UNIX_EPOCH);
+            entries.push(ComponentDirEntry {
+                name,
+                path,
+                version,
+                mtime,
+            });
+        }
+
+        let active_name = active_hint.and_then(|hint| {
+            if let Some(exact) = entries.iter().find(|e| e.name == hint) {
+                Some(exact.name.clone())
+            } else {
+                let prefix = format!("{hint}-");
+                entries
+                    .iter()
+                    .find(|e| e.name.starts_with(&prefix))
+                    .map(|e| e.name.clone())
+            }
+        });
+
+        entries.sort_by(|a, b| {
+            match (&a.version, &b.version) {
+                (Some(va), Some(vb)) => vb.cmp(va),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            }
+            .then_with(|| b.mtime.cmp(&a.mtime))
+            .then_with(|| b.name.cmp(&a.name))
+        });
+
+        let mut kept = Vec::new();
+        let mut pruned = Vec::new();
+        let mut bytes_freed = 0u64;
+
+        for (idx, entry) in entries.into_iter().enumerate() {
+            let is_active = active_name.as_deref() == Some(entry.name.as_str());
+            if is_active || idx < max_keep {
+                kept.push(entry.name);
+                continue;
+            }
+            let bytes = dir_size_bytes(&entry.path);
+            let removed = if dry_run {
+                false
+            } else {
+                fs::remove_dir_all(&entry.path).map_err(|e| {
+                    format!(
+                        "failed to remove old component backup '{}': {e}",
+                        entry.path.display()
+                    )
+                })?;
+                true
+            };
+            bytes_freed += bytes;
+            pruned.push(PrunedComponent {
+                category: category.to_string(),
+                name: entry.name,
+                path: entry.path.display().to_string(),
+                bytes,
+                removed,
+            });
+        }
+
+        pruned_count += pruned.len();
+        total_bytes_freed += bytes_freed;
+        categories.push(PruneCategoryReport {
+            category: category.to_string(),
+            path: cat_dir.display().to_string(),
+            active: active_name,
+            kept,
+            pruned,
+            bytes_freed,
+        });
+    }
+
+    Ok(PruneReport {
+        components_dir: components_dir.display().to_string(),
+        max_keep,
+        dry_run,
+        categories,
+        pruned_count,
+        total_bytes_freed,
+    })
+}
+
+fn parse_components_prune_args(args: &[OsString]) -> Result<Option<PruneOptions>, String> {
+    let words = to_utf8_words(args)?;
+    let mut opts = PruneOptions::default();
+    let mut i = 0;
+    while i < words.len() {
+        match words[i] {
+            "-h" | "--help" | "help" => {
+                println!(
+                    "strust components prune — remove old engine/control/terminal backups while keeping active + newest N\n\n\
+                     USAGE:\n\
+                       strust components prune [--keep N] [--dry-run] [--json] [--output human|json]\n\n\
+                     OPTIONS:\n\
+                       --keep N              Maximum versions to retain per category (default: 3)\n\
+                       --dry-run             List old backups that would be deleted without modifying disk\n\
+                       --json                Emit machine-readable JSON output\n\
+                       --output human|json   Output format (default: human)\n\
+                       -h, --help            Show this help"
+                );
+                return Ok(None);
+            }
+            "--keep" => {
+                i += 1;
+                let raw = words
+                    .get(i)
+                    .copied()
+                    .ok_or("missing value for --keep")?;
+                let val: usize = raw
+                    .parse()
+                    .map_err(|_| format!("invalid --keep value '{raw}' (expected positive integer)"))?;
+                if val == 0 {
+                    return Err("--keep must be >= 1".to_string());
+                }
+                opts.keep = val;
+            }
+            "--dry-run" => opts.dry_run = true,
+            "--json" => opts.json = true,
+            "--output" => {
+                i += 1;
+                match words.get(i).copied() {
+                    Some("human") => opts.json = false,
+                    Some("json") => opts.json = true,
+                    Some(other) => {
+                        return Err(format!(
+                            "invalid --output '{other}' (expected human or json)"
+                        ))
+                    }
+                    None => return Err("missing value for --output".to_string()),
+                }
+            }
+            other => return Err(format!("unknown option '{other}'")),
+        }
+        i += 1;
+    }
+    Ok(Some(opts))
+}
+
+fn format_prune_human(report: &PruneReport) -> String {
+    let mut lines = Vec::new();
+    let mode_label = if report.dry_run { " (dry-run)" } else { "" };
+    lines.push(format!(
+        "Component backup retention{mode_label}: keep {} newest (+ active) in {}",
+        report.max_keep, report.components_dir
+    ));
+    if report.categories.is_empty() {
+        lines.push("  (no component directories found)".to_string());
+    } else {
+        for cat in &report.categories {
+            let active_s = cat.active.as_deref().unwrap_or("none detected");
+            lines.push(format!(
+                "  [{}] kept {} (active: {})",
+                cat.category,
+                cat.kept.len(),
+                active_s
+            ));
+            for p in &cat.pruned {
+                let verb = if report.dry_run { "would prune" } else { "pruned" };
+                lines.push(format!(
+                    "    - {verb} {} ({})",
+                    p.name,
+                    tui_catalog::format_size(p.bytes)
+                ));
+            }
+        }
+    }
+    if report.pruned_count == 0 {
+        lines.push(format!(
+            "Nothing to prune (all categories have <= {} version(s)).",
+            report.max_keep
+        ));
+    } else if report.dry_run {
+        lines.push(format!(
+            "Dry-run: would prune {} old backup(s), freeing {}.",
+            report.pruned_count,
+            tui_catalog::format_size(report.total_bytes_freed)
+        ));
+    } else {
+        lines.push(format!(
+            "Pruned {} old backup(s), freed {}.",
+            report.pruned_count,
+            tui_catalog::format_size(report.total_bytes_freed)
+        ));
+    }
+    lines.join("\n")
+}
+
+fn run_components_prune(args: &[OsString]) -> Option<ExitCode> {
+    let opts = match parse_components_prune_args(args) {
+        Ok(Some(o)) => o,
+        Ok(None) => return Some(ExitCode::SUCCESS),
+        Err(msg) => {
+            eprintln!("strust components prune: {msg}");
+            return Some(ExitCode::from(2));
+        }
+    };
+
+    let dir = default_components_dir();
+    match prune_component_backups(&dir, opts.keep, opts.dry_run) {
+        Ok(report) => {
+            if opts.json {
+                let payload = json!({
+                    "schema_version": 1,
+                    "ok": true,
+                    "components_dir": report.components_dir,
+                    "max_keep": report.max_keep,
+                    "dry_run": report.dry_run,
+                    "pruned_count": report.pruned_count,
+                    "total_bytes_freed": report.total_bytes_freed,
+                    "categories": report.categories,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload).unwrap_or_default());
+            } else {
+                println!("{}", format_prune_human(&report));
+            }
+            Some(ExitCode::SUCCESS)
+        }
+        Err(msg) => {
+            if opts.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "schema_version": 1,
+                        "ok": false,
+                        "error": { "code": "prune_failed", "message": msg }
+                    }))
+                    .unwrap_or_default()
+                );
+            } else {
+                eprintln!("strust components prune: {msg}");
+            }
+            Some(ExitCode::from(5))
+        }
+    }
+}
+
 pub fn run_components(args: &[OsString]) -> Option<ExitCode> {
+    if args.first().and_then(|a| a.to_str()) == Some("prune") {
+        return run_components_prune(&args[1..]);
+    }
     let mut forwarded = Vec::with_capacity(args.len() + 1);
     forwarded.push(OsString::from("--components"));
     forwarded.extend(args.iter().cloned());
@@ -3448,5 +3971,111 @@ mod tests {
         assert!(format_models_explain_human(&rep_miss).contains("Not found"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_component_backups_keeps_three_newest_and_active() {
+        let dir = temp_dir("prune_components");
+        let engine_dir = dir.join("engine");
+        fs::create_dir_all(&engine_dir).unwrap();
+
+        for ver in [
+            "0.1.89-linux-x86_64-hip-rx9070",
+            "0.1.90-linux-x86_64-hip-rx9070",
+            "0.1.91-linux-x86_64-hip-rx9070",
+            "0.1.92-linux-x86_64-hip-rx9070",
+            "0.1.93-linux-x86_64-hip-rx9070",
+        ] {
+            let vdir = engine_dir.join(ver);
+            fs::create_dir_all(&vdir).unwrap();
+            fs::write(vdir.join("lib.so"), vec![42u8; 1024]).unwrap();
+        }
+        // Hidden directory should be ignored.
+        fs::create_dir_all(dir.join(".updates")).unwrap();
+        // active.json pointing at newest version.
+        fs::write(
+            engine_dir.join("active.json"),
+            r#"{"version":"0.1.93","folder":"0.1.93-linux-x86_64-hip-rx9070"}"#,
+        )
+        .unwrap();
+
+        // Dry-run must not delete anything.
+        let dry = prune_component_backups(&dir, 3, true).unwrap();
+        assert!(dry.dry_run);
+        assert_eq!(dry.pruned_count, 2);
+        assert_eq!(dry.total_bytes_freed, 2048);
+        assert!(engine_dir.join("0.1.89-linux-x86_64-hip-rx9070").is_dir());
+        assert!(engine_dir.join("0.1.90-linux-x86_64-hip-rx9070").is_dir());
+        assert!(format_prune_human(&dry).contains("would prune"));
+
+        // Real prune keeps 3 newest + active and deletes the 2 oldest.
+        let real = prune_component_backups(&dir, 3, false).unwrap();
+        assert!(!real.dry_run);
+        assert_eq!(real.pruned_count, 2);
+        assert_eq!(real.total_bytes_freed, 2048);
+        assert!(!engine_dir.join("0.1.89-linux-x86_64-hip-rx9070").exists());
+        assert!(!engine_dir.join("0.1.90-linux-x86_64-hip-rx9070").exists());
+        assert!(engine_dir.join("0.1.91-linux-x86_64-hip-rx9070").is_dir());
+        assert!(engine_dir.join("0.1.92-linux-x86_64-hip-rx9070").is_dir());
+        assert!(engine_dir.join("0.1.93-linux-x86_64-hip-rx9070").is_dir());
+
+        // Active version older than top 3 must NEVER be deleted.
+        let old_dir = engine_dir.join("0.1.80-linux-x86_64-hip-rx9070");
+        fs::create_dir_all(&old_dir).unwrap();
+        fs::write(old_dir.join("lib.so"), vec![7u8; 512]).unwrap();
+        fs::write(
+            engine_dir.join("active.json"),
+            r#"{"version":"0.1.80"}"#,
+        )
+        .unwrap();
+        let kept_active = prune_component_backups(&dir, 2, false).unwrap();
+        assert!(old_dir.is_dir(), "pinned active version must never be deleted");
+        assert_eq!(kept_active.pruned_count, 1);
+        assert!(!engine_dir.join("0.1.91-linux-x86_64-hip-rx9070").exists());
+        assert!(engine_dir.join("0.1.92-linux-x86_64-hip-rx9070").is_dir());
+        assert!(engine_dir.join("0.1.93-linux-x86_64-hip-rx9070").is_dir());
+
+        // Parse CLI args for `components prune`.
+        let def_opts = parse_components_prune_args(&os(&[])).unwrap().unwrap();
+        assert_eq!(def_opts.keep, 3);
+        assert!(!def_opts.dry_run);
+        assert!(!def_opts.json);
+        let parsed = parse_components_prune_args(&os(&["--keep", "5", "--dry-run", "--json"]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(parsed.keep, 5);
+        assert!(parsed.dry_run);
+        assert!(parsed.json);
+        assert!(parse_components_prune_args(&os(&["--keep", "0"])).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bench_delegates_non_minicpm5_models_to_strata() {
+        assert!(should_delegate_to_strata(
+            Path::new("models/Qwen4-35B-A3B-IQ3_S.gguf"),
+            None
+        ));
+        assert!(should_delegate_to_strata(
+            Path::new("models/Nemochonk-40B-Q4_K_M.gguf"),
+            None
+        ));
+        assert!(!should_delegate_to_strata(
+            Path::new("models/MiniCPM5-15B-A2.5B-Q4_K_M.gguf"),
+            None
+        ));
+        assert!(!should_delegate_to_strata(
+            Path::new("models/custom-model.gguf"),
+            Some(Path::new("/bin/strata-minicpm5"))
+        ));
+
+        let mut cfg = BenchConfig::default();
+        cfg.json = true;
+        let args: Vec<String> = build_strata_bench_args(&cfg, Path::new("/m/Qwen4.gguf"))
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args, vec!["bench", "run", "--profile", "/m/Qwen4.gguf", "--output", "json"]);
     }
 }

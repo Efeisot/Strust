@@ -170,7 +170,7 @@ pub fn is_minicpm5_model(model: &Path) -> bool {
         .contains("minicpm5")
 }
 
-fn is_minicpm5_engine_path(path: &Path) -> bool {
+pub(crate) fn is_minicpm5_engine_path(path: &Path) -> bool {
     path.file_name()
         .and_then(|n| n.to_str())
         .map(|n| n.to_ascii_lowercase().contains("strata-minicpm5"))

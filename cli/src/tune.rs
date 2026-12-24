@@ -15,8 +15,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::extra_cmds::{
-    atomic_write_private, default_config_dir, parse_bench_output, parse_gpu_limit, timestamp_iso,
-    timestamp_slug, BenchMetrics,
+    atomic_write_private, default_config_dir, parse_bench_output, parse_gpu_limit,
+    should_delegate_to_strata, timestamp_iso, timestamp_slug, BenchMetrics,
 };
 use crate::serve;
 use crate::tui_catalog;
@@ -1163,6 +1163,9 @@ pub fn run(args: &[OsString]) -> Option<ExitCode> {
                     return Some(ExitCode::from(5));
                 }
             };
+            if should_delegate_to_strata(&model, opts.engine.as_deref()) {
+                return Some(delegate_tune_to_strata(&opts, &model, vram_reserve_mib, true));
+            }
             let plan = build_plan(&opts, &model, draft.as_deref(), vram_reserve_mib);
             if opts.json {
                 let payload = json!({
@@ -1354,6 +1357,99 @@ pub fn run(args: &[OsString]) -> Option<ExitCode> {
     }
 }
 
+fn build_strata_tune_args(
+    opts: &TuneCommonOpts,
+    model: &Path,
+    vram_reserve_mib: Option<u32>,
+    is_plan: bool,
+) -> Vec<OsString> {
+    let mut out = vec![OsString::from("tune"), OsString::from("auto")];
+    if is_plan {
+        out.push(OsString::from("--plan"));
+    }
+    out.push(OsString::from("--mode"));
+    out.push(OsString::from(opts.mode.as_str()));
+    if let Some(reserve) = vram_reserve_mib {
+        out.push(OsString::from("--goal"));
+        out.push(OsString::from(format!("room:{reserve}")));
+    }
+    if let Some(ref preset) = opts.preset {
+        out.push(OsString::from("--name"));
+        out.push(OsString::from(preset));
+    }
+    if opts.json {
+        out.push(OsString::from("--output"));
+        out.push(OsString::from("json"));
+    }
+    out.push(model.as_os_str().to_os_string());
+    out
+}
+
+fn delegate_tune_to_strata(
+    opts: &TuneCommonOpts,
+    model: &Path,
+    vram_reserve_mib: Option<u32>,
+    is_plan: bool,
+) -> ExitCode {
+    let strata_args = build_strata_tune_args(opts, model, vram_reserve_mib, is_plan);
+    let strata_path = serve::resolve_strata_runtime(opts.engine.as_deref());
+    let exe_str = strata_path
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "strata".to_string());
+    let cmd_line = format_cmd_line(&exe_str, &strata_args);
+
+    if opts.dry_run {
+        if opts.json {
+            let payload = json!({
+                "schema_version": 1,
+                "ok": true,
+                "dry_run": true,
+                "backend": "strata",
+                "command": cmd_line,
+                "model": model.display().to_string(),
+            });
+            println!("{}", serde_json::to_string_pretty(&payload).unwrap_or_default());
+        } else {
+            println!("{cmd_line}");
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    let Some(exe) = strata_path else {
+        let msg = format!(
+            "`strata-minicpm5` only tunes MiniCPM5 models, and no Strata runtime binary was found for '{}'. \
+             Install the Strata runtime (`~/.local/bin/strata` or `~/.local/share/strata/terminal/current/bin/strata`) \
+             or set $STRATA_RUNTIME_BIN.",
+            model.display()
+        );
+        let sub = if is_plan { "plan" } else { "run" };
+        if opts.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "schema_version": 1,
+                    "ok": false,
+                    "error": { "code": "strata_runtime_not_found", "message": msg }
+                }))
+                .unwrap_or_default()
+            );
+        } else {
+            eprintln!("strust tune {sub}: {msg}");
+        }
+        return ExitCode::from(5);
+    };
+
+    let sub = if is_plan { "plan" } else { "run" };
+    match Command::new(&exe).args(&strata_args).status() {
+        Ok(st) => ExitCode::from(st.code().unwrap_or(1) as u8),
+        Err(err) => {
+            eprintln!("strust tune {sub}: failed to launch '{}': {err}", exe.display());
+            ExitCode::from(5)
+        }
+    }
+}
+
 fn run_sweep(opts: &TuneCommonOpts, jobs_dir: &Path) -> Option<ExitCode> {
     let (model, draft, vram_reserve_mib) = match resolve_target_paths(opts) {
         Ok(triple) => triple,
@@ -1362,6 +1458,9 @@ fn run_sweep(opts: &TuneCommonOpts, jobs_dir: &Path) -> Option<ExitCode> {
             return Some(ExitCode::from(5));
         }
     };
+    if should_delegate_to_strata(&model, opts.engine.as_deref()) {
+        return Some(delegate_tune_to_strata(opts, &model, vram_reserve_mib, false));
+    }
     let engine_path = serve::resolve_engine(opts.engine.as_deref());
     let plan = build_plan(opts, &model, draft.as_deref(), vram_reserve_mib);
     let prompt_tokens = opts.effective_prompt_tokens();
@@ -2001,5 +2100,59 @@ mod tests {
         assert_eq!(TuneMode::Quick.default_gen(), 64);
         assert_eq!(TuneMode::Thorough.default_prompt_tokens(), 512);
         assert_eq!(TuneMode::Thorough.default_gen(), 128);
+    }
+
+    #[test]
+    fn tune_delegates_non_minicpm5_models_to_strata() {
+        assert!(should_delegate_to_strata(
+            Path::new("models/Qwen4-35B-A3B-Q4.gguf"),
+            None
+        ));
+        assert!(!should_delegate_to_strata(
+            Path::new("models/MiniCPM5-15B-A2.5B-Q4_K_M.gguf"),
+            None
+        ));
+        assert!(!should_delegate_to_strata(
+            Path::new("models/Qwen4-35B-A3B-Q4.gguf"),
+            Some(Path::new("/usr/bin/strata-minicpm5"))
+        ));
+
+        let mut opts = TuneCommonOpts::default();
+        opts.mode = TuneMode::Thorough;
+        opts.preset = Some("fast-qwen".to_string());
+        opts.json = true;
+
+        let plan_args: Vec<String> =
+            build_strata_tune_args(&opts, Path::new("/m/Qwen4.gguf"), Some(2048), true)
+                .into_iter()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect();
+        assert_eq!(
+            plan_args,
+            vec![
+                "tune",
+                "auto",
+                "--plan",
+                "--mode",
+                "thorough",
+                "--goal",
+                "room:2048",
+                "--name",
+                "fast-qwen",
+                "--output",
+                "json",
+                "/m/Qwen4.gguf",
+            ]
+        );
+
+        let run_args: Vec<String> =
+            build_strata_tune_args(&TuneCommonOpts::default(), Path::new("/m/Qwen4.gguf"), None, false)
+                .into_iter()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect();
+        assert_eq!(
+            run_args,
+            vec!["tune", "auto", "--mode", "quick", "/m/Qwen4.gguf"]
+        );
     }
 }
