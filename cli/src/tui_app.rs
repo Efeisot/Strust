@@ -1726,6 +1726,133 @@ fn format_compact_count(n: u64) -> String {
     }
 }
 
+fn strip_model_extension(name: &str) -> &str {
+    for ext in [".gguf", ".strata", ".safetensors"] {
+        if name.len() >= ext.len()
+            && name[name.len() - ext.len()..].eq_ignore_ascii_case(ext)
+        {
+            return &name[..name.len() - ext.len()];
+        }
+    }
+    name
+}
+
+fn parse_trailing_shard(stem: &str) -> Option<(&str, u32, u32)> {
+    let bytes = stem.as_bytes();
+    if bytes.len() < 15 {
+        return None;
+    }
+    let start = bytes.len() - 15;
+    if bytes[start] != b'-' {
+        return None;
+    }
+    let idx_bytes = &bytes[start + 1..start + 6];
+    let of_str = &stem[start + 6..start + 10];
+    let tot_bytes = &bytes[start + 10..start + 15];
+    if !idx_bytes.iter().all(u8::is_ascii_digit)
+        || !of_str.eq_ignore_ascii_case("-of-")
+        || !tot_bytes.iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    let idx = std::str::from_utf8(idx_bytes).ok()?.parse::<u32>().ok()?;
+    let tot = std::str::from_utf8(tot_bytes).ok()?.parse::<u32>().ok()?;
+    Some((&stem[..start], idx, tot))
+}
+
+fn is_non_primary_filename(candidate: &str) -> bool {
+    let stem = strip_model_extension(candidate.trim());
+    if let Some((_, idx, _)) = parse_trailing_shard(stem) {
+        if idx > 1 {
+            return true;
+        }
+    }
+    let low = stem.to_ascii_lowercase();
+    for tok in low.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if tok.is_empty() {
+            continue;
+        }
+        if matches!(
+            tok,
+            "mmproj"
+                | "vision"
+                | "mtp"
+                | "dmtp"
+                | "dspark"
+                | "dflash"
+                | "ngram"
+                | "engram"
+                | "ple"
+                | "lora"
+                | "adapter"
+        ) {
+            return true;
+        }
+        if tok.starts_with("mmproj")
+            || tok.starts_with("dspark")
+            || tok.starts_with("dflash")
+            || tok.starts_with("ngram")
+            || tok.starts_with("engram")
+            || tok.starts_with("dmtp")
+        {
+            return true;
+        }
+        if let Some(rest) = tok.strip_prefix("mtp").or_else(|| tok.strip_prefix("lora")) {
+            if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` for vision/mmproj/drafter/sidecar files or secondary shards (`> 1`)
+/// that must not appear as standalone selectable models in the Model Tree Picker.
+pub fn is_non_primary_local_model(name: &str, path: &Path) -> bool {
+    if is_non_primary_filename(name) {
+        return true;
+    }
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(is_non_primary_filename)
+}
+
+/// Strip model file extensions (`.gguf`, `.strata`, `.safetensors`, case-insensitive)
+/// and trailing shard suffixes (`-00001-of-0000N`) for clean display labels.
+pub fn clean_local_model_label(name: &str) -> String {
+    let stem = strip_model_extension(name);
+    if let Some((prefix, _, _)) = parse_trailing_shard(stem) {
+        if !prefix.is_empty() {
+            return prefix.to_string();
+        }
+    }
+    stem.to_string()
+}
+
+fn find_installed_path_for_model_entry(local: &LocalAssets, entry: &CuratedEntry) -> Option<String> {
+    let needle = entry.id.to_ascii_lowercase();
+    let literal_file = entry
+        .default_file
+        .filter(|f| !f.contains('*') && !f.contains('?') && !f.contains('/'))
+        .map(|f| f.to_ascii_lowercase());
+    local
+        .models
+        .iter()
+        .filter(|a| !is_non_primary_local_model(&a.name, &a.path))
+        .find(|a| {
+            let p = a.path.to_string_lossy().to_ascii_lowercase();
+            let n = a.name.to_ascii_lowercase();
+            p.contains(&needle)
+                || n.contains(&needle)
+                || literal_file.as_deref().is_some_and(|fname| {
+                    n == fname
+                        || p.ends_with(&format!("/{fname}"))
+                        || p.ends_with(&format!("\\{fname}"))
+                })
+        })
+        .map(|a| a.path.to_string_lossy().to_string())
+}
+
 /// Build the grouped tree rows for Menu 1's interactive Model Tree Picker.
 /// Combines curated `Category::Models` entries and discovered local GGUF models.
 pub fn build_model_picker_rows(
@@ -1737,15 +1864,25 @@ pub fn build_model_picker_rows(
 
     let mut groups: BTreeMap<String, (String, Vec<ModelPickerRow>)> = BTreeMap::new();
     let mut matched_local_paths: BTreeSet<String> = BTreeSet::new();
+    let mut matched_canonical_paths: BTreeSet<PathBuf> = BTreeSet::new();
 
     for entry in catalog.iter().filter(|e| e.category == Category::Models) {
-        let local_path = find_installed_path_for_id(local, entry.id);
+        if is_sidecar_addon(entry) {
+            if let Some(lp) = find_installed_path_for_id(local, entry.id) {
+                matched_local_paths.insert(lp.clone());
+                if let Ok(canon) = fs::canonicalize(&lp) {
+                    matched_canonical_paths.insert(canon);
+                }
+            }
+            continue;
+        }
+        let local_path = find_installed_path_for_model_entry(local, entry);
         let installed = entry.installed || local_path.is_some();
         if let Some(ref lp) = local_path {
             matched_local_paths.insert(lp.clone());
-        }
-        if is_sidecar_addon(entry) {
-            continue;
+            if let Ok(canon) = fs::canonicalize(lp) {
+                matched_canonical_paths.insert(canon);
+            }
         }
         let g = groups
             .entry(entry.group.clone())
@@ -1767,8 +1904,17 @@ pub fn build_model_picker_rows(
     }
 
     for asset in &local.models {
+        if is_non_primary_local_model(&asset.name, &asset.path) {
+            continue;
+        }
         let path_str = asset.path.to_string_lossy().to_string();
         if matched_local_paths.contains(&path_str) {
+            continue;
+        }
+        if fs::canonicalize(&asset.path)
+            .ok()
+            .is_some_and(|c| matched_canonical_paths.contains(&c))
+        {
             continue;
         }
         let fam_key = asset
@@ -1790,7 +1936,7 @@ pub fn build_model_picker_rows(
             .or_insert_with(|| (fam_title.clone(), Vec::new()));
         g.1.push(ModelPickerRow {
             key: format!("local:{path_str}"),
-            label: asset.name.clone(),
+            label: clean_local_model_label(&asset.name),
             family: fam_key,
             family_title: fam_title,
             is_group: false,
@@ -2840,11 +2986,7 @@ fn apply_model_picker_selection(state: &mut AppState, row: &ModelPickerRow) {
     let selected_id = if let Some(ref cid) = row.curated_id {
         cid.clone()
     } else {
-        Path::new(&row.label)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or(&row.label)
-            .to_string()
+        clean_local_model_label(&row.label)
     };
     let family_changed = state.editor_config.family != prev_family;
     let model_changed = prev_model.as_deref() != Some(selected_id.as_str());
@@ -7939,5 +8081,177 @@ mod tests {
         assert!(state.editor_config.model_path.is_none());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn model_picker_filters_non_primary_cleans_labels_and_deduplicates() {
+        assert_eq!(
+            clean_local_model_label("Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf"),
+            "Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S"
+        );
+        assert_eq!(
+            clean_local_model_label("MiniCPM5-15B-A2.5B-Q8_0.gguf"),
+            "MiniCPM5-15B-A2.5B-Q8_0"
+        );
+        assert_eq!(
+            clean_local_model_label("Custom-Model-00001-of-00004.SAFETENSORS"),
+            "Custom-Model"
+        );
+        assert_eq!(
+            clean_local_model_label("Packed-Model.strata"),
+            "Packed-Model"
+        );
+
+        for excluded in [
+            "mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf",
+            "mtp-Qwen4.gguf",
+            "dmtp-Qwen4.gguf",
+            "dspark-MiniCPM5-15B.gguf",
+            "dflash-Muse-Glimmer-1.5-30B-Q4_K.gguf",
+            "ngram-table.gguf",
+            "engram-DeepSeek-V4.1-IQ4.gguf",
+            "qwen4-ple-q8.gguf",
+            "qwen4-coding-lora.gguf",
+            "adapter_model.safetensors",
+            "Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf",
+            "DeepSeek-V4.1-00003-of-00005.gguf",
+        ] {
+            assert!(
+                is_non_primary_local_model(excluded, Path::new(excluded)),
+                "{excluded} should be classified as non-primary"
+            );
+        }
+        for allowed in [
+            "MiniCPM5-15B-A2.5B-Q8_0.gguf",
+            "Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf",
+            "Simple-7B-Q4_K_M.gguf",
+            "Explore-8B-Q8_0.gguf",
+        ] {
+            assert!(
+                !is_non_primary_local_model(allowed, Path::new(allowed)),
+                "{allowed} should remain selectable as primary model"
+            );
+        }
+
+        let make_asset = |name: &str, path: &str, family: Option<&str>| LocalAsset {
+            name: name.to_string(),
+            category: Category::Models,
+            format: "gguf".to_string(),
+            path: PathBuf::from(path),
+            bytes: 1024 * 1024 * 1024,
+            family: family.map(ToString::to_string),
+            lora_rank: None,
+            lora_alpha: None,
+            base_model: None,
+        };
+
+        let matched_path = "/models/minicpm5-q8/MiniCPM5-15B-A2.5B-Q8_0.gguf";
+        let local = LocalAssets {
+            roots: vec![PathBuf::from("/models")],
+            models: vec![
+                make_asset("mmproj-Qwen3.8-BF16.gguf", "/models/mmproj-Qwen3.8-BF16.gguf", Some("qwen38")),
+                make_asset("mtp-Qwen4.gguf", "/models/mtp-Qwen4.gguf", Some("qwen4")),
+                make_asset("engram-DeepSeek-V4.1-IQ4.gguf", "/models/engram-DeepSeek-V4.1-IQ4.gguf", Some("deepseek41")),
+                make_asset(
+                    "Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf",
+                    "/models/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf",
+                    Some("qwen38"),
+                ),
+                make_asset(
+                    "MiniCPM5-15B-A2.5B-Q8_0.gguf",
+                    matched_path,
+                    Some("minicpm5"),
+                ),
+                make_asset(
+                    "Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf",
+                    "/models/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf",
+                    Some("qwen38"),
+                ),
+                make_asset(
+                    "Custom-Flash-IQ3_S-00001-of-00002.gguf",
+                    "/models/Custom-Flash-IQ3_S-00001-of-00002.gguf",
+                    None,
+                ),
+            ],
+            drafters: Vec::new(),
+            loras: Vec::new(),
+        };
+
+        let catalog = vec![
+            CuratedEntry {
+                id: "minicpm5-q8",
+                category: Category::Models,
+                repo: "openbmb/MiniCPM5-15B-A2.5B-GGUF",
+                family: "minicpm5",
+                family_title: "MiniCPM5".to_string(),
+                group: "minicpm5".to_string(),
+                group_title: "MiniCPM5".to_string(),
+                default_file: Some("MiniCPM5-15B-A2.5B-Q8_0.gguf"),
+                approx_gb: Some(15.0),
+                harness: Some("strata"),
+                format: "gguf",
+                notes: "MiniCPM5 Q8_0",
+                vision: false,
+                installed: true,
+            },
+            CuratedEntry {
+                id: "qwen38-gsq-iq3-s",
+                category: Category::Models,
+                repo: "unsloth/Qwen3.8-Flash-Next-GGUF",
+                family: "qwen38",
+                family_title: "Qwen3.8".to_string(),
+                group: "qwen3.8".to_string(),
+                group_title: "Qwen3.8".to_string(),
+                default_file: Some("Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf"),
+                approx_gb: Some(32.0),
+                harness: Some("strata"),
+                format: "gguf",
+                notes: "Qwen3.8 IQ3_S",
+                vision: false,
+                installed: true,
+            },
+        ];
+
+        let rows = build_model_picker_rows(&catalog, &local, &BTreeSet::new());
+        let model_rows: Vec<&ModelPickerRow> = rows.iter().filter(|r| !r.is_group).collect();
+
+        // Excluded sidecars and secondary shard must not appear.
+        for bad in [
+            "mmproj-Qwen3.8-BF16.gguf",
+            "mtp-Qwen4.gguf",
+            "engram-DeepSeek-V4.1-IQ4.gguf",
+            "Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf",
+        ] {
+            assert!(
+                !model_rows.iter().any(|r| r.local_path.as_deref().is_some_and(|p| p.ends_with(bad))),
+                "non-primary file {bad} must be excluded from Model Tree Picker"
+            );
+        }
+
+        // Curated installed entry matches `matched_path` with NO duplicate raw local row.
+        let matching_rows: Vec<&&ModelPickerRow> = model_rows
+            .iter()
+            .filter(|r| r.local_path.as_deref() == Some(matched_path))
+            .collect();
+        assert_eq!(matching_rows.len(), 1, "must deduplicate curated + local row for same path");
+        assert_eq!(matching_rows[0].curated_id.as_deref(), Some("minicpm5-q8"));
+        assert!(matching_rows[0].installed);
+
+        // Deduplication also works when matched by literal default_file (without entry.id in path).
+        let qwen_path = "/models/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf";
+        let qwen_rows: Vec<&&ModelPickerRow> = model_rows
+            .iter()
+            .filter(|r| r.local_path.as_deref() == Some(qwen_path))
+            .collect();
+        assert_eq!(qwen_rows.len(), 1, "must deduplicate default_file match + local row");
+        assert_eq!(qwen_rows[0].curated_id.as_deref(), Some("qwen38-gsq-iq3-s"));
+        assert!(qwen_rows[0].installed);
+
+        // Unmatched local primary shard displays clean label while keeping full local_path.
+        let custom_row = model_rows
+            .iter()
+            .find(|r| r.local_path.as_deref() == Some("/models/Custom-Flash-IQ3_S-00001-of-00002.gguf"))
+            .expect("primary local shard must appear in Model Tree Picker");
+        assert_eq!(custom_row.label, "Custom-Flash-IQ3_S");
     }
 }
