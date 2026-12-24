@@ -1,11 +1,14 @@
-//! `strata serve`: launch `strata-minicpm5` natively with desktop safety flags,
-//! optional `--api-key`, UDP LAN discovery beacon, and optional terminal `--qr` pairing.
+//! `strata serve`: launch `strata-minicpm5` for MiniCPM5 models or delegate
+//! non-MiniCPM5 model families to the installed Strata runtime (`strata launch`).
 
 use std::env;
 use std::ffi::OsString;
+use std::fs::File;
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
+use crate::extra_cmds;
 use crate::qr;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -38,6 +41,235 @@ pub struct ServeConfig {
     pub show_plan: bool,
     pub print_qr: bool,
     pub dry_run: bool,
+}
+
+fn read_le_u32<R: Read>(r: &mut R) -> Option<u32> {
+    let mut b = [0u8; 4];
+    r.read_exact(&mut b).ok()?;
+    Some(u32::from_le_bytes(b))
+}
+
+fn read_le_u64<R: Read>(r: &mut R) -> Option<u64> {
+    let mut b = [0u8; 8];
+    r.read_exact(&mut b).ok()?;
+    Some(u64::from_le_bytes(b))
+}
+
+fn read_gguf_len<R: Read>(r: &mut R, version: u32) -> Option<u64> {
+    if version == 1 {
+        read_le_u32(r).map(u64::from)
+    } else {
+        read_le_u64(r)
+    }
+}
+
+fn gguf_scalar_size(vtype: u32) -> Option<u64> {
+    match vtype {
+        0 | 1 | 7 => Some(1),  // uint8, int8, bool
+        2 | 3 => Some(2),      // uint16, int16
+        4 | 5 | 6 => Some(4),  // uint32, int32, float32
+        10 | 11 | 12 => Some(8), // uint64, int64, float64
+        _ => None,
+    }
+}
+
+/// Read `general.architecture` from a GGUF file's metadata KV section, if present.
+pub fn read_gguf_architecture(path: &Path) -> Option<String> {
+    let header = extra_cmds::read_gguf_header(path).ok()?;
+    if header.kv_count == 0 {
+        return None;
+    }
+    let header_len = if header.version == 1 { 16u64 } else { 24u64 };
+    let mut file = File::open(path).ok()?;
+    file.seek(SeekFrom::Start(header_len)).ok()?;
+    let mut reader = BufReader::new(file);
+
+    const MAX_KVS: u64 = 128;
+    const MAX_KEY_LEN: u64 = 4096;
+    const MAX_ARCH_LEN: u64 = 256;
+    const MAX_SKIP_LEN: u64 = 64 * 1024 * 1024;
+
+    for _ in 0..header.kv_count.min(MAX_KVS) {
+        let key_len = read_gguf_len(&mut reader, header.version)?;
+        if key_len > MAX_KEY_LEN {
+            return None;
+        }
+        let mut key_buf = vec![0u8; key_len as usize];
+        reader.read_exact(&mut key_buf).ok()?;
+        let key = std::str::from_utf8(&key_buf).ok()?;
+
+        let vtype = read_le_u32(&mut reader)?;
+        if let Some(sz) = gguf_scalar_size(vtype) {
+            reader.seek(SeekFrom::Current(sz as i64)).ok()?;
+            continue;
+        }
+        match vtype {
+            8 => {
+                // STRING
+                let val_len = read_gguf_len(&mut reader, header.version)?;
+                if key == "general.architecture" {
+                    if val_len > MAX_ARCH_LEN {
+                        return None;
+                    }
+                    let mut val_buf = vec![0u8; val_len as usize];
+                    reader.read_exact(&mut val_buf).ok()?;
+                    return Some(String::from_utf8_lossy(&val_buf).into_owned());
+                }
+                if val_len > MAX_SKIP_LEN {
+                    return None;
+                }
+                reader.seek(SeekFrom::Current(val_len as i64)).ok()?;
+            }
+            9 => {
+                // ARRAY
+                let elem_type = read_le_u32(&mut reader)?;
+                let count = read_gguf_len(&mut reader, header.version)?;
+                if let Some(sz) = gguf_scalar_size(elem_type) {
+                    let total = count.checked_mul(sz)?;
+                    if total > MAX_SKIP_LEN {
+                        return None;
+                    }
+                    reader.seek(SeekFrom::Current(total as i64)).ok()?;
+                } else if elem_type == 8 {
+                    let mut skipped = 0u64;
+                    for _ in 0..count {
+                        let slen = read_gguf_len(&mut reader, header.version)?;
+                        skipped = skipped.checked_add(slen)?;
+                        if skipped > MAX_SKIP_LEN {
+                            return None;
+                        }
+                        reader.seek(SeekFrom::Current(slen as i64)).ok()?;
+                    }
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Return `true` if `model` is a MiniCPM5 model (checks GGUF `general.architecture`
+/// when `model` is an existing `.gguf` file, otherwise falls back to path/filename matching).
+pub fn is_minicpm5_model(model: &Path) -> bool {
+    let is_gguf = model
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.eq_ignore_ascii_case("gguf"))
+        .unwrap_or(false);
+    if is_gguf && model.is_file() {
+        if let Some(arch) = read_gguf_architecture(model) {
+            return arch.eq_ignore_ascii_case("minicpm5_moe")
+                || arch.to_ascii_lowercase().contains("minicpm5");
+        }
+    }
+    model
+        .to_string_lossy()
+        .to_ascii_lowercase()
+        .contains("minicpm5")
+}
+
+fn is_minicpm5_engine_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.to_ascii_lowercase().contains("strata-minicpm5"))
+        .unwrap_or(false)
+}
+
+fn is_self_executable(path: &Path) -> bool {
+    let Ok(self_exe) = env::current_exe() else {
+        return false;
+    };
+    let Ok(self_canon) = std::fs::canonicalize(&self_exe) else {
+        return false;
+    };
+    match std::fs::canonicalize(path) {
+        Ok(cand_canon) => cand_canon == self_canon,
+        Err(_) => false,
+    }
+}
+
+fn home_dir() -> Option<PathBuf> {
+    env::var_os("HOME")
+        .or_else(|| env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+}
+
+/// Resolve the installed Strata runtime binary for non-MiniCPM5 model families.
+///
+/// Lookup order:
+/// 1. Explicit `--engine` path if provided
+/// 2. `$STRATA_RUNTIME_BIN` if set
+/// 3. `~/.local/bin/strata` (canonicalized, guarding against invoking `current_exe()`)
+/// 4. `~/.local/share/strata/terminal/current/bin/strata`
+pub fn resolve_strata_runtime(explicit: Option<&Path>) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        if p.is_file() && !is_self_executable(p) {
+            return Some(p.to_path_buf());
+        }
+        return None;
+    }
+    if let Some(env_p) = env::var_os("STRATA_RUNTIME_BIN") {
+        let p = PathBuf::from(env_p);
+        if p.is_file() && !is_self_executable(&p) {
+            return Some(std::fs::canonicalize(&p).unwrap_or(p));
+        }
+    }
+    if let Some(home) = home_dir() {
+        let local_bin = home.join(".local").join("bin").join("strata");
+        if local_bin.is_file() {
+            let resolved = std::fs::canonicalize(&local_bin).unwrap_or(local_bin);
+            if !is_self_executable(&resolved) {
+                return Some(resolved);
+            }
+        }
+        let terminal_bin = home
+            .join(".local")
+            .join("share")
+            .join("strata")
+            .join("terminal")
+            .join("current")
+            .join("bin")
+            .join("strata");
+        if terminal_bin.is_file() {
+            let resolved = std::fs::canonicalize(&terminal_bin).unwrap_or(terminal_bin);
+            if !is_self_executable(&resolved) {
+                return Some(resolved);
+            }
+        }
+    }
+    None
+}
+
+pub fn build_strata_launch_args(cfg: &ServeConfig) -> Vec<OsString> {
+    let mut out = Vec::new();
+    out.push(OsString::from("launch"));
+    out.push(OsString::from("--model-path"));
+    out.push(cfg.model.as_os_str().to_os_string());
+    if cfg.show_plan {
+        out.push(OsString::from("--plan"));
+    } else {
+        out.push(OsString::from("--listen"));
+        out.push(OsString::from(&cfg.host));
+        out.push(OsString::from("--port"));
+        out.push(OsString::from(cfg.port.to_string()));
+    }
+    if let Some(ctx) = cfg.ctx {
+        out.push(OsString::from("--context"));
+        out.push(OsString::from(ctx.to_string()));
+    }
+    if let Some(ref key) = cfg.api_key {
+        out.push(OsString::from("--api-key"));
+        out.push(OsString::from(key));
+    }
+    if let Some(v) = cfg.vram_reserve_mib {
+        out.push(OsString::from("--vram-reserve-mib"));
+        out.push(OsString::from(v.to_string()));
+    }
+    out.push(OsString::from("--no-tui"));
+    out.push(OsString::from("--yes"));
+    out
 }
 
 pub fn resolve_engine(explicit: Option<&Path>) -> Option<PathBuf> {
@@ -470,7 +702,18 @@ pub fn run(args: &[OsString]) -> Option<ExitCode> {
         }
     };
 
-    let engine_args = build_engine_args(&cfg);
+    let use_minicpm5 = cfg
+        .engine
+        .as_deref()
+        .is_some_and(is_minicpm5_engine_path)
+        || is_minicpm5_model(&cfg.model);
+
+    let engine_args = if use_minicpm5 {
+        build_engine_args(&cfg)
+    } else {
+        build_strata_launch_args(&cfg)
+    };
+
     if cfg.print_qr && !cfg.show_plan {
         let mut qr_args = vec![
             OsString::from("--host"),
@@ -491,9 +734,15 @@ pub fn run(args: &[OsString]) -> Option<ExitCode> {
     }
 
     if cfg.dry_run {
-        let exe = resolve_engine(cfg.engine.as_deref())
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "strata-minicpm5".to_string());
+        let exe = if use_minicpm5 {
+            resolve_engine(cfg.engine.as_deref())
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "strata-minicpm5".to_string())
+        } else {
+            resolve_strata_runtime(cfg.engine.as_deref())
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "strata".to_string())
+        };
         let joined = engine_args
             .iter()
             .map(|s| s.to_string_lossy().into_owned())
@@ -503,11 +752,29 @@ pub fn run(args: &[OsString]) -> Option<ExitCode> {
         return Some(ExitCode::SUCCESS);
     }
 
-    let Some(engine_path) = resolve_engine(cfg.engine.as_deref()) else {
-        eprintln!(
-            "strata serve: could not locate `strata-minicpm5` (set --engine PATH or $STRATA_MINICPM5_BIN)"
-        );
-        return Some(ExitCode::from(5));
+    let engine_path = if use_minicpm5 {
+        match resolve_engine(cfg.engine.as_deref()) {
+            Some(p) => p,
+            None => {
+                eprintln!(
+                    "strata serve: could not locate `strata-minicpm5` (set --engine PATH or $STRATA_MINICPM5_BIN)"
+                );
+                return Some(ExitCode::from(5));
+            }
+        }
+    } else {
+        match resolve_strata_runtime(cfg.engine.as_deref()) {
+            Some(p) => p,
+            None => {
+                eprintln!(
+                    "strata serve: `strata-minicpm5` only runs MiniCPM5 models, and no Strata runtime binary was found for '{}'. \
+                     Install the Strata engine (`~/.local/bin/strata` or `~/.local/share/strata/terminal/current/bin/strata`), \
+                     or pass --engine PATH / set $STRATA_RUNTIME_BIN.",
+                    cfg.model.display()
+                );
+                return Some(ExitCode::from(5));
+            }
+        }
     };
 
     let mut cmd = Command::new(engine_path);
@@ -826,5 +1093,105 @@ mod tests {
         assert!(parse_args(&os(&["--model", "m.gguf", "--draft-window", "17"])).is_err());
         assert!(parse_args(&os(&["--model", "m.gguf", "--draft-conf", "-0.1"])).is_err());
         assert!(parse_args(&os(&["--model", "m.gguf", "--draft-conf", "1.1"])).is_err());
+    }
+
+    fn write_gguf_with_arch(path: &Path, arch: &str) {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes()); // version 3
+        buf.extend_from_slice(&0u64.to_le_bytes()); // tensor_count
+        buf.extend_from_slice(&1u64.to_le_bytes()); // kv_count
+        let key = b"general.architecture";
+        buf.extend_from_slice(&(key.len() as u64).to_le_bytes());
+        buf.extend_from_slice(key);
+        buf.extend_from_slice(&8u32.to_le_bytes()); // STRING
+        buf.extend_from_slice(&(arch.len() as u64).to_le_bytes());
+        buf.extend_from_slice(arch.as_bytes());
+        std::fs::write(path, buf).unwrap();
+    }
+
+    #[test]
+    fn is_minicpm5_model_detects_architecture_and_filename_fallback() {
+        let dir = temp_dir("arch_detect");
+
+        // Filename fallback when files do not exist
+        assert!(is_minicpm5_model(Path::new("models/MiniCPM5-15B-A2.5B-Q4_K_M.gguf")));
+        assert!(!is_minicpm5_model(Path::new(
+            "/home/efeisot/strust/Strust/models/nemochonk-gsq-iq3-xxs/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_XXS.gguf"
+        )));
+
+        // GGUF metadata takes precedence over filename
+        let disguised_nemo = dir.join("minicpm5-alias.gguf");
+        write_gguf_with_arch(&disguised_nemo, "nemochonk");
+        assert_eq!(read_gguf_architecture(&disguised_nemo).as_deref(), Some("nemochonk"));
+        assert!(!is_minicpm5_model(&disguised_nemo));
+
+        let disguised_mc5 = dir.join("model.gguf");
+        write_gguf_with_arch(&disguised_mc5, "minicpm5_moe");
+        assert_eq!(read_gguf_architecture(&disguised_mc5).as_deref(), Some("minicpm5_moe"));
+        assert!(is_minicpm5_model(&disguised_mc5));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_strata_launch_args_produces_valid_headless_flags() {
+        let cfg = parse_args(&os(&[
+            "--model",
+            "/models/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_XXS.gguf",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "8081",
+            "--ctx",
+            "32768",
+            "--api-key",
+            "sk-test",
+            "--vram-reserve-mib",
+            "1536",
+            "--draft",
+            "/models/draft.gguf",
+        ]))
+        .unwrap()
+        .unwrap();
+
+        let args: Vec<String> = build_strata_launch_args(&cfg)
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+
+        assert_eq!(args[0], "launch");
+        assert!(args.windows(2).any(|w| w == [
+            "--model-path",
+            "/models/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_XXS.gguf"
+        ]));
+        assert!(args.windows(2).any(|w| w == ["--listen", "127.0.0.1"]));
+        assert!(args.windows(2).any(|w| w == ["--port", "8081"]));
+        assert!(args.windows(2).any(|w| w == ["--context", "32768"]));
+        assert!(args.windows(2).any(|w| w == ["--api-key", "sk-test"]));
+        assert!(args.windows(2).any(|w| w == ["--vram-reserve-mib", "1536"]));
+        assert!(args.contains(&"--no-tui".to_string()));
+        assert!(args.contains(&"--yes".to_string()));
+        // Must NOT forward MiniCPM5-only flags (or --draft <path>, since strata launch expects on|off).
+        assert!(!args.contains(&"--model".to_string()));
+        assert!(!args.contains(&"--host".to_string()));
+        assert!(!args.contains(&"--ctx".to_string()));
+        assert!(!args.contains(&"--draft".to_string()));
+
+        // --show-plan maps to --plan without --listen/--port
+        let plan_cfg = parse_args(&os(&[
+            "--model",
+            "/models/NemoChonk.gguf",
+            "--show-plan",
+        ]))
+        .unwrap()
+        .unwrap();
+        let plan_args: Vec<String> = build_strata_launch_args(&plan_cfg)
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert!(plan_args.contains(&"--plan".to_string()));
+        assert!(!plan_args.contains(&"--listen".to_string()));
+        assert!(!plan_args.contains(&"--port".to_string()));
     }
 }
