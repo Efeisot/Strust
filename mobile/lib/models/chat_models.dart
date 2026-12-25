@@ -55,7 +55,7 @@ class SamplingSettings {
     this.temperature = 0.7,
     this.topP = 0.9,
     this.topK = 40,
-    this.repeatPenalty = 1.05,
+    this.repeatPenalty = 1.0,
     this.maxTokens = 0,
     this.seed = -1,
     this.systemPrompt = '',
@@ -100,7 +100,7 @@ class SamplingSettings {
       temperature: (json['temperature'] as num?)?.toDouble() ?? 0.7,
       topP: (json['top_p'] as num?)?.toDouble() ?? 0.9,
       topK: (json['top_k'] as num?)?.toInt() ?? 40,
-      repeatPenalty: (json['repeat_penalty'] as num?)?.toDouble() ?? 1.05,
+      repeatPenalty: (json['repeat_penalty'] as num?)?.toDouble() ?? 1.0,
       maxTokens: (json['max_tokens'] as num?)?.toInt() ?? 0,
       seed: (json['seed'] as num?)?.toInt() ?? -1,
       systemPrompt: json['system_prompt']?.toString() ?? '',
@@ -112,8 +112,10 @@ class SamplingSettings {
     final map = <String, dynamic>{
       'temperature': double.parse(temperature.toStringAsFixed(2)),
       'top_p': double.parse(topP.toStringAsFixed(2)),
-      'repeat_penalty': double.parse(repeatPenalty.toStringAsFixed(2)),
     };
+    if ((repeatPenalty - 1.0).abs() > 0.005) {
+      map['repeat_penalty'] = double.parse(repeatPenalty.toStringAsFixed(2));
+    }
     if (topK > 0) map['top_k'] = topK;
     if (maxTokens > 0) map['max_tokens'] = maxTokens;
     if (seed >= 0) map['seed'] = seed;

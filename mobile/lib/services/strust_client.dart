@@ -261,6 +261,13 @@ class StrustClient {
           break;
         }
         final parsed = jsonDecode(data) as Map<String, dynamic>;
+        final err = parsed['error'];
+        if (err != null) {
+          final msg = err is Map<String, dynamic>
+              ? (err['message']?.toString() ?? err.toString())
+              : err.toString();
+          throw HttpException(msg);
+        }
         final usage = parsed['usage'] as Map<String, dynamic>?;
         final completionTokens =
             (usage?['completion_tokens'] as num?)?.toInt();
