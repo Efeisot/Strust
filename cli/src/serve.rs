@@ -823,8 +823,6 @@ pub fn build_engine_args(cfg: &ServeConfig) -> Vec<OsString> {
     if let Some(ref key) = cfg.api_key {
         out.push(OsString::from("--api-key"));
         out.push(OsString::from(key));
-    } else {
-        out.push(OsString::from("--no-api-key"));
     }
     if let Some(v) = cfg.vram_mib {
         out.push(OsString::from("--vram-mib"));
