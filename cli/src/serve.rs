@@ -412,6 +412,23 @@ pub fn build_strata_launch_args(cfg: &ServeConfig) -> Vec<OsString> {
         out.push(OsString::from("--vram-reserve-mib"));
         out.push(OsString::from(v.to_string()));
     }
+    if let Some(stem) = cfg.model.file_stem().and_then(|s| s.to_str()) {
+        let slug: String = stem
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let slug = slug.trim_matches('-');
+        if !slug.is_empty() {
+            out.push(OsString::from("--name"));
+            out.push(OsString::from(slug));
+        }
+    }
     out.push(OsString::from("--no-tui"));
     out.push(OsString::from("--yes"));
     out
