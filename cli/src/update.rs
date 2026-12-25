@@ -15,7 +15,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Stdio};
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -1334,6 +1334,38 @@ pub fn run(args: &[OsString]) -> Option<ExitCode> {
 
     match result {
         Ok(mut payload) => {
+            if let Some(strata_bin) = crate::serve::resolve_strata_runtime(None) {
+                if !opts.quiet && !opts.json {
+                    println!(
+                        "Updating Strata backend engines & control ({} update)...",
+                        strata_bin.display()
+                    );
+                }
+                let strata_status = Command::new(&strata_bin)
+                    .arg("update")
+                    .stdin(Stdio::inherit())
+                    .stdout(if opts.json || opts.quiet {
+                        Stdio::null()
+                    } else {
+                        Stdio::inherit()
+                    })
+                    .stderr(if opts.json || opts.quiet {
+                        Stdio::null()
+                    } else {
+                        Stdio::inherit()
+                    })
+                    .status();
+                let strata_ok = strata_status.as_ref().is_ok_and(|s| s.success());
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("strata_backend_updated".to_string(), json!(strata_ok));
+                }
+                if !strata_ok && !opts.quiet && !opts.json {
+                    eprintln!(
+                        "strust update: warning: Strata backend update did not complete cleanly (exit {:?})",
+                        strata_status.ok().and_then(|s| s.code())
+                    );
+                }
+            }
             let prune_res = crate::extra_cmds::prune_component_backups(
                 &crate::extra_cmds::default_components_dir(),
                 3,
