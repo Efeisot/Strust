@@ -336,6 +336,8 @@ fn resolve_strata_mixed_shard(model: &Path) -> Option<(String, String, PathBuf)>
             | "glimmer"
             | "deepseek41"
             | "hy4-flash"
+            | "hy41-flash"
+            | "hy_v4_flash"
     );
     if !known_family {
         return None;

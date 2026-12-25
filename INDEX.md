@@ -1,6 +1,6 @@
 # Strust — Repository Index
 
-Clean, navigable map of **Strust** (`v0.2.41` / engine `0.1.93`) — 100% Python-free, Rust-first fork of [Niko1221/Strata](https://github.com/Niko1221/Strata) with native `strata-minicpm5` RDNA4 HIP engine and Flutter Android/Linux client.
+Clean, navigable map of **Strust** (`v0.2.43` / engine `0.1.95`) — 100% Python-free, Rust-first fork of [Niko1221/Strata](https://github.com/Niko1221/Strata) with native `strata-minicpm5` RDNA4 HIP engine and Flutter Android/Linux client.
 
 ---
 
@@ -9,7 +9,7 @@ Clean, navigable map of **Strust** (`v0.2.41` / engine `0.1.93`) — 100% Python
 | Folder | Role | Key Entry Points |
 | :--- | :--- | :--- |
 | **[`cli/`](cli/)** | Native Rust CLI & full-screen `ratatui` TUI (`strust`) | [Cargo.toml](cli/Cargo.toml), [build.rs](cli/build.rs), [src/main.rs](cli/src/main.rs) |
-| **[`engine/`](engine/)** | C++/CUDA/HIP/SYCL/Metal engines (`v0.2.41` / `0.1.93`) + standalone **`strata-minicpm5`** | [CMakeLists.txt](engine/CMakeLists.txt), [src/minicpm5/](engine/src/minicpm5/), [include/strata/core/](engine/include/strata/core/) |
+| **[`engine/`](engine/)** | C++/CUDA/HIP/SYCL/Metal engines (`v0.2.43` / `0.1.95`, incl. `Hy4.1-Flash`) + standalone **`strata-minicpm5`** | [CMakeLists.txt](engine/CMakeLists.txt), [src/minicpm5/](engine/src/minicpm5/), [include/strata/core/](engine/include/strata/core/) |
 | **[`mobile/`](mobile/)** | Flutter Android 16/17 Material 3 Expressive & Linux client | [lib/main.dart](mobile/lib/main.dart), [lib/screens/](mobile/lib/screens/), [lib/services/](mobile/lib/services/) |
 | **[`docs/`](docs/)** | Benchmarks, architecture notes, CLI reference & troubleshooting | [docs/README.md](docs/README.md), [docs/MINICPM5.md](docs/MINICPM5.md), [docs/RUST_CLI.md](docs/RUST_CLI.md), [docs/AMD_HIP_GFX1200.md](docs/AMD_HIP_GFX1200.md) |
 | **[`tools/`](tools/)** | AMD HIP tuning tables, benchmark scripts & cleanroom checks | [tools/hip/](tools/hip/), [tools/bench/](tools/bench/), [tools/check_no_ggml.py](tools/check_no_ggml.py) |

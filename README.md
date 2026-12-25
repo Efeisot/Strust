@@ -11,7 +11,7 @@
 
 ---
 
-**Strust** is built on top of upstream [**Strata**](https://github.com/Niko1221/Strata) (synced through **v0.2.41** / engine **0.1.93**, including **DeepSeek-V4.1-Flash (`1214` & `1017`)**, **NemoChonk-Nano-95B GSQ-RCO HIP**, **Muse-Glimmer 1.5 30B**, **Qwen4-35B-A3B**, **Qwen3.8-Flash-Next & 27B**, **Inkling-2-Mini**, and **Ling-3.2-Air**) via [`Efeisot/Strata`](https://github.com/Efeisot/Strata), with the Electron desktop app (`app/`) and Python CLI completely replaced by **native Rust** and **Flutter**.
+**Strust** is built on top of upstream [**Strata**](https://github.com/Niko1221/Strata) (synced through **v0.2.43** / engine **0.1.95**, including **Hy4.1-Flash GGUF**, **DeepSeek-V4.1-Flash (`1214` & `1017`)**, **NemoChonk-Nano-95B GSQ-RCO HIP**, **Muse-Glimmer 1.5 30B**, **Qwen4-35B-A3B**, **Qwen3.8-Flash-Next & 27B**, **Inkling-2-Mini**, and **Ling-3.2-Air**) via [`Efeisot/Strata`](https://github.com/Efeisot/Strata), with the Electron desktop app (`app/`) and Python CLI completely replaced by **native Rust** and **Flutter**.
 
 See **[INDEX.md](INDEX.md)** for the full repository map, **[docs/MINICPM5.md](docs/MINICPM5.md)** for real RX 9060 XT benchmarks, **[docs/RUST_CLI.md](docs/RUST_CLI.md)** for CLI reference, and **[docs/README.md](docs/README.md)** for the complete indexed documentation.
 
@@ -29,13 +29,13 @@ See **[INDEX.md](INDEX.md)** for the full repository map, **[docs/MINICPM5.md](d
 
 ## Strust vs. Strata — Component Comparison
 
-| Component | Upstream **Strata** (`v0.2.41`) | **Strust** (`v0.2.41`) | What We Changed / Added |
+| Component | Upstream **Strata** (`v0.2.43`) | **Strust** (`v0.2.43`) | What We Changed / Added |
 | :--- | :--- | :--- | :--- |
 | **CLI & TUI Launcher** | Python (`terminal/strata_cli/`) + thin Rust wrapper | **100% Native Rust** (`cli/`, `ratatui`) | Zero Python dependency; full 9-menu preset editor, collapsible Model Tree Picker, inline editable Advanced flags, 9 TUI themes (incl. **AMOLED** & **Gruvbox**), `116` unit tests |
 | **Live Monitor** | Python Rich/Textual monitor | **Native Rust 7-Tab TUI** (`strust monitor`) | `[1] Overview` gauges/sparklines, `[2] Detail`, `[3] Slots`, `[4] Hardware`, `[5] Tuning`, `[6] Logs`, `[7] Connect` (QR + live post-launch Harness Connect) |
 | **Desktop / Mobile UI** | Electron desktop app (`app/`) | **Flutter Android/Linux Client** (`mobile/`) | Replaced Electron with Android 16/17 Material 3 Expressive app (7 color themes, TR/EN, Chat History, Vision upload, QR + UDP LAN discovery) |
 | **MiniCPM5-15B-A2.5B Engine** | Not included *(PR [#11138](https://github.com/Niko1221/Strata/pull/11138) opened upstream)* | **Standalone `strata-minicpm5`** (`engine/src/minicpm5/`) | RDNA4 `gfx1200` Wave32 FP16 WMMA FlashAttention-2 (`3,618 tok/s` pp), Split-K FlashDecoding, lazy 16K-chunk `256K` KV, DSpark BF16→Q8_0 drafter (`147.9 tok/s`), universal PEFT/GGUF LoRA |
-| **Core Strata Engines** | `qwen4`, `nemochonk`, `inkling2`, `glimmer`, `ling32`, `dsv41` | **Synced 1:1 through `v0.2.41`** (`engine 0.1.93`) | All upstream CUDA/HIP/Metal/SYCL/CPU engines & tests synced cleanly while preserving `strata-minicpm5` |
+| **Core Strata Engines** | `qwen4`, `nemochonk`, `inkling2`, `glimmer`, `ling32`, `dsv41`, `hy4-flash` (`Hy4.1-Flash`) | **Synced 1:1 through `v0.2.43`** (`engine 0.1.95`) | All upstream CUDA/HIP/Metal/SYCL/CPU engines & tests synced cleanly while preserving `strata-minicpm5` |
 | **Model Catalog (`downloads`)** | Official Strata catalog | **Strata + 44 `ISTA-DASLab` GSQ-RCO & `Kujirachan` CHiPS-Abliterated** | Added `ISTA-DASLab/*-GSQ-RCO-GGUF` (Muse-Glimmer, Qwen4, DeepSeek-V4.1-Flash 1214/1017/Coder, NemoChonk, Qwen3.8-27B/Flash, Inkling-2-Mini), `mmproj`, `DSpark`/`DFlash`/`MTP` drafters & live HF LoRA search |
 | **Coding Harness Integration** | `strata connect` (Python) | **Native Rust `strust connect` + Monitor `[7] Connect`** | Direct 1-click config writer for OpenCode (fixed singular `provider` schema), Pi, Claude Code, Codex, Continue, Cline, Roo Code, Aider, Cursor |
 | **Auto-Tune & Benchmarking** | `strata tune` / `bench` (Python) | **Native Rust `strust tune` & `bench`** | `--mode quick\|thorough`, `--apply`, `--vram-reserve-mib`, auto-runs before launch when enabled in Menu 7 (`Tuning`), durable JSON jobs & rollback |

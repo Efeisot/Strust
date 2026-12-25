@@ -38,10 +38,10 @@ fn main() {
         .parent()
         .map(|p| p.join("engine").join("CMakeLists.txt"));
     let product =
-        read_version_file(&manifest_dir.join("VERSION")).unwrap_or_else(|| "0.2.41".to_string());
+        read_version_file(&manifest_dir.join("VERSION")).unwrap_or_else(|| "0.2.43".to_string());
     let build = read_version_file(&manifest_dir.join("BUILD"))
         .or_else(|| engine_cmake.as_deref().and_then(read_cmake_version))
-        .unwrap_or_else(|| "0.1.93".to_string());
+        .unwrap_or_else(|| "0.1.95".to_string());
     println!("cargo:rustc-env=STRATA_PRODUCT_VERSION={product}");
     println!("cargo:rustc-env=STRATA_BUILD_VERSION={build}");
     println!("cargo:rerun-if-changed=VERSION");

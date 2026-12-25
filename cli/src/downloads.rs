@@ -1020,6 +1020,51 @@ pub const CATALOG: &[CatalogEntry] = &[
         format: "strata",
         notes: "Tencent Hy4-Flash Vision encoder shard",
     },
+    // --- Models: Tencent Hy4.1-Flash GGUF (v0.2.43 AngelSlim 2-shard + companion repo) ---
+    CatalogEntry {
+        id: "hy41-iq2-ch",
+        category: Category::Models,
+        repo: "AngelSlim/Hy4.1-flash-GGUF",
+        family: "hy4-flash",
+        default_file: Some("Hy4.1-flash-IQ2_CH-0000*-of-00002.gguf"),
+        approx_gb: Some(126.10),
+        harness: None,
+        format: "gguf",
+        notes: "Tencent Hy4.1-Flash AngelSlim IQ2_CH (compact, 2-shard; +59 GiB shared FP8 Engram)",
+    },
+    CatalogEntry {
+        id: "hy41-iq2-ah",
+        category: Category::Models,
+        repo: "AngelSlim/Hy4.1-flash-GGUF",
+        family: "hy4-flash",
+        default_file: Some("Hy4.1-flash-IQ2_AH-0000*-of-00002.gguf"),
+        approx_gb: Some(135.00),
+        harness: None,
+        format: "gguf",
+        notes: "Tencent Hy4.1-Flash AngelSlim IQ2_AH (balanced, 2-shard; +59 GiB shared FP8 Engram)",
+    },
+    CatalogEntry {
+        id: "hy41-q4-k-m",
+        category: Category::Models,
+        repo: "AngelSlim/Hy4.1-flash-GGUF",
+        family: "hy4-flash",
+        default_file: Some("Hy4.1-flash-Q4_K_M-0000*-of-00002.gguf"),
+        approx_gb: Some(168.35),
+        harness: None,
+        format: "gguf",
+        notes: "Tencent Hy4.1-Flash AngelSlim Q4_K_M (full quality, 2-shard; +59 GiB shared FP8 Engram)",
+    },
+    CatalogEntry {
+        id: "hy41-vision",
+        category: Category::Models,
+        repo: "strata-engine/Hy4.1-Flash-Strata",
+        family: "hy4-flash",
+        default_file: Some("mmproj-Hy4.1-flash-bf16.gguf"),
+        approx_gb: Some(0.97),
+        harness: None,
+        format: "gguf",
+        notes: "Tencent Hy4.1-Flash Vision mmproj (BF16; CPU <22 GB, GPU >=24 GB / UMA)",
+    },
     // --- Models: inclusionAI Ling-3.2-Air ---
     CatalogEntry {
         id: "ling32-sq-96",
@@ -1562,6 +1607,17 @@ pub const CATALOG: &[CatalogEntry] = &[
         harness: None,
         format: "gguf",
         notes: "Inkling-2-Mini DSpark drafter (BF16)",
+    },
+    CatalogEntry {
+        id: "hy41-dfly21",
+        category: Category::Drafters,
+        repo: "strata-engine/Hy4.1-Flash-Strata",
+        family: "hy4-flash",
+        default_file: Some("Hy4.1-flash-DFly2.1-Q8_0.gguf"),
+        approx_gb: Some(0.91),
+        harness: None,
+        format: "gguf",
+        notes: "Tencent Hy4.1-Flash DFly2.1 drafter (Q8_0)",
     },
     // --- Harness LoRA Adapters ---
     CatalogEntry {
@@ -2781,12 +2837,17 @@ mod tests {
             "inkling2-sq-10",
             "inkling2-gsq-iq3-s",
             "inkling2-ud-q4-k-xl",
-            // Glimmer / Hy4-Flash
+            // Glimmer / Hy4-Flash / Hy4.1-Flash
             "glimmer",
             "hy4-sq-64",
             "hy4-sq-96",
             "hy4-sq-128",
             "hy4-engram-q8",
+            "hy41-iq2-ch",
+            "hy41-iq2-ah",
+            "hy41-q4-k-m",
+            "hy41-vision",
+            "hy41-dfly21",
             // Ling-3.2-Air
             "ling32-sq-96",
             "ling32-vision",
@@ -2847,7 +2908,7 @@ mod tests {
     #[test]
     fn filters_by_category_and_family() {
         let drafters = filter_catalog(Some(Category::Drafters), None);
-        assert_eq!(drafters.len(), 12);
+        assert_eq!(drafters.len(), 13);
         assert!(drafters.iter().all(|e| e.category == Category::Drafters));
 
         let dsv41_models = filter_catalog(Some(Category::Models), Some("deepseek41"));
@@ -2876,7 +2937,19 @@ mod tests {
         assert_eq!(ling32_models.len(), 2);
 
         let hy4_models = filter_catalog(Some(Category::Models), Some("hy4-flash"));
-        assert_eq!(hy4_models.len(), 5);
+        assert_eq!(hy4_models.len(), 9);
+        assert_eq!(
+            find_catalog_entry("hy41-iq2-ch").unwrap().default_file,
+            Some("Hy4.1-flash-IQ2_CH-0000*-of-00002.gguf")
+        );
+        assert_eq!(
+            find_catalog_entry("hy41-dfly21").unwrap().repo,
+            "strata-engine/Hy4.1-Flash-Strata"
+        );
+        assert_eq!(
+            find_catalog_entry("hy41-vision").unwrap().default_file,
+            Some("mmproj-Hy4.1-flash-bf16.gguf")
+        );
     }
 
     #[test]

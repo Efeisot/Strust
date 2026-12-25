@@ -1,6 +1,6 @@
 # Strust & Strata Documentation Index
 
-Master guide index for **Strust** (`cli/`, `mobile/`, `engine/`, `tools/`, `docs/`), synced with `Efeisot/Strata` (based on upstream `Niko1221/Strata` v0.2.41 + `fork/hip-gfx1200`).
+Master guide index for **Strust** (`cli/`, `mobile/`, `engine/`, `tools/`, `docs/`), synced with `Efeisot/Strata` (based on upstream `Niko1221/Strata` v0.2.43 + `fork/hip-gfx1200`).
 
 > Start with the repository map in [INDEX.md](../INDEX.md) or the quick start in [README.md](../README.md).
 
