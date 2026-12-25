@@ -425,7 +425,7 @@ pub fn build_strata_launch_args(cfg: &ServeConfig) -> Vec<OsString> {
             .collect();
         let slug = slug.trim_matches('-');
         if !slug.is_empty() {
-            out.push(OsString::from("--name"));
+            out.push(OsString::from("--save-preset"));
             out.push(OsString::from(slug));
         }
     }
